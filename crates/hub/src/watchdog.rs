@@ -238,9 +238,37 @@ fn dump_stacks(out: &File, pid: u32) -> String {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return format!("cannot run {program}: {e}"),
         };
-        return wait_dumper(program, &mut child);
+        // With Yama `ptrace_scope` 1 a child may not attach to its parent:
+        // name the dumper as our ptracer for the time of the dump. gdb needs
+        // well over the time of this call to load before it attaches.
+        let allowed = set_ptracer(child.id() as libc::c_ulong);
+        let outcome = wait_dumper(program, &mut child);
+        let revoked = set_ptracer(0);
+        return ptracer_outcome(outcome, allowed, revoked);
     }
     "no stack dumper found (install gdb or elfutils for the stacks)".to_string()
+}
+
+/// Allow process `pid` to ptrace this one (Yama `PR_SET_PTRACER`); 0 revokes
+/// the permission given before.
+fn set_ptracer(pid: libc::c_ulong) -> io::Result<()> {
+    // SAFETY: plain prctl(2) with integer arguments, no memory is passed.
+    let ret = unsafe { libc::prctl(libc::PR_SET_PTRACER, pid, 0, 0, 0) };
+    if ret != 0 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+
+/// The dumper's `outcome` line, with the `PR_SET_PTRACER` failures appended
+/// so a report without stacks says why.
+fn ptracer_outcome(outcome: String, allowed: io::Result<()>, revoked: io::Result<()>) -> String {
+    let mut line = outcome;
+    if let Err(e) = allowed {
+        line.push_str(&format!(" (cannot allow the dumper to attach, PR_SET_PTRACER: {e})"));
+    }
+    if let Err(e) = revoked {
+        line.push_str(&format!(" (cannot revoke the dumper's ptrace permission, PR_SET_PTRACER: {e})"));
+    }
+    line
 }
 
 /// Wait for a dumper, asking it to stop (SIGTERM, so gdb detaches) when it
@@ -336,9 +364,28 @@ mod tests {
         assert!(name.starts_with("stall-") && name.ends_with(&format!("-{}.txt", std::process::id())), "{name}");
     }
 
+    #[test]
+    fn ptracer_failures_are_written_in_the_outcome() {
+        let ok = ptracer_outcome("gdb finished: exit status: 0".into(), Ok(()), Ok(()));
+        assert_eq!(ok, "gdb finished: exit status: 0");
+        let denied = || Err(io::Error::from_raw_os_error(libc::EINVAL));
+        let failed = ptracer_outcome("gdb finished".into(), denied(), denied());
+        assert!(failed.contains("cannot allow the dumper to attach"), "{failed}");
+        assert!(failed.contains("cannot revoke"), "{failed}");
+    }
+
+    #[test]
+    fn this_process_can_name_and_revoke_a_ptracer() {
+        // Yama absent: prctl answers EINVAL and there is nothing to allow.
+        if !Path::new("/proc/sys/kernel/yama/ptrace_scope").exists() { return; }
+        set_ptracer(std::process::id() as libc::c_ulong).unwrap();
+        set_ptracer(0).unwrap();
+    }
+
     /// Attaches a real debugger to the test process: needs gdb or eu-stack
-    /// and ptrace permission (`kernel.yama.ptrace_scope` 0). Run by hand
-    /// with `cargo test -p opusdm-hub watchdog -- --ignored`.
+    /// and ptrace permission (`kernel.yama.ptrace_scope` 0 or 1; 1 works
+    /// because the dump names the debugger with `PR_SET_PTRACER`). Run by
+    /// hand with `cargo test -p opusdm-hub watchdog -- --ignored`.
     #[test]
     #[ignore]
     fn the_report_holds_the_stacks_of_this_process() {
