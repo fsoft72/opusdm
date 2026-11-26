@@ -12,21 +12,27 @@
 //! Ownership (rule 2): the seat is owned by the `LibSeatSessionNotifier`
 //! (Smithay keeps the only strong reference there; every `LibSeatSession`,
 //! in `run`, in `State::vt` and in the libinput context, is a weak
-//! handle). The notifier is a source of the calloop event loop, so the seat
-//! closes (the VT is given back) when `run` drops the event loop. The `Gpu`
-//! (DRM device, GBM allocator inside the `DrmCompositor`, the GLES
-//! renderer, the scene cache) sits in a `ReleaseFirst`: an
-//! `Rc<RefCell<Option<Gpu>>>` whose clones are in the three callbacks that
-//! use it (vblank, session pause / resume, frame timer; calloop never runs
-//! two at once, a failed borrow is logged), and whose guard, declared after
-//! the event loop, takes the `Gpu` out and drops it before the event loop
-//! goes: the DRM device restores its state while DRM master and the seat
-//! are still held. Exit order, on a normal return and on the unwinding of
-//! a panic alike: the startup process group gets SIGTERM
-//! (`child::GroupTerminator`), the clients are disconnected, the GPU is
-//! released, then the event loop drops and closes the seat. Each step is a
-//! `drm exit:` debug line in the log. A setup error drops the same locals
-//! in the same order.
+//! handle), which is the session source of the calloop event loop. The DRM
+//! device state (`DrmDeviceInternal`: the restore in `AtomicDrmDevice::drop`,
+//! the DRM master release in `InternalDrmDeviceFd::drop`) is shared by the
+//! `DrmDevice` handle in the `Gpu` and by the `DrmDeviceNotifier`, the DRM
+//! event source, and goes with the last of them. The `Gpu` (renderer,
+//! `DrmCompositor` with its surface and GBM allocator, the `DrmDevice`
+//! handle, one libinput clone, the scene cache) is in a `ReleaseFirst`
+//! slot whose clones are in the session, vblank and timer callbacks
+//! (calloop never runs two at once, a failed borrow is logged). calloop
+//! 0.14.5 drops sources only with the last `LoopHandle`, in insertion
+//! order, so `run` does not rely on that: `OrderedExit`, declared after
+//! the event loop and its handle, runs on a normal return, a setup error
+//! and the unwinding of a panic, and (1) releases the `Gpu`, (2) removes
+//! the frame timer, (3) removes the DRM event source (device state
+//! restored, DRM master dropped, while the seat is still open), (4) removes
+//! the libinput source (input devices closed through the seat), (5)
+//! removes the session source (seat closed, VT given back). Before it, on
+//! a normal return, the startup process group gets SIGTERM
+//! (`child::GroupTerminator`, also run while a panic unwinds) and the
+//! clients are disconnected. Each step is a `drm exit:` debug line,
+//! printed once the step is done.
 //!
 //! Session pause (VT switched away): `State::session_paused` releases what
 //! is held, libinput is suspended, the DRM device paused; input that still
@@ -73,7 +79,7 @@ use smithay::{
     reexports::{
         calloop::{
             timer::{TimeoutAction, Timer},
-            LoopSignal,
+            LoopHandle, LoopSignal, RegistrationToken,
         },
         drm::control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags, ResourceHandles},
         input::Libinput,
@@ -183,6 +189,9 @@ struct Gpu {
     pending_since: Option<Instant>,
     /// False while the session is paused: nothing is rendered.
     active: bool,
+    /// The libinput context (one clone; the other is in the libinput event
+    /// source): suspended and resumed with the session.
+    libinput: Libinput,
 }
 
 /// What `_open_output` sets up on the GPU before the state exists.
@@ -202,7 +211,11 @@ pub fn run(args: &Args) -> Result<(), String> {
     let (mut session, session_notifier) =
         LibSeatSession::new().map_err(|e| format!("drm: cannot open a seat session (libseat): {e}"))?;
     opusdm_ipc::debug_log!(LOG_TAG, "drm: seat {} opened, active {}", session.seat(), session.is_active());
-    let Opened { mut gpu, notifier: drm_notifier, output } = _open_output(&mut session)?;
+    let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    libinput
+        .udev_assign_seat(&session.seat())
+        .map_err(|()| format!("drm: libinput cannot take the input devices of seat {}", session.seat()))?;
+    let Opened { mut gpu, notifier: drm_notifier, output } = _open_output(&mut session, libinput.clone())?;
     let common = setup_common(output)?;
     let mut event_loop = common.event_loop;
     let mut state = common.state;
@@ -210,31 +223,30 @@ pub fn run(args: &Args) -> Result<(), String> {
     gpu.active = session.is_active();
     state.shm_state.update_formats(gpu.renderer.shm_formats());
     let _dmabuf_global = _create_dmabuf_global(&gpu, &mut state);
-    let mut libinput = Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
-    libinput
-        .udev_assign_seat(&session.seat())
-        .map_err(|()| format!("drm: libinput cannot take the input devices of seat {}", session.seat()))?;
-    // Declared after the event loop: dropped (the GPU released) before it closes the seat.
-    let gpu = ReleaseFirst::new(gpu, "GPU (DRM device, compositor, renderer)");
     let handle = event_loop.handle();
-    handle
-        .insert_source(LibinputInputBackend::new(libinput.clone()), |event, _, data: &mut LoopData| _on_input(&mut data.state, event))
-        .map_err(|e| format!("drm: libinput source: {e}"))?;
-    let session_gpu = gpu.share();
-    handle
-        .insert_source(session_notifier, move |event, _, data: &mut LoopData| {
-            _on_session(&session_gpu, &mut libinput, data, event);
-        })
+    // Declared after the event loop and its handle: on any return and while a panic unwinds it
+    // releases the GPU, then removes the sources in reverse order (see the module comment).
+    let mut exit = OrderedExit::new(handle.clone(), ReleaseFirst::new(gpu, "GPU (renderer, compositor, DRM device handle, libinput)"));
+    let session_gpu = exit.share();
+    let token = handle
+        .insert_source(session_notifier, move |event, _, data: &mut LoopData| _on_session(&session_gpu, data, event))
         .map_err(|e| format!("drm: session source: {e}"))?;
-    let vblank_gpu = gpu.share();
-    handle
+    exit.push(token, "session source removed: seat closed, VT given back");
+    let token = handle
+        .insert_source(LibinputInputBackend::new(libinput), |event, _, data: &mut LoopData| _on_input(&mut data.state, event))
+        .map_err(|e| format!("drm: libinput source: {e}"))?;
+    exit.push(token, "libinput source removed: input devices closed through the seat");
+    let vblank_gpu = exit.share();
+    let token = handle
         .insert_source(drm_notifier, move |event, _, data: &mut LoopData| _on_drm_event(&vblank_gpu, data, event))
         .map_err(|e| format!("drm: DRM event source: {e}"))?;
+    exit.push(token, "DRM event source removed: DRM device state restored, DRM master dropped");
     let signal = event_loop.get_signal();
-    let tick_gpu = gpu.share();
-    handle
+    let tick_gpu = exit.share();
+    let token = handle
         .insert_source(Timer::immediate(), move |_, _, data: &mut LoopData| _tick(&tick_gpu, data, &signal))
         .map_err(|e| format!("drm: frame timer: {e}"))?;
+    exit.push(token, "frame timer removed");
     announce(&mut state, args, &common.socket_name, true)?;
     // Dropped on any return and while a panic unwinds: the hub never outlives the compositor.
     let children = GroupTerminator::new(state.startup.as_ref().map(std::process::Child::id));
@@ -244,18 +256,72 @@ pub fn run(args: &Args) -> Result<(), String> {
     drop(children);
     drop(data);
     opusdm_ipc::debug_log!(LOG_TAG, "drm exit: clients disconnected");
-    drop(gpu);
+    drop(exit);
+    drop(handle);
     drop(event_loop);
-    opusdm_ipc::debug_log!(LOG_TAG, "drm exit: event loop dropped: seat closed, VT given back");
     drop(session);
     result
+}
+
+/// The exit of the DRM backend in the order the hardware needs, run when
+/// dropped (a normal return, a setup error, the unwinding of a panic):
+/// first the GPU (`ReleaseFirst`: renderer, compositor and its DRM
+/// surface, the `DrmDevice` handle, the GBM device, one libinput clone),
+/// then the event sources in the reverse order of their insertion, each
+/// removed with `LoopHandle::remove`, which drops it at once. calloop
+/// 0.14.5 would otherwise drop them only with the last `LoopHandle`, in
+/// insertion order, so the seat (owned by the session source) would close
+/// before the DRM event source, which holds the last
+/// `Arc<DrmDeviceInternal>`: the device restore (`AtomicDrmDevice::drop`)
+/// and the DRM master release (`InternalDrmDeviceFd::drop`) would come
+/// after the seat is gone. Each step is a `drm exit:` debug line, printed
+/// once the step is done.
+struct OrderedExit<'l, D, T> {
+    /// A handle of the event loop that holds the sources.
+    handle: LoopHandle<'l, D>,
+    /// The GPU, released first.
+    gpu: Option<ReleaseFirst<T>>,
+    /// The sources in insertion order, with the log line of their removal.
+    sources: Vec<(RegistrationToken, &'static str)>,
+}
+
+impl<'l, D, T> OrderedExit<'l, D, T> {
+    /// An exit guard for the sources of `handle` and the GPU `gpu`.
+    fn new(handle: LoopHandle<'l, D>, gpu: ReleaseFirst<T>) -> OrderedExit<'l, D, T> {
+        OrderedExit { handle, gpu: Some(gpu), sources: Vec::new() }
+    }
+
+    /// A clone of the shared GPU slot for a callback (empty once released).
+    fn share(&self) -> Rc<RefCell<Option<T>>> {
+        match &self.gpu {
+            Some(gpu) => gpu.share(),
+            None => Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// Records the source `token` (inserted after the ones already
+    /// recorded), removed at exit before them; `done` is the log line of its removal.
+    fn push(&mut self, token: RegistrationToken, done: &'static str) {
+        self.sources.push((token, done));
+    }
+}
+
+impl<D, T> Drop for OrderedExit<'_, D, T> {
+    /// Releases the GPU, then removes the sources, the last inserted first.
+    fn drop(&mut self) {
+        drop(self.gpu.take());
+        while let Some((token, done)) = self.sources.pop() {
+            self.handle.remove(token);
+            opusdm_ipc::debug_log!(LOG_TAG, "drm exit: {done}");
+        }
+    }
 }
 
 /// Shares a value with event loop callbacks (`share` hands out clones of
 /// the `Rc`) and drops it when the guard itself is dropped, whatever
 /// clones are still alive: the callbacks then find it gone (logged). Lets
-/// `run` drop the `Gpu` at a chosen point (before the event loop, which
-/// holds the clones and the seat).
+/// `OrderedExit` drop the `Gpu` first, before the sources whose callbacks
+/// hold the clones.
 struct ReleaseFirst<T> {
     /// The shared slot; `None` once released.
     slot: Rc<RefCell<Option<T>>>,
@@ -297,11 +363,12 @@ impl<T> Drop for ReleaseFirst<T> {
 }
 
 /// Opens the primary GPU of the seat through `session` and sets up the
-/// first connected connector: DRM device, GBM device, EGL / GLES renderer,
+/// first connected connector (`libinput` is kept in the `Gpu` for the
+/// session pause and resume): DRM device, GBM device, EGL / GLES renderer,
 /// the output at the chosen mode and its `DrmCompositor`. Every failure is
 /// an error naming the step (the caller returns it; the drops give the VT
 /// back).
-fn _open_output(session: &mut LibSeatSession) -> Result<Opened, String> {
+fn _open_output(session: &mut LibSeatSession, libinput: Libinput) -> Result<Opened, String> {
     let path = _gpu_path(&session.seat())?;
     opusdm_ipc::debug_log!(LOG_TAG, "drm: GPU {}", path.display());
     let fd = session
@@ -356,6 +423,7 @@ fn _open_output(session: &mut LibSeatSession) -> Result<Opened, String> {
         cursor,
         pending_since: None,
         active: true,
+        libinput,
     };
     Ok(Opened { gpu, notifier, output })
 }
@@ -519,8 +587,11 @@ fn _borrow<'a>(gpu: &'a SharedGpu, what: &str) -> Option<std::cell::RefMut<'a, G
 /// queued frame is marked shown with `DrmCompositor::frame_submitted` (the
 /// call a vblank makes; Smithay 0.7.0 only submits a new frame once the
 /// pending one is cleared that way) and rendering goes on. Logged each
-/// time: a frozen screen shows as these lines repeating. Not verified on
-/// hardware (no lost vblank seen yet).
+/// time: a frozen screen shows as these lines repeating. The buffer shown
+/// before then goes back to the swapchain and may be drawn into while it is
+/// still scanned out (a possible single torn frame); a real vblank that
+/// comes late after that may also give one logged queue error. Not
+/// verified on hardware (no lost vblank seen yet).
 fn _tick(gpu: &SharedGpu, data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
     if stop_on_quit(data, signal) { return TimeoutAction::Drop; }
     if let Some(mut gpu) = _borrow(gpu, "frame tick") {
@@ -635,18 +706,18 @@ fn _send_cursor_frame(state: &State) {
 }
 
 /// A session event: pause (VT switched away) or activate (VT back).
-fn _on_session(gpu: &SharedGpu, libinput: &mut Libinput, data: &mut LoopData, event: SessionEvent) {
+fn _on_session(gpu: &SharedGpu, data: &mut LoopData, event: SessionEvent) {
     let Some(mut gpu) = _borrow(gpu, "session event") else { return };
     match event {
         SessionEvent::PauseSession => {
             data.state.session_paused();
-            libinput.suspend();
+            gpu.libinput.suspend();
             gpu.device.pause();
             gpu.active = false;
             opusdm_ipc::debug_log!(LOG_TAG, "drm: session paused: input suspended, DRM device paused");
         }
         SessionEvent::ActivateSession => {
-            if libinput.resume().is_err() {
+            if gpu.libinput.resume().is_err() {
                 opusdm_ipc::err_log!(LOG_TAG, "drm: libinput did not resume: no input until the next VT switch (Ctrl+Alt+Fn needs input: switch with chvt from another VT)");
             }
             if let Err(e) = gpu.device.activate(false) {
@@ -746,19 +817,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn release_first_drops_the_gpu_before_the_event_loop_that_holds_its_clones_and_the_seat() {
-        let order = Rc::new(RefCell::new(Vec::new()));
-        {
-            // The same declaration order as `run`: the loop (holding the seat and the
-            // callbacks' clones) first, the guard after it.
-            let mut event_loop: Vec<Box<dyn std::any::Any>> = vec![Box::new(Noted("seat", Rc::clone(&order)))];
-            let gpu = ReleaseFirst::new(Noted("gpu", Rc::clone(&order)), "test gpu");
-            event_loop.push(Box::new(gpu.share()));
-            event_loop.push(Box::new(gpu.share()));
-            let _ = (&event_loop, &gpu);
+    /// A real calloop loop with stand-ins of the sources of `run`, inserted
+    /// in the same order (session, libinput, DRM, timer), each callback
+    /// holding what the real one holds (the seat in the session source, the
+    /// DRM device state in the DRM source, the GPU slot), and a second
+    /// `LoopHandle` kept alive as `run` keeps one. Returns the loop, the
+    /// handle and the exit guard.
+    fn loop_like_run(
+        order: &Rc<RefCell<Vec<&'static str>>>,
+    ) -> (smithay::reexports::calloop::EventLoop<'static, ()>, LoopHandle<'static, ()>, OrderedExit<'static, (), Noted>) {
+        let event_loop = smithay::reexports::calloop::EventLoop::<()>::try_new().unwrap();
+        let handle = event_loop.handle();
+        let mut exit = OrderedExit::new(handle.clone(), ReleaseFirst::new(Noted("gpu", Rc::clone(order)), "test gpu"));
+        let far = std::time::Duration::from_secs(3600);
+        let sources: [(&'static str, &'static str); 4] =
+            [("seat", "session source"), ("input devices", "libinput source"), ("drm device", "DRM source"), ("timer", "timer")];
+        for (holds, done) in sources {
+            let held = Noted(holds, Rc::clone(order));
+            let gpu = exit.share();
+            let token = handle
+                .insert_source(Timer::from_duration(far), move |_, _, _: &mut ()| {
+                    let _ = (&held, &gpu);
+                    TimeoutAction::Drop
+                })
+                .unwrap();
+            exit.push(token, done);
         }
-        assert_eq!(*order.borrow(), vec!["gpu", "seat"], "the GPU goes while the seat is still open");
+        (event_loop, handle, exit)
+    }
+
+    #[test]
+    fn without_the_ordered_exit_calloop_closes_the_seat_before_the_drm_device_goes() {
+        // The order the first version had: the GPU guard, then the loop and its handles.
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let (event_loop, handle, mut exit) = loop_like_run(&order);
+        exit.sources.clear(); // no removal by token
+        drop(exit);
+        drop(event_loop);
+        assert_eq!(*order.borrow(), vec!["gpu"], "a live LoopHandle keeps every source");
+        drop(handle);
+        assert_eq!(*order.borrow(), vec!["gpu", "seat", "input devices", "drm device", "timer"], "insertion order: seat first");
+    }
+
+    #[test]
+    fn the_ordered_exit_releases_the_gpu_then_the_drm_device_then_the_seat() {
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let (event_loop, handle, exit) = loop_like_run(&order);
+        drop(exit);
+        assert_eq!(*order.borrow(), vec!["gpu", "timer", "drm device", "input devices", "seat"]);
+        drop(handle);
+        drop(event_loop);
+        assert_eq!(order.borrow().len(), 5, "nothing left to drop with the loop");
+    }
+
+    #[test]
+    fn the_ordered_exit_runs_in_the_same_order_while_a_panic_unwinds() {
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_event_loop, _handle, _exit) = loop_like_run(&order);
+            panic!("a panic in the event loop");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(*order.borrow(), vec!["gpu", "timer", "drm device", "input devices", "seat"]);
     }
 
     #[test]
