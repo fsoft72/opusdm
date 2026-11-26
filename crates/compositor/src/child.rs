@@ -72,6 +72,46 @@ fn _apply_child_env(cmd: &mut Command, socket_name: &str, ipc_socket: &str) {
     }
 }
 
+/// Sends SIGTERM to the startup process group (see `spawn_startup` with
+/// `own_group`) when dropped: on the normal return of the backend and on
+/// the unwinding of a panic alike. Owned by the backend's `run` from the
+/// start of the startup command to its end.
+#[derive(Debug)]
+pub struct GroupTerminator {
+    /// The process group to end (the startup pid); `None` when no startup
+    /// command was started.
+    pgid: Option<u32>,
+}
+
+impl GroupTerminator {
+    /// A guard that ends the process group `pgid` (`None`: nothing to end) when dropped.
+    pub fn new(pgid: Option<u32>) -> GroupTerminator {
+        GroupTerminator { pgid }
+    }
+}
+
+impl Drop for GroupTerminator {
+    /// SIGTERM to the group, logged either way (`end_startup_group`).
+    fn drop(&mut self) {
+        end_startup_group(self.pgid);
+    }
+}
+
+/// SIGTERM to the startup process group `pgid`, so the hub and what it
+/// started end with the compositor; logged either way (`None`: no startup
+/// command, a debug line).
+pub fn end_startup_group(pgid: Option<u32>) {
+    let Some(pgid) = pgid else {
+        opusdm_ipc::debug_log!("opusdm-compositor", "exit: no startup command was started, no child to end");
+        return;
+    };
+    match terminate_group(pgid) {
+        Ok(true) => opusdm_ipc::debug_log!("opusdm-compositor", "exit: SIGTERM sent to the startup process group {pgid}"),
+        Ok(false) => opusdm_ipc::debug_log!("opusdm-compositor", "exit: the startup process group {pgid} is already gone"),
+        Err(e) => opusdm_ipc::err_log!("opusdm-compositor", "exit: {e}"),
+    }
+}
+
 /// Non-blocking check of the startup child: when it has exited, logs the
 /// status and clears the slot; a failed check is logged and clears it too.
 pub fn reap(child: &mut Option<Child>) {
@@ -178,6 +218,54 @@ mod tests {
         }
         assert!(gone, "the grandchild {grandchild} got SIGTERM with its group");
         assert_eq!(terminate_group(pgid), Ok(false), "a group that is gone is not an error");
+    }
+
+    /// Starts a startup command in its own group that starts a long
+    /// `sleep`; returns the child, its group id and the sleep's pid.
+    fn group_with_grandchild(dir: &std::path::Path) -> (Child, u32, i32) {
+        let marker = dir.join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", marker.display());
+        let child = spawn_startup(&script, "wayland-9", "/tmp/ipc-9.sock", true).unwrap();
+        let pgid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let grandchild: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        (child, pgid, grandchild)
+    }
+
+    /// True once `pid` no longer exists (waits at most 2 s).
+    fn gone(pid: i32) -> bool {
+        for _ in 0..200 {
+            // SAFETY: signal 0 only checks that the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn the_group_terminator_ends_the_group_when_a_panic_unwinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, pgid, grandchild) = group_with_grandchild(dir.path());
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = GroupTerminator::new(Some(pgid));
+            panic!("a panic in the event loop");
+        });
+        assert!(unwound.is_err());
+        child.wait().unwrap();
+        assert!(gone(grandchild), "the grandchild {grandchild} got SIGTERM while the panic unwound");
+    }
+
+    #[test]
+    fn the_group_terminator_ends_the_group_on_a_normal_drop_and_copes_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, pgid, grandchild) = group_with_grandchild(dir.path());
+        drop(GroupTerminator::new(Some(pgid)));
+        child.wait().unwrap();
+        assert!(gone(grandchild));
+        drop(GroupTerminator::new(None));
     }
 
     #[test]
