@@ -371,7 +371,10 @@ impl State {
         };
         let current = self.output_of_window(wl);
         if current == output { return; }
-        let Some(rect) = self.window_rect_of(wl) else { return };
+        let Some(rect) = self.window_rect_of(wl) else {
+            opusdm_ipc::err_log!(LOG_TAG, "fullscreen {}: mapped but no rectangle, not moved to output {}", wl.id(), output.name());
+            return;
+        };
         let to = rehome(rect, self.output_rect(&current), self.output_rect(&output));
         opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: moves to the requested output {}", wl.id(), output.name());
         self.move_window(&window, (to.x, to.y));

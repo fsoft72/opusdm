@@ -59,6 +59,9 @@ pub struct WindowSwitcher {
     /// The image last drawn (nested backend), drawn again only when the
     /// rows, the selection or the scale change.
     pub images: SwitcherImageCache,
+    /// Name of the output it shows on: the one under the pointer when it
+    /// opened (moved to the primary output if that output is removed).
+    pub output: String,
 }
 
 impl WindowSwitcher {
@@ -138,6 +141,7 @@ impl State {
             key: combo.name,
             backwards,
             images: SwitcherImageCache::default(),
+            output: self.pointer_output().name(),
         });
         self.check_switcher_mods();
     }

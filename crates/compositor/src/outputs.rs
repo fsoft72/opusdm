@@ -83,9 +83,11 @@ impl OutputSet {
         1 + self.others.len()
     }
 
-    /// Adds `output` with its global; refused when its name is taken.
-    fn add(&mut self, output: Output, global: GlobalId) -> Result<(), String> {
+    /// Adds `output`, its global made by `make_global` only once the
+    /// output is accepted; refused (no global made) when its name is taken.
+    fn add(&mut self, output: Output, make_global: impl FnOnce(&Output) -> GlobalId) -> Result<(), String> {
         if self.get(&output.name()).is_some() { return Err(format!("an output named {} already exists", output.name())); }
+        let global = make_global(&output);
         self.others.push(OutputEntry { output, global });
         Ok(())
     }
@@ -265,8 +267,8 @@ impl State {
             return Err(format!("output {name} at {rect:?} overlaps output {other}"));
         }
         output.change_current_state(None, None, None, Some(loc.into()));
-        let global = output.create_global::<State>(&self.display_handle);
-        self.outputs.add(output.clone(), global)?;
+        let display = self.display_handle.clone();
+        self.outputs.add(output.clone(), |o| o.create_global::<State>(&display))?;
         self.space.map_output(&output, loc);
         layer_map_for_output(&output).arrange();
         opusdm_ipc::debug_log!(LOG_TAG, "output {name} added at {rect:?}, {} outputs", self.outputs.len());
@@ -276,13 +278,18 @@ impl State {
 
     /// Removes the output `name` (refused for an unknown name and for the
     /// last output: the state is kept). The window menu closes when it is
-    /// on it, every grab and a drag in progress end (their windows may
-    /// move), its layer surfaces get `closed`, every window on it (shown or
-    /// hidden) goes through `rehome` to the primary remaining output and a
-    /// maximized, fullscreen or snapped one fills its area again there; the
-    /// pointer moves onto that output when it was on the removed one. The
-    /// active window stays as it is (no window is unmapped). Its global is
-    /// disabled now and destroyed later (`refresh`).
+    /// on it; every grab, popup grab and drag in progress ends, also those
+    /// on the remaining outputs (deliberate: their windows may move, and a
+    /// grab on a moved window would carry on from a stale place); its layer
+    /// surfaces get `closed`; every window on it (centre on it, shown or
+    /// hidden) goes through `rehome` into the usable area of the primary
+    /// remaining output, and a maximized, fullscreen or snapped one fills
+    /// its area again there; every other window that reached into the
+    /// removed area is moved fully inside the usable area of its own output;
+    /// an open switcher shown there moves to the primary output; the pointer
+    /// moves onto that output when it was on the removed one. The active
+    /// window stays as it is (no window is unmapped). Its global is disabled
+    /// now and destroyed later (`refresh`).
     pub fn remove_output(&mut self, name: &str) -> Result<(), String> {
         if self.outputs.get(name).is_none() { return Err(format!("no output named {name}")); }
         if self.outputs.len() == 1 { return Err(format!("output {name} is the last output, not removed")); }
@@ -293,6 +300,14 @@ impl State {
             .windows
             .keys()
             .filter(|wl| self.window_rect_of(wl).is_some_and(on_removed))
+            .cloned()
+            .collect();
+        // Windows centred on a remaining output whose frame reaches into the removed one.
+        let straddling: Vec<WlSurface> = self
+            .windows
+            .keys()
+            .filter(|wl| !windows.contains(wl))
+            .filter(|wl| self.window_rect_of(wl).is_some_and(|r| _overlap(self.frame_rect_of(wl, r), from)))
             .cloned()
             .collect();
         let pointer = self.seat.get_pointer().map(|p| p.current_location());
@@ -309,9 +324,19 @@ impl State {
         self.space.unmap_output(&output);
         let target = self.outputs.primary().clone();
         let to = self.output_rect(&target);
-        opusdm_ipc::debug_log!(LOG_TAG, "output {name} removed: {} windows move to {} at {to:?}", windows.len(), target.name());
+        let usable = self.usable_area_of(&target);
+        opusdm_ipc::debug_log!(LOG_TAG, "output {name} removed: {} windows move to {} (usable {usable:?}), {} reached into it", windows.len(), target.name(), straddling.len());
         for wl in windows {
-            self._rehome_window(&wl, from, to, &target);
+            self._rehome_window(&wl, from, usable, &target);
+        }
+        for wl in straddling {
+            let own = self.output_of_window(&wl);
+            let own_usable = self.usable_area_of(&own);
+            self._rehome_window(&wl, own_usable, own_usable, &own);
+        }
+        if let Some(switcher) = self.switcher.as_mut().filter(|s| s.output == name) {
+            opusdm_ipc::debug_log!(LOG_TAG, "window switcher was on output {name}: shown on {} now", target.name());
+            switcher.output = target.name();
         }
         if let (true, Some(p)) = (pointer_on_removed, pointer) {
             let at = rehome(Rect { x: p.x.round() as i32, y: p.y.round() as i32, w: 1, h: 1 }, from, to);
@@ -323,9 +348,10 @@ impl State {
         Ok(())
     }
 
-    /// Moves the toplevel `wl` from the output rectangle `from` to `to`
-    /// (the output `target`): its frame goes through `rehome` (a frame
-    /// larger than `to` is configured smaller), a shown window moves, a
+    /// Moves the toplevel `wl` from the rectangle `from` to the rectangle
+    /// `to` (the usable area of the output `target`; `from == to` only
+    /// clamps it inside): its frame goes through `rehome` (a frame larger
+    /// than `to` is configured smaller), a shown window moves, a
     /// hidden one shows there; its restore geometry follows when it was on
     /// the removed output too; a maximized,
     /// fullscreen or snapped window fills its area of `target` again.

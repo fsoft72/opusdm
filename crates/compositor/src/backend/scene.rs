@@ -168,8 +168,8 @@ fn _menu_images(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MenuIm
 }
 
 /// The image of the open window switcher and its box, centred on the
-/// output under the pointer (drawn on every output at that box, so it shows
-/// only on that one),
+/// output it opened on (`WindowSwitcher::output`; drawn on every output at
+/// that box, so it shows only on that one),
 /// drawn again only when its rows, selection or scale changed
 /// (`WindowSwitcher::images`); `None` when it is closed or drawing failed
 /// (logged, rate limited: the switcher stays usable by keyboard, it is only
@@ -177,8 +177,8 @@ fn _menu_images(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MenuIm
 fn _switcher_image(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MemoryRenderBuffer, Rect)> {
     let theme = state.menu_theme;
     let rows = state.switcher_rows()?;
-    let area = state.output_rect(&state.pointer_output());
-    let rect = switcher_rect(switcher_size(rows.len(), &theme), area);
+    let output = state.switcher.as_ref().and_then(|s| state.outputs.get(&s.output)).unwrap_or_else(|| state.outputs.primary());
+    let rect = switcher_rect(switcher_size(rows.len(), &theme), state.output_rect(output));
     let switcher = state.switcher.as_mut()?;
     match switcher.image(rows, &theme, DRAW_SCALE) {
         Ok(image) => Some((image, rect)),

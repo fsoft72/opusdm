@@ -297,7 +297,14 @@ fn _hide_layer(state: &mut State, layer: &LayerSurface, output: &Output, before:
 pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     let before = state.usable_areas();
     _map_hidden_again(state, surface);
-    let Some(output) = state.layer_output(surface) else { return };
+    let Some(output) = state.layer_output(surface) else {
+        // Every surface commit comes here: only a live layer surface outside every map is worth a line
+        // (one closed with its removed output, until its client destroys it).
+        if state.layer_shell_state.layer_surfaces().any(|l| l.wl_surface() == surface) {
+            opusdm_ipc::debug_log!(LOG_TAG, "commit of layer {}: in no layer map (closed with its output), ignored", surface.id());
+        }
+        return;
+    };
     let layer = {
         let mut map = layer_map_for_output(&output);
         let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).cloned() else { return };

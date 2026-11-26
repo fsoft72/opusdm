@@ -3358,3 +3358,59 @@ fn a_hidden_window_of_a_removed_output_shows_again_on_a_remaining_output() {
     c.roundtrip();
     assert!(inside(window_rect(&comp, 1).0, FIRST), "shown on the first output: {:?}", window_rect(&comp, 1));
 }
+
+#[test]
+fn a_window_reaching_into_a_removed_output_is_moved_fully_inside_its_own_output() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 100, 100);
+    let _w = c.map_toplevel((400, 300));
+    let reply = ipc_request(&comp, "window/set-geometry", json!({"id": 1, "x": 1700, "y": 100, "width": 400, "height": 300}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    assert_eq!(window_rect(&comp, 1).0, (1520, 100, 400, 300), "nothing left on the removed area");
+}
+
+#[test]
+fn a_rehomed_window_does_not_go_under_the_panel_of_the_new_output() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    c.map_layer_on_output("HEADLESS-1", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    let _w = window_on_second(&mut c, &comp);
+    let reply = ipc_request(&comp, "window/set-geometry", json!({"id": 1, "x": 2000, "y": 0, "width": 400, "height": 300}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    let (rect, _) = window_rect(&comp, 1);
+    assert!(inside(rect, (0, 30, 1920, 1050)), "inside the usable area of the first output: {rect:?}");
+}
+
+#[test]
+fn the_switcher_stays_on_the_output_it_opened_on() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 2500, 500);
+    let _a = map_titled(&mut c, "A");
+    let b = map_titled(&mut c, "B");
+    assert!(c.wait_keyboard_focus(&b, Duration::from_secs(2)));
+    key_state(&comp, "Alt_L", "press");
+    key(&comp, "Tab");
+    assert_eq!(debug_outputs(&comp, json!({}))["switcher"], "HEADLESS-2");
+    pointer_to(&comp, 100, 100);
+    assert_eq!(debug_outputs(&comp, json!({}))["switcher"], "HEADLESS-2", "it does not follow the pointer");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["switcher"], "HEADLESS-1", "moved with the removal");
+    key_state(&comp, "Alt_L", "release");
+    assert!(debug_outputs(&comp, json!({}))["switcher"].is_null());
+}
+
+#[test]
+fn a_commit_of_a_layer_closed_with_its_output_is_logged() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let panel = c.map_layer_on_output("HEADLESS-2", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    c.roundtrip();
+    assert!(c.layer_closed(&panel));
+    panel.wl_surface().commit();
+    c.roundtrip();
+    assert!(comp.wait_log("in no layer map (closed with its output), ignored", Duration::from_secs(2)));
+}

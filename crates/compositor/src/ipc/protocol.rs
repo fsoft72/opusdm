@@ -406,7 +406,8 @@ fn _debug_screencopy(state: &mut State, data: &Value) -> Result<Value, String> {
 /// for the last one), with `{"add": {"name", "width", "height", "x", "y"}}`
 /// adds a virtual output there (refused when the name is taken, it has no
 /// size or it overlaps an output); then answers the outputs (`name`,
-/// `rect`, `usable`, `primary`, primary first) and the pointer position.
+/// `rect`, `usable`, `primary`, primary first), the pointer position and
+/// the output of the open window switcher (`null` when closed).
 /// Refused unless the compositor runs with test input (`--headless`).
 fn _debug_outputs(state: &mut State, data: &Value) -> Result<Value, String> {
     if !state.test_input { return Err("debug/outputs is only available with --headless".to_string()); }
@@ -429,7 +430,8 @@ fn _debug_outputs(state: &mut State, data: &Value) -> Result<Value, String> {
         .map(|o| json!({"name": o.name(), "rect": rect(state.output_rect(o)), "usable": rect(state.usable_area_of(o)), "primary": o.name() == primary}))
         .collect();
     let pointer = state.seat.get_pointer().map(|p| p.current_location()).map(|p| json!({"x": p.x, "y": p.y}));
-    Ok(json!({"outputs": outputs, "pointer": pointer}))
+    let switcher = state.switcher.as_ref().map(|s| s.output.clone());
+    Ok(json!({"outputs": outputs, "pointer": pointer, "switcher": switcher}))
 }
 
 /// Lowest and highest xkb keycode searched for a keysym.
