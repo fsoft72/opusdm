@@ -34,8 +34,9 @@
 # 7. Send back the log folder path (or the folder itself).
 # ---------------------------------------------------------------------------
 #
-# Refuses to run unless started from a text console (XDG_SESSION_TYPE=tty,
-# no DISPLAY, no WAYLAND_DISPLAY): never inside a graphical session.
+# Refuses to run unless started from a text console of this machine
+# (XDG_SESSION_TYPE=tty and XDG_VTNR set, no DISPLAY, no WAYLAND_DISPLAY):
+# never inside a graphical session, never over ssh.
 # Always on a private D-Bus session bus (the script runs itself again under
 # dbus-run-session): the hub here must not take the names of the live hub.
 #
@@ -46,6 +47,10 @@ set -euo pipefail
 # Exit conditions up front: only from a text console.
 if [ "${XDG_SESSION_TYPE:-}" != "tty" ]; then
     echo "native-vt-check: XDG_SESSION_TYPE is '${XDG_SESSION_TYPE:-}', not 'tty': run it from a text console (Ctrl+Alt+F3, log in)" >&2
+    exit 1
+fi
+if [ -z "${XDG_VTNR:-}" ]; then
+    echo "native-vt-check: XDG_VTNR is not set: run it from a text console on this machine (Ctrl+Alt+F3, log in), not over ssh" >&2
     exit 1
 fi
 if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
@@ -102,29 +107,10 @@ done
 # Where the live configuration is read from (never written).
 LIVE_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 
-# Built-in bindings of the sandbox compositor.json, as "name key" pairs.
-# Same table as SANDBOX_BUILTINS in run-native.sh.
-SANDBOX_BUILTINS=(
-    "switcher_next Ctrl+Super+Tab"
-    "switcher_prev Ctrl+Shift+Super+Tab"
-    "switcher_all Ctrl+Alt+Super+Tab"
-    "close Ctrl+Super+F4"
-    "desktop_left Ctrl+Super+Left"
-    "desktop_right Ctrl+Super+Right"
-    "desktop_1 Ctrl+Shift+Super+F1"
-    "desktop_2 Ctrl+Shift+Super+F2"
-    "desktop_3 Ctrl+Shift+Super+F3"
-    "desktop_4 Ctrl+Shift+Super+F4"
-    "send_left Ctrl+Shift+Super+Left"
-    "send_right Ctrl+Shift+Super+Right"
-    "show_desktop Ctrl+Super+d"
-    "lower Ctrl+Super+Escape"
-    "focus_left Ctrl+Alt+Super+Left"
-    "focus_right Ctrl+Alt+Super+Right"
-    "focus_up Ctrl+Alt+Super+Up"
-    "focus_down Ctrl+Alt+Super+Down"
-    "window_menu Super+Alt+space"
-)
+# The sandbox built-ins (SANDBOX_BUILTINS) and the functions that make the
+# private configuration, shared with run-native.sh.
+# shellcheck source=scripts/lib/sandbox-config.sh
+source "$REPO/scripts/lib/sandbox-config.sh"
 
 # Temp folders, removed by the EXIT trap (set before the first mktemp,
 # copes with empty names).
@@ -142,68 +128,17 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
-# Fills the folder $1 as a private XDG_CONFIG_HOME: `opusdm` is a copy of
-# the live one (cp -RL, refused when a symlink is left), every other entry
-# of the live config home is a symlink to it. As run-native.sh.
-_make_private_config() {
-    local dest="$1" entry name links
-    if [ -d "$LIVE_CONFIG_HOME/opusdm" ]; then
-        cp -RL --preserve=mode,timestamps "$LIVE_CONFIG_HOME/opusdm" "$dest/opusdm" \
-            || { echo "Cannot copy $LIVE_CONFIG_HOME/opusdm (a dangling symlink in it?): the check needs a full copy" >&2; exit 1; }
-        [ ! -L "$dest/opusdm" ] || { echo "The copy $dest/opusdm is a symlink: the check would write the live configuration" >&2; exit 1; }
-        links="$(find "$dest/opusdm" -type l)"
-        [ -z "$links" ] || { echo "The copy of the configuration still holds symlinks, the check would write through them:" >&2; echo "$links" >&2; exit 1; }
-    else
-        echo "No $LIVE_CONFIG_HOME/opusdm: the hub starts from an empty configuration" >&2
-        mkdir "$dest/opusdm"
-    fi
-    for entry in "$LIVE_CONFIG_HOME"/* "$LIVE_CONFIG_HOME"/.[!.]*; do
-        [ -e "$entry" ] || [ -L "$entry" ] || continue
-        name="$(basename "$entry")"
-        [ "$name" = "opusdm" ] && continue
-        ln -s "$entry" "$dest/$name"
-    done
-}
-
-# Rewrites the hotkeys.json of the copy in $1: every global entry without
-# Super gets `Super+` before its key name. As run-native.sh.
-_make_sandbox_hotkeys() {
-    local file="$1/hotkeys.json"
-    if [ ! -f "$file" ]; then
-        echo "No hotkeys.json in the configuration: the hub writes its defaults" >&2
-        return 0
-    fi
-    jq 'map(if .global == true and ((.key | split("+") | .[:-1] | map(ascii_downcase) | any(. == "super")) | not)
-            then .key |= (split("+") | .[:-1] + ["Super"] + .[-1:] | join("+"))
-            else . end)' "$file" >"$file.new" \
-        || { echo "jq failed writing the sandbox hotkey table from $file" >&2; return 1; }
-    mv "$file.new" "$file"
-    echo "Global hotkeys (Super+ added):"
-    jq -r '.[] | select(.global == true) | "  \(.key)  \(.function)"' "$file"
-}
-
-# Writes the sandbox compositor.json to $1 from SANDBOX_BUILTINS and prints
-# it. As run-native.sh.
-_make_sandbox_compositor_config() {
-    local file="$1" entry
-    printf '%s\n' "${SANDBOX_BUILTINS[@]}" \
-        | jq -R -s 'split("\n") | map(select(length > 0) | split(" ") | {(.[0]): .[1]}) | add' >"$file" \
-        || { echo "jq failed writing the sandbox compositor.json $file" >&2; return 1; }
-    echo "Built-in bindings (compositor.json):"
-    for entry in "${SANDBOX_BUILTINS[@]}"; do
-        printf '  %-24s %s\n' "${entry#* }" "${entry%% *}"
-    done
-    echo "  Ctrl+Alt+BackSpace       quit"
-    echo "  Ctrl+Alt+F1..F12         switch VT (always, not configurable)"
-}
-
 CONFIG_DIR="$(mktemp -d /tmp/opusdm-vt-XXXXXX)"
 HUB_RUNTIME_DIR="$(mktemp -d /tmp/opusdm-vt-run-XXXXXX)"
 PRIVATE_CONFIG_HOME="$(mktemp -d /tmp/opusdm-cfg-XXXXXX)"
 _make_private_config "$PRIVATE_CONFIG_HOME"
 _make_sandbox_hotkeys "$PRIVATE_CONFIG_HOME/opusdm" | tee "$LOG_DIR/tables.txt"
 export XDG_CONFIG_HOME="$PRIVATE_CONFIG_HOME"
-_make_sandbox_compositor_config "$CONFIG_DIR/compositor.json" | tee -a "$LOG_DIR/tables.txt"
+{
+    _make_sandbox_compositor_config "$CONFIG_DIR/compositor.json"
+    echo "  Ctrl+Alt+F1..F12         switch VT (always, not configurable)"
+} | tee -a "$LOG_DIR/tables.txt"
+_warn_hotkey_clashes "$PRIVATE_CONFIG_HOME/opusdm/hotkeys.json" "$CONFIG_DIR/compositor.json"
 export OPUSDM_COMPOSITOR_CONFIG="$CONFIG_DIR/compositor.json"
 echo "Configuration: a copy in $PRIVATE_CONFIG_HOME/opusdm (removed at exit)"
 
