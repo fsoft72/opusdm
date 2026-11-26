@@ -1,8 +1,10 @@
 //! Backends of the compositor (nested winit window, headless test backend)
-//! and the event loop pieces they share.
+//! and the event loop pieces they share; `scene` builds what the backends
+//! that draw put on screen.
 
 mod headless;
 mod nested;
+mod scene;
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -38,6 +40,9 @@ pub const KEY_REPEAT_DELAY: i32 = 600;
 /// Key repeats per second.
 pub const KEY_REPEAT_RATE: i32 = 25;
 
+/// What `--drm` reports until the DRM backend exists.
+const DRM_NOT_IMPLEMENTED: &str = "--drm: not implemented yet";
+
 /// What the event loop owns for the whole run: the state and the display.
 pub struct LoopData {
     /// The compositor state.
@@ -59,11 +64,20 @@ pub struct Common {
     pub socket_name: String,
 }
 
-/// Runs the selected backend until it quits.
+/// Exit code of `--drm` until the DRM backend exists (the usage error code).
+const DRM_NOT_IMPLEMENTED_EXIT: i32 = 2;
+
+/// Runs the selected backend until it quits. `--drm` logs
+/// `DRM_NOT_IMPLEMENTED` and ends the process with exit code 2 until the
+/// DRM backend exists (nothing is set up yet, nothing to drop).
 pub fn run(args: &Args) -> Result<(), String> {
     match args.backend {
         BackendKind::Headless => headless::run(args),
         BackendKind::Nested => nested::run(args),
+        BackendKind::Drm => {
+            opusdm_ipc::err_log!(LOG_TAG, "{DRM_NOT_IMPLEMENTED}");
+            std::process::exit(DRM_NOT_IMPLEMENTED_EXIT)
+        }
     }
 }
 

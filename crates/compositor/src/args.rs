@@ -10,6 +10,8 @@ pub enum BackendKind {
     Nested,
     /// No window, used by tests.
     Headless,
+    /// The real session: DRM / KMS on a VT, libinput, libseat.
+    Drm,
 }
 
 /// Parsed command line.
@@ -34,34 +36,39 @@ fn _parse_size(text: &str) -> Result<(i32, i32), String> {
 
 /// Parses the arguments (without the program name).
 ///
-/// Exactly one of `--nested` or `--headless` is required; `--size WxH` and
+/// Exactly one of `--nested`, `--headless` or `--drm` is required;
+/// `--size WxH` (not with `--drm`: the monitors give the size) and
 /// `--startup COMMAND` are optional.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut backend: Option<BackendKind> = None;
-    let mut size = DEFAULT_SIZE;
+    let mut size: Option<(i32, i32)> = None;
     let mut startup: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let kind = match arg.as_str() {
             "--nested" => Some(BackendKind::Nested),
             "--headless" => Some(BackendKind::Headless),
+            "--drm" => Some(BackendKind::Drm),
             _ => None,
         };
         if let Some(kind) = kind {
             if backend.is_some() {
-                return Err("only one of --nested or --headless is allowed".into());
+                return Err("only one of --nested, --headless or --drm is allowed".into());
             }
             backend = Some(kind);
             continue;
         }
         match arg.as_str() {
-            "--size" => size = _parse_size(it.next().ok_or("--size needs a value")?)?,
+            "--size" => size = Some(_parse_size(it.next().ok_or("--size needs a value")?)?),
             "--startup" => startup = Some(it.next().ok_or("--startup needs a value")?.clone()),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
-    let backend = backend.ok_or("one of --nested or --headless is required")?;
-    Ok(Args { backend, size, startup })
+    let backend = backend.ok_or("one of --nested, --headless or --drm is required")?;
+    if backend == BackendKind::Drm && size.is_some() {
+        return Err("--size is not allowed with --drm (the monitors give the size)".into());
+    }
+    Ok(Args { backend, size: size.unwrap_or(DEFAULT_SIZE), startup })
 }
 
 #[cfg(test)]
@@ -88,11 +95,37 @@ mod tests {
 
     #[test]
     fn a_backend_is_required_and_bad_values_fail() {
-        assert!(parse_args(&s(&[])).unwrap_err().contains("--nested or --headless"));
+        assert!(parse_args(&s(&[])).unwrap_err().contains("--nested, --headless or --drm"));
         assert!(parse_args(&s(&["--nested", "--size", "big"])).is_err());
         assert!(parse_args(&s(&["--nested", "--size", "0x600"])).is_err());
         assert!(parse_args(&s(&["--nested", "--startup"])).is_err());
         assert!(parse_args(&s(&["--nested", "--headless"])).is_err());
         assert!(parse_args(&s(&["--nested", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn drm_selects_the_drm_backend() {
+        let a = parse_args(&s(&["--drm"])).unwrap();
+        assert_eq!((a.backend, a.startup), (BackendKind::Drm, None));
+    }
+
+    #[test]
+    fn drm_refuses_a_size() {
+        let e = parse_args(&s(&["--drm", "--size", "800x600"])).unwrap_err();
+        assert!(e.contains("--size"), "{e}");
+        let e = parse_args(&s(&["--size", "800x600", "--drm"])).unwrap_err();
+        assert!(e.contains("--size"), "{e}");
+    }
+
+    #[test]
+    fn drm_is_exclusive_with_the_other_backends() {
+        assert!(parse_args(&s(&["--drm", "--nested"])).is_err());
+        assert!(parse_args(&s(&["--headless", "--drm"])).is_err());
+    }
+
+    #[test]
+    fn drm_takes_a_startup_command() {
+        let a = parse_args(&s(&["--drm", "--startup", "sh /tmp/x"])).unwrap();
+        assert_eq!((a.backend, a.startup.as_deref()), (BackendKind::Drm, Some("sh /tmp/x")));
     }
 }

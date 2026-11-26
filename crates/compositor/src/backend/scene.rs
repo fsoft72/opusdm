@@ -1,0 +1,482 @@
+//! The scene of an output, shared by every backend that draws: the render
+//! elements of the windows (with their opacity and frames), the layer
+//! surfaces, the snap zone preview, the window menu and the window
+//! switcher (`scene_elements`), and what is drawn with the pointer
+//! (`cursor_elements`). The nested window, the screen captures and the
+//! DRM outputs all draw this one list, so they cannot drift.
+//!
+//! Ownership: a backend owns one `SceneCache` for the whole run, in the
+//! state of its frame timer (nested) or of its outputs (DRM). It keeps the
+//! snap preview buffer and the drawn title bars between frames; dropping it
+//! only drops those images (they are drawn again on the next frame of a new
+//! cache). `SceneParts` lives for one frame: built by `SceneCache::parts`,
+//! read by `scene_elements` for the screen and for the captures of that
+//! frame, then dropped.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use smithay::{
+    backend::renderer::{
+        element::{
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            render_elements,
+            solid::{SolidColorBuffer, SolidColorRenderElement},
+            surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+            AsRenderElements, Kind,
+        },
+        ImportAll, ImportMem, Renderer,
+    },
+    desktop::{layer_map_for_output, LayerMap, LayerSurface, PopupManager, Window},
+    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    output::Output,
+    utils::{Logical, Point, Scale},
+    wayland::{compositor::with_states, shell::wlr_layer::Layer},
+};
+
+use crate::decor::render::WindowDecor;
+use crate::draw::DRAW_SCALE;
+use crate::geometry::Rect;
+use crate::menu::{render::MenuImages, MenuLayout};
+use crate::state::{State, LOG_TAG};
+use crate::switcher::render::{switcher_rect, switcher_size};
+use crate::wm::WindowId;
+
+/// The same kind of frame error is logged at most once in this period.
+const ERROR_LOG_PERIOD: Duration = Duration::from_secs(1);
+
+/// Colour of the snap zone preview while a window is dragged: a light blue
+/// at 30% (premultiplied RGBA, as `SolidColorRenderElement` draws it).
+const SNAP_PREVIEW_COLOR: [f32; 4] = [0.33 * 0.3, 0.6 * 0.3, 0.95 * 0.3, 0.3];
+
+render_elements! {
+    /// What a backend draws: client surfaces, the compositor drawn images
+    /// (title bars, the window menu, the window switcher) and the solid
+    /// colours (snap zone preview, frame borders).
+    pub SceneElement<R> where R: ImportAll + ImportMem;
+    Surface=WaylandSurfaceRenderElement<R>,
+    Image=MemoryRenderBufferRenderElement<R>,
+    Solid=SolidColorRenderElement,
+}
+
+/// Limits how often one kind of error is logged.
+#[derive(Debug, Default)]
+pub struct ErrorThrottle {
+    /// Last time each kind was logged.
+    last: HashMap<&'static str, Instant>,
+}
+
+impl ErrorThrottle {
+    /// True when an error of `kind` at `now` must be logged: the first one,
+    /// or the first one at least `ERROR_LOG_PERIOD` after the last logged.
+    fn should_log(&mut self, kind: &'static str, now: Instant) -> bool {
+        let due = self.last.get(kind).is_none_or(|t| now.saturating_duration_since(*t) >= ERROR_LOG_PERIOD);
+        if due {
+            self.last.insert(kind, now);
+        }
+        due
+    }
+
+    /// Logs `message` with `err_log!` unless `kind` was logged less than
+    /// `ERROR_LOG_PERIOD` ago.
+    pub fn log(&mut self, kind: &'static str, message: &str) {
+        if !self.should_log(kind, Instant::now()) { return; }
+        opusdm_ipc::err_log!(LOG_TAG, "{kind}: {message}");
+    }
+}
+
+/// What the scene keeps between frames (see the module comment for who
+/// owns it).
+pub struct SceneCache {
+    /// The snap zone preview (one buffer for the whole run, so its element
+    /// keeps its id and the damage tracker follows its size).
+    snap_preview: SolidColorBuffer,
+    /// The drawn frames of the decorated windows, by window id: an entry
+    /// is made when a window is first drawn with a frame and dropped on the
+    /// first frame it is not (closed, hidden, no longer decorated).
+    decor: HashMap<WindowId, WindowDecor>,
+}
+
+/// What one frame draws for the frame of a decorated window.
+pub struct DecorDraw {
+    /// The title bar image and its box (`None` when drawing it failed, logged).
+    title: Option<(MemoryRenderBuffer, Rect)>,
+    /// The border buffers and their boxes.
+    borders: Vec<(SolidColorBuffer, Rect)>,
+    /// Opacity of the frame (the window's).
+    alpha: f32,
+}
+
+/// What one frame draws besides the client surfaces, built once per frame
+/// (`SceneCache::parts`) and used both for the screen and for the screen
+/// captures.
+pub struct SceneParts<'a> {
+    /// The open window menu: images and layout.
+    menu: Option<(MenuImages, MenuLayout)>,
+    /// The open window switcher: image and box.
+    switcher: Option<(MemoryRenderBuffer, Rect)>,
+    /// The snap zone preview: buffer and box.
+    preview: Option<(&'a SolidColorBuffer, Rect)>,
+    /// The frames of the decorated windows, by window id.
+    frames: HashMap<WindowId, DecorDraw>,
+}
+
+impl Default for SceneCache {
+    /// An empty cache: no title bar drawn yet, an empty preview buffer.
+    fn default() -> Self {
+        Self { snap_preview: SolidColorBuffer::new((0, 0), SNAP_PREVIEW_COLOR), decor: HashMap::new() }
+    }
+}
+
+impl SceneCache {
+    /// The parts of this frame: the snap zone preview sized to
+    /// `State::snap_preview`, the window menu, the window switcher and the
+    /// frames of the decorated windows (drawn again only when they
+    /// changed). A part that fails to draw is logged through `errors` (rate
+    /// limited) and left out.
+    pub fn parts<'a>(&'a mut self, state: &mut State, errors: &mut ErrorThrottle) -> SceneParts<'a> {
+        let Self { snap_preview, decor } = self;
+        let preview = state.snap_preview.map(|rect| {
+            snap_preview.update((rect.w, rect.h), SNAP_PREVIEW_COLOR);
+            (&*snap_preview, rect)
+        });
+        let menu = _menu_images(state, errors);
+        let switcher = _switcher_image(state, errors);
+        let frames = _decor_draws(state, decor, errors);
+        SceneParts { menu, switcher, preview, frames }
+    }
+}
+
+/// The images and the layout of the open window menu, drawn again only
+/// when its state changed (`WindowMenu::images`); `None` when no menu is
+/// open or drawing failed (logged, rate limited: the menu stays open and
+/// usable by keyboard, it is only not shown).
+fn _menu_images(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MenuImages, MenuLayout)> {
+    let theme = state.menu_theme;
+    let menu = state.menu.as_mut()?;
+    match menu.images(&theme, DRAW_SCALE) {
+        Ok(images) => Some((images, menu.layout())),
+        Err(e) => {
+            errors.log("window menu render", &e);
+            None
+        }
+    }
+}
+
+/// The image of the open window switcher and its box on the output,
+/// drawn again only when its rows, selection or scale changed
+/// (`WindowSwitcher::images`); `None` when it is closed or drawing failed
+/// (logged, rate limited: the switcher stays usable by keyboard, it is only
+/// not shown).
+fn _switcher_image(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MemoryRenderBuffer, Rect)> {
+    let theme = state.menu_theme;
+    let rows = state.switcher_rows()?;
+    let rect = switcher_rect(switcher_size(rows.len(), &theme), state.output_area());
+    let switcher = state.switcher.as_mut()?;
+    match switcher.image(rows, &theme, DRAW_SCALE) {
+        Ok(image) => Some((image, rect)),
+        Err(e) => {
+            errors.log("window switcher render", &e);
+            None
+        }
+    }
+}
+
+/// What to draw for the frames of the decorated windows this frame, by
+/// window id (`State::decor_views`), from the cache `decor` (title images
+/// drawn again only when their state changed); the cache entries of the
+/// windows without a frame now are dropped. A title that fails to draw is
+/// logged (rate limited) and left out: the borders are still drawn.
+fn _decor_draws(
+    state: &State,
+    decor: &mut HashMap<WindowId, WindowDecor>,
+    errors: &mut ErrorThrottle,
+) -> HashMap<WindowId, DecorDraw> {
+    let views = state.decor_views();
+    decor.retain(|id, _| views.iter().any(|v| v.id == *id));
+    let theme = state.decor_theme;
+    let mut draws = HashMap::new();
+    for view in views {
+        let cache = decor.entry(view.id).or_default();
+        let (w, h) = crate::decor::render::title_image_size(view.frame.w, &theme);
+        let title = match cache.title_image(view.title.clone(), &state.title_layout, &theme, DRAW_SCALE) {
+            Ok(image) => Some((image, Rect { x: view.frame.x, y: view.frame.y, w, h })),
+            Err(e) => {
+                errors.log("title bar render", &e);
+                None
+            }
+        };
+        let colour = if view.title.active { theme.active_border } else { theme.inactive_border };
+        let borders = cache.borders(view.frame, view.insets, colour);
+        draws.insert(view.id, DecorDraw { title, borders, alpha: view.alpha });
+    }
+    draws
+}
+
+/// Top left corner of `output` in the space; the origin (logged) when the
+/// output is not mapped, as `State::output_area`.
+fn _output_origin(state: &State, output: &Output) -> Point<i32, Logical> {
+    let Some(geo) = state.space.output_geometry(output) else {
+        opusdm_ipc::err_log!(LOG_TAG, "output {} is not mapped in the space", output.name());
+        return Point::from((0, 0));
+    };
+    geo.loc
+}
+
+/// Render elements of the scene of `output`, front to back (the reverse of
+/// the drawing order BACKGROUND, BOTTOM, windows bottom to top, TOP, the
+/// topmost window when it is fullscreen, OVERLAY, the snap zone preview,
+/// the window menu, its submenu, the window switcher); the screen puts the
+/// pointer (`cursor_elements`) in front, a screen capture does not. Popups
+/// come with their parent, just above it, and the frame of a decorated
+/// window just below it; the order matches the hit test of `input.rs` (the
+/// open menu takes every click before it; the switcher and the preview take
+/// no click). The one list for the screen and the captures, so they cannot
+/// drift. `parts` are this frame's (`SceneCache::parts`); a texture upload
+/// failure is logged through `errors` (rate limited) and that image is left
+/// out.
+pub fn scene_elements<R>(
+    renderer: &mut R,
+    state: &State,
+    output: &Output,
+    parts: &SceneParts,
+    errors: &mut ErrorThrottle,
+) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let origin = _output_origin(state, output);
+    let frames = &parts.frames;
+    let mut elements = Vec::new();
+    if let Some((image, rect)) = &parts.switcher {
+        elements.extend(_image_element(renderer, image, *rect, origin, None, "window switcher texture", errors));
+    }
+    if let Some((images, layout)) = &parts.menu {
+        elements.extend(_menu_elements(renderer, images, layout, origin, errors));
+    }
+    if let Some((buffer, rect)) = parts.preview {
+        let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical(1);
+        let element = SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(1.0), 1.0, Kind::Unspecified);
+        elements.push(SceneElement::Solid(element));
+    }
+    let map = layer_map_for_output(output);
+    let layers = |layer: Layer| -> Vec<LayerSurface> { map.layers_on(layer).rev().cloned().collect() };
+    let fullscreen = _fullscreen_top(state);
+    for layer in layers(Layer::Overlay) {
+        elements.extend(_layer_elements(renderer, &map, &layer));
+    }
+    if let Some(window) = &fullscreen {
+        elements.extend(_window_elements(renderer, state, window, origin, frames, errors));
+    }
+    for layer in layers(Layer::Top) {
+        elements.extend(_layer_elements(renderer, &map, &layer));
+    }
+    for window in state.space.elements().rev().filter(|w| Some(*w) != fullscreen.as_ref()) {
+        elements.extend(_window_elements(renderer, state, window, origin, frames, errors));
+    }
+    for layer in layers(Layer::Bottom).into_iter().chain(layers(Layer::Background)) {
+        elements.extend(_layer_elements(renderer, &map, &layer));
+    }
+    elements
+}
+
+/// Elements of the window menu, front to back: the open submenu, then the
+/// menu, each at its box of `layout`. A texture upload failure is logged
+/// (rate limited) and that image is left out of the frame.
+fn _menu_elements<R>(
+    renderer: &mut R,
+    images: &MenuImages,
+    layout: &MenuLayout,
+    origin: Point<i32, Logical>,
+    errors: &mut ErrorThrottle,
+) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let submenu = images.submenu.as_ref().zip(layout.submenu.as_ref().map(|(_, rect, _)| *rect));
+    submenu
+        .into_iter()
+        .chain([(&images.menu, layout.menu)])
+        .filter_map(|(buffer, rect)| _image_element(renderer, buffer, rect, origin, None, "window menu texture", errors))
+        .collect()
+}
+
+/// The element of the compositor drawn image `buffer` at the box `rect`
+/// (output coordinates, placed at `DRAW_SCALE`, the scale it was drawn
+/// at), with `alpha` (`None`: opaque); `None` when the texture upload
+/// fails (logged as `kind`, rate limited: the image is left out of the
+/// frame).
+fn _image_element<R>(
+    renderer: &mut R,
+    buffer: &MemoryRenderBuffer,
+    rect: Rect,
+    origin: Point<i32, Logical>,
+    alpha: Option<f32>,
+    kind: &'static str,
+    errors: &mut ErrorThrottle,
+) -> Option<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_f64().to_physical(f64::from(DRAW_SCALE));
+    match MemoryRenderBufferRenderElement::from_buffer(renderer, loc, buffer, alpha, None, None, Kind::Unspecified) {
+        Ok(element) => Some(SceneElement::Image(element)),
+        Err(e) => {
+            errors.log(kind, &e.to_string());
+            None
+        }
+    }
+}
+
+/// The topmost window when it is fullscreen (drawn above TOP, as hit).
+fn _fullscreen_top(state: &State) -> Option<Window> {
+    let top = state.space.elements().next_back()?;
+    let wl = top.toplevel()?.wl_surface();
+    state.windows.get(wl).is_some_and(|i| i.fullscreen).then(|| top.clone())
+}
+
+/// Elements of `window` with its popups and its frame, at its place in the
+/// space, front to back (popups first, as Smithay's
+/// `Window::render_elements`, then the surface tree, then the frame of
+/// `frames`, title image and borders). The toplevel surface tree and the
+/// frame are drawn with the window opacity (`State::effective_opacity`,
+/// read from `State::wm` every frame); its popups (menus) are always
+/// opaque, as picom's menu rule on X11.
+fn _window_elements<R>(
+    renderer: &mut R,
+    state: &State,
+    window: &Window,
+    origin: Point<i32, Logical>,
+    frames: &HashMap<WindowId, DecorDraw>,
+    errors: &mut ErrorThrottle,
+) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    // Every element of the space has a location: no per-frame log for the impossible case.
+    let Some(loc) = state.space.element_location(window) else { return Vec::new() };
+    let render_loc = (loc - window.geometry().loc - origin).to_physical(1);
+    let Some(toplevel) = window.toplevel() else {
+        return AsRenderElements::<R>::render_elements(window, renderer, render_loc, Scale::from(1.0), 1.0);
+    };
+    let surface = toplevel.wl_surface();
+    let percent = state.windows.get(surface).map_or(100, |info| state.effective_opacity(info));
+    let alpha = f32::from(percent) / 100.0;
+    let mut elements: Vec<SceneElement<R>> = Vec::new();
+    for (popup, popup_offset) in PopupManager::popups_for_surface(surface) {
+        let offset = (window.geometry().loc + popup_offset - popup.geometry().loc).to_physical(1);
+        elements.extend(render_elements_from_surface_tree(
+            renderer,
+            popup.wl_surface(),
+            render_loc + offset,
+            Scale::from(1.0),
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+    elements.extend(render_elements_from_surface_tree(renderer, surface, render_loc, Scale::from(1.0), alpha, Kind::Unspecified));
+    let Some(frame) = state.windows.get(surface).and_then(|info| frames.get(&info.id)) else { return elements };
+    if let Some((image, rect)) = &frame.title {
+        elements.extend(_image_element(renderer, image, *rect, origin, Some(frame.alpha), "title bar texture", errors));
+    }
+    for (buffer, rect) in &frame.borders {
+        let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical(1);
+        let element = SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(1.0), frame.alpha, Kind::Unspecified);
+        elements.push(SceneElement::Solid(element));
+    }
+    elements
+}
+
+/// Elements of the layer surface `layer` with its popups; the surface
+/// origin is its layer map geometry minus the bbox offset (as the hit test).
+fn _layer_elements<R>(renderer: &mut R, map: &LayerMap, layer: &LayerSurface) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    // `layer` comes from this map, so it has a geometry: no per-frame log.
+    let Some(geo) = map.layer_geometry(layer) else { return Vec::new() };
+    let loc = geo.loc - layer.bbox().loc;
+    AsRenderElements::<R>::render_elements(layer, renderer, loc.to_physical(1), Scale::from(1.0), 1.0)
+}
+
+/// Elements drawn with the pointer on `output`, front to back: the client
+/// cursor surface at the pointer minus its hotspot (none for a named or
+/// hidden cursor: the nested host window shows a named one itself, a
+/// backend with a software cursor adds its own image), then the drag icon.
+/// Not in a screen capture.
+pub fn cursor_elements<R>(renderer: &mut R, state: &State, output: &Output) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let origin = _output_origin(state, output);
+    let mut elements = _client_cursor_elements(renderer, state, origin);
+    elements.extend(_drag_icon_elements(renderer, state, origin));
+    elements
+}
+
+/// Render elements of the drag icon of the drag in progress, at the
+/// pointer plus its offset, below the cursor; empty with no drag or no
+/// icon. Like the cursor it is not in a screen capture.
+fn _drag_icon_elements<R>(renderer: &mut R, state: &State, origin: Point<i32, Logical>) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let Some((icon, loc)) = state.drag_icon() else { return Vec::new() };
+    let loc = loc - origin;
+    render_elements_from_surface_tree(renderer, &icon, loc.to_physical(1), Scale::from(1.0), 1.0, Kind::Unspecified)
+}
+
+/// Render elements of the cursor surface of the client with the pointer
+/// (empty for a named or hidden cursor).
+fn _client_cursor_elements<R>(renderer: &mut R, state: &State, origin: Point<i32, Logical>) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let CursorImageStatus::Surface(surface) = &state.cursor_status else { return Vec::new() };
+    // The seat always has a pointer (`add_input_devices`); the input paths log its absence.
+    let Some(pointer) = state.seat.get_pointer() else { return Vec::new() };
+    let hotspot = with_states(surface, |states| {
+        states.data_map.get::<CursorImageSurfaceData>().and_then(|d| d.lock().ok().map(|a| a.hotspot))
+    })
+    .unwrap_or_default();
+    let loc = pointer.current_location().to_i32_round() - hotspot - origin;
+    render_elements_from_surface_tree(renderer, surface, loc.to_physical(1), Scale::from(1.0), 1.0, Kind::Cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_error_of_a_kind_is_logged() {
+        let mut t = ErrorThrottle::default();
+        assert!(t.should_log("bind", Instant::now()));
+    }
+
+    #[test]
+    fn the_same_error_is_logged_at_most_once_per_period() {
+        let mut t = ErrorThrottle::default();
+        let start = Instant::now();
+        assert!(t.should_log("bind", start));
+        assert!(!t.should_log("bind", start + Duration::from_millis(500)));
+        assert!(t.should_log("bind", start + ERROR_LOG_PERIOD));
+        assert!(!t.should_log("bind", start + ERROR_LOG_PERIOD + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn each_kind_of_error_has_its_own_period() {
+        let mut t = ErrorThrottle::default();
+        let start = Instant::now();
+        assert!(t.should_log("bind", start));
+        assert!(t.should_log("submit", start));
+        assert!(!t.should_log("bind", start));
+    }
+}

@@ -18,7 +18,18 @@ signal-hook.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cairo-rs = "0.21"
 pangocairo = "0.21"
-smithay = { version = "0.7", default-features = false, features = ["backend_winit", "desktop", "wayland_frontend"] }
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_winit",
+    "desktop",
+    "wayland_frontend",
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_libinput",
+    "backend_udev",
+    "backend_session_libseat",
+    "renderer_gl",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true
