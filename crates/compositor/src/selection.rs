@@ -98,12 +98,22 @@ impl State {
     /// when a dead drag was ended.
     pub fn cancel_dead_drag(&mut self) -> bool {
         if !self.drag.as_ref().is_some_and(Drag::is_dead) { return false; }
+        self.end_drag("its source is gone")
+    }
+
+    /// Ends the drag in progress without a drop, logging `why`: a pointer
+    /// motion onto nothing sends `leave` to the target and deactivates its
+    /// offer, then the grab ends and the surface under the pointer gets the
+    /// pointer back (see `cancel_dead_drag`, the session pause). False
+    /// when there is no drag, or no pointer (logged, the drag forgotten).
+    pub fn end_drag(&mut self, why: &str) -> bool {
+        if self.drag.is_none() { return false; }
         let Some(pointer) = self.seat.get_pointer() else {
-            opusdm_ipc::err_log!(LOG_TAG, "drag: its source is gone but the seat has no pointer: not cancelled, forgotten");
+            opusdm_ipc::err_log!(LOG_TAG, "drag: {why} but the seat has no pointer: not cancelled, forgotten");
             self.drag = None;
             return false;
         };
-        opusdm_ipc::debug_log!(LOG_TAG, "drag: its source is gone, ending the drag");
+        opusdm_ipc::debug_log!(LOG_TAG, "drag: {why}, ending the drag");
         let time = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         let location = pointer.current_location();
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time };

@@ -24,7 +24,7 @@ mod wm;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: opusdm-compositor --nested|--headless [--size WxH] [--startup COMMAND]";
+const USAGE: &str = "usage: opusdm-compositor --nested|--headless|--drm [--size WxH (not with --drm)] [--startup COMMAND]";
 
 /// Initializes logging to stderr: `warn`, or `debug` when `OPUSDM_DEBUG` is set.
 fn init_logging() {

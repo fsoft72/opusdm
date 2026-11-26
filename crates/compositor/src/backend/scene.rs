@@ -42,6 +42,10 @@ use crate::state::{State, LOG_TAG};
 use crate::switcher::render::{switcher_rect, switcher_size};
 use crate::wm::WindowId;
 
+/// Colour of the output where nothing is drawn (RGBA), on the screen and in
+/// the screen captures.
+pub const CLEAR_COLOR: [f32; 4] = [0.1, 0.1, 0.1, 1.0];
+
 /// The same kind of frame error is logged at most once in this period.
 const ERROR_LOG_PERIOD: Duration = Duration::from_secs(1);
 
@@ -213,11 +217,12 @@ fn _decor_draws(
     draws
 }
 
-/// Top left corner of `output` in the space; the origin (logged) when the
-/// output is not mapped, as `State::output_area`.
-fn _output_origin(state: &State, output: &Output) -> Point<i32, Logical> {
+/// Top left corner of `output` in the space; the origin when the output is
+/// not mapped (logged through `errors`, rate limited: it is asked twice a
+/// frame, and an unplugged output can be asked for until it is dropped).
+fn _output_origin(state: &State, output: &Output, errors: &mut ErrorThrottle) -> Point<i32, Logical> {
     let Some(geo) = state.space.output_geometry(output) else {
-        opusdm_ipc::err_log!(LOG_TAG, "output {} is not mapped in the space", output.name());
+        errors.log("output not mapped", &format!("output {} is not mapped in the space", output.name()));
         return Point::from((0, 0));
     };
     geo.loc
@@ -246,7 +251,7 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
-    let origin = _output_origin(state, output);
+    let origin = _output_origin(state, output, errors);
     let frames = &parts.frames;
     let mut elements = Vec::new();
     if let Some((image, rect)) = &parts.switcher {
@@ -408,13 +413,13 @@ where
 /// cursor surface at the pointer minus its hotspot (none for a named or
 /// hidden cursor: the nested host window shows a named one itself, a
 /// backend with a software cursor adds its own image), then the drag icon.
-/// Not in a screen capture.
-pub fn cursor_elements<R>(renderer: &mut R, state: &State, output: &Output) -> Vec<SceneElement<R>>
+/// Not in a screen capture. An unmapped output is logged through `errors`.
+pub fn cursor_elements<R>(renderer: &mut R, state: &State, output: &Output, errors: &mut ErrorThrottle) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
-    let origin = _output_origin(state, output);
+    let origin = _output_origin(state, output, errors);
     let mut elements = _client_cursor_elements(renderer, state, origin);
     elements.extend(_drag_icon_elements(renderer, state, origin));
     elements

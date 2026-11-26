@@ -65,6 +65,16 @@ pub const LOG_TAG: &str = "opusdm-compositor";
 /// Name of the seat advertised to clients.
 const SEAT_NAME: &str = "seat0";
 
+/// Why `session_paused` closes the window menu, the switcher and the drag.
+const SESSION_PAUSED: &str = "the session was paused";
+
+/// What switches the virtual terminal: the seat session of the DRM backend
+/// (libseat). The nested and headless backends have none.
+pub trait VtSwitch {
+    /// Asks the seat to switch to the virtual terminal `vt`; the error says why it could not.
+    fn change_vt(&mut self, vt: i32) -> Result<(), String>;
+}
+
 /// What the compositor keeps about a toplevel: its `Window` and the state
 /// of the window manager.
 #[derive(Debug, Clone)]
@@ -267,6 +277,18 @@ pub struct State {
     /// Pointer buttons whose press the window menu took: their release is
     /// swallowed too, so no client sees half a click.
     pub swallowed_buttons: HashSet<u32>,
+    /// Pointer buttons pressed and not released yet (`pointer_button`): a
+    /// session pause releases them (`session_paused`).
+    pub held_buttons: HashSet<u32>,
+    /// False between `session_paused` and `session_resumed` (a VT switched
+    /// away on DRM, `debug/session` on headless): the DRM backend drops the
+    /// input that still comes while it is false.
+    pub session_active: bool,
+    /// The seat session that switches the virtual terminal (Ctrl+Alt+Fn):
+    /// the DRM backend sets it to a clone of its libseat session for the
+    /// whole run; `None` on the nested and headless backends (a VT key is
+    /// then only logged).
+    pub vt: Option<Box<dyn VtSwitch>>,
     /// Show-desktop mode (`Super+d`): the ids of the windows it minimized,
     /// restored by the next toggle when still alive; `None` when the mode
     /// is off. Only ids: a closed window is simply skipped.
@@ -361,6 +383,9 @@ impl State {
             menu: None,
             menu_theme: MenuTheme::load(),
             swallowed_buttons: HashSet::new(),
+            held_buttons: HashSet::new(),
+            session_active: true,
+            vt: None,
             show_desktop: None,
             mru: Vec::new(),
             switcher: None,
@@ -397,6 +422,107 @@ impl State {
         }
         opusdm_ipc::debug_log!(LOG_TAG, "reload: {:?}, {} errors", self.wm, errors.len());
         errors
+    }
+
+    /// A safety binding asked for the virtual terminal `vt`: the seat
+    /// session switches (the DRM backend then gets a session pause); with no
+    /// session (nested, headless) it is only logged.
+    pub fn switch_vt(&mut self, vt: i32) {
+        let Some(session) = self.vt.as_mut() else {
+            opusdm_ipc::debug_log!(LOG_TAG, "VT switch to {vt}: no seat session (nested or headless backend), nothing done");
+            return;
+        };
+        opusdm_ipc::debug_log!(LOG_TAG, "VT switch to {vt}");
+        if let Err(e) = session.change_vt(vt) {
+            opusdm_ipc::err_log!(LOG_TAG, "VT switch to {vt} failed: {e}");
+        }
+    }
+
+    /// The session was paused (VT switched away on DRM, `debug/session
+    /// {"active": false}` on headless): the window menu and the switcher
+    /// close with no action (so the releases below activate nothing), a
+    /// drag ends without a drop, a pressed title bar button is disarmed,
+    /// every held button and key is released to the clients (they never
+    /// see the releases made while the VT is away), and the grabs left (a
+    /// client menu's popup grab, any pointer grab) end. Then input is
+    /// ignored by the DRM backend until `session_resumed`.
+    pub fn session_paused(&mut self) {
+        if !self.session_active {
+            opusdm_ipc::debug_log!(LOG_TAG, "session pause: already paused, nothing to release");
+            return;
+        }
+        self.session_active = false;
+        self.close_window_menu(SESSION_PAUSED);
+        self.close_switcher(SESSION_PAUSED);
+        self.end_drag(SESSION_PAUSED);
+        let time = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+        self._release_held_input(time);
+        self._end_grabs(time);
+        opusdm_ipc::debug_log!(LOG_TAG, "session paused: held keys and buttons released, menu, switcher and grabs ended");
+    }
+
+    /// The session is active again (VT switched back): input is taken
+    /// again; the DRM backend redraws the whole output.
+    pub fn session_resumed(&mut self) {
+        if self.session_active {
+            opusdm_ipc::debug_log!(LOG_TAG, "session resume: already active");
+            return;
+        }
+        self.session_active = true;
+        opusdm_ipc::debug_log!(LOG_TAG, "session resumed");
+    }
+
+    /// Releases, at `time`, every held pointer button and key through
+    /// `pointer_button` / `keyboard_key` (so a grab ends on its button, a
+    /// swallowed key stays swallowed, the xkb state follows); a pressed
+    /// title bar button is disarmed first, so its release runs nothing.
+    fn _release_held_input(&mut self, time: u32) {
+        if let Some((id, button)) = self.frame_pointer.pressed.take() {
+            opusdm_ipc::debug_log!(LOG_TAG, "session paused: title button {button:?} of window {} disarmed", id.0);
+        }
+        let mut buttons: Vec<u32> = self.held_buttons.drain().collect();
+        buttons.sort_unstable();
+        for button in buttons {
+            opusdm_ipc::debug_log!(LOG_TAG, "session paused: releasing button {button:#x}");
+            self.pointer_button(button, false, time);
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            opusdm_ipc::err_log!(LOG_TAG, "session paused: the seat has no keyboard, keys not released");
+            return;
+        };
+        let mut keys: Vec<Keycode> = keyboard.pressed_keys().into_iter().collect();
+        keys.sort_unstable_by_key(|k| k.raw());
+        for key in keys {
+            opusdm_ipc::debug_log!(LOG_TAG, "session paused: releasing key {}", key.raw());
+            self.keyboard_key(key, false, time);
+        }
+    }
+
+    /// Ends the grabs still active at `time` after the releases: a popup
+    /// grab (its popups get `popup_done`, the keyboard goes back to their
+    /// root), then any pointer or keyboard grab left.
+    fn _end_grabs(&mut self, time: u32) {
+        let root = self.seat.get_keyboard().and_then(|k| k.grab_start_data()).and_then(|d| d.focus);
+        if let Some(root) = root {
+            opusdm_ipc::debug_log!(LOG_TAG, "session paused: ending the popup grab rooted at {}", root.id());
+            self.dismiss_popups_and_grabs(&root);
+        }
+        match self.seat.get_pointer() {
+            Some(pointer) if pointer.is_grabbed() => {
+                opusdm_ipc::debug_log!(LOG_TAG, "session paused: ending the pointer grab");
+                pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            }
+            Some(_) => {}
+            None => opusdm_ipc::err_log!(LOG_TAG, "session paused: the seat has no pointer, pointer grab not checked"),
+        }
+        match self.seat.get_keyboard() {
+            Some(keyboard) if keyboard.is_grabbed() => {
+                opusdm_ipc::debug_log!(LOG_TAG, "session paused: ending the keyboard grab");
+                keyboard.unset_grab(self);
+            }
+            Some(_) => {}
+            None => opusdm_ipc::err_log!(LOG_TAG, "session paused: the seat has no keyboard, keyboard grab not checked"),
+        }
     }
 
     /// Geometry of the output in the space.

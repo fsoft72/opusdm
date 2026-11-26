@@ -101,6 +101,8 @@ pub enum KeyRoute {
     Menu(MenuKey),
     /// A key for the open window switcher.
     Switcher(SwitcherKey),
+    /// A safety binding: switch to this virtual terminal (`vt_of`).
+    Vt(i32),
 }
 
 /// The window menu key of `sym`: arrows (keypad too), Return / KP_Enter
@@ -116,6 +118,23 @@ pub fn menu_key_of(sym: Keysym) -> Option<MenuKey> {
         _ => return None,
     };
     Some(key)
+}
+
+/// Number of virtual terminals the safety bindings reach (F1..F12).
+const VT_KEYS: u32 = 12;
+
+/// The virtual terminal a key press switches to: `XF86Switch_VT_n` as the
+/// keymap produces it (`modified`, Ctrl+Alt+Fn in the default xkb keymap,
+/// whatever the modifiers), or F1..F12 (`raw`, the layout independent
+/// keysym) with Ctrl and Alt held; `None` for any other key. The safety
+/// bindings of the compositor: matched before every other binding, the
+/// window menu, the window switcher and the grabs, and never configurable.
+pub fn vt_of(ctrl: bool, alt: bool, raw: Option<Keysym>, modified: Keysym) -> Option<i32> {
+    let switch = modified.raw().checked_sub(Keysym::XF86_Switch_VT_1.raw()).filter(|n| *n < VT_KEYS);
+    if let Some(n) = switch { return i32::try_from(n + 1).ok(); }
+    if !(ctrl && alt) { return None; }
+    let n = raw?.raw().checked_sub(Keysym::F1.raw()).filter(|n| *n < VT_KEYS)?;
+    i32::try_from(n + 1).ok()
 }
 
 /// One step of the pointer hit test.
@@ -253,6 +272,12 @@ impl State {
             return;
         };
         self.cancel_dead_drag();
+        // What is held now: a session pause (`session_paused`) releases it.
+        if pressed {
+            self.held_buttons.insert(button);
+        } else {
+            self.held_buttons.remove(&button);
+        }
         if pressed && self.menu.is_some() {
             self.frame_pointer.last_title_press = None;
             self.swallowed_buttons.insert(button);
@@ -467,7 +492,10 @@ impl State {
         pointer.frame(self);
     }
 
-    /// A key changed. A press that matches a binding (`HotkeyTable::lookup`,
+    /// A key changed. A press of a safety binding (Ctrl+Alt+F1..F12,
+    /// `vt_of`) switches the virtual terminal in every state (window menu,
+    /// switcher, grabs, no hub) and is swallowed with its release. A press
+    /// that matches a binding (`HotkeyTable::lookup`,
     /// on the layout independent keysym) is swallowed and its keycode
     /// recorded; the release (and a repeat press) of a recorded keycode is
     /// swallowed too, even when the modifiers were released first. While
@@ -500,6 +528,7 @@ impl State {
             Some(KeyRoute::Binding(binding, combo)) => self.run_binding(binding, &combo),
             Some(KeyRoute::Menu(key)) => self.window_menu_key(key),
             Some(KeyRoute::Switcher(key)) => self.switcher_key(key),
+            Some(KeyRoute::Vt(vt)) => self.switch_vt(vt),
             Some(KeyRoute::Swallowed) | None => {}
         }
         if self.switcher.is_some() {
@@ -507,7 +536,9 @@ impl State {
         }
     }
 
-    /// The hotkey filter of `keyboard_key`: `Intercept(Binding)` for a press
+    /// The hotkey filter of `keyboard_key`: `Intercept(Vt)` for a press of
+    /// a safety binding (`vt_of`, its keycode recorded), checked first so no
+    /// state and no table can take it; `Intercept(Binding)` for a press
     /// that matches a binding (its keycode recorded), `Intercept(Swallowed)`
     /// for a key event of a recorded keycode (its release forgets it), the
     /// window switcher's filter while the switcher is open, the window
@@ -523,6 +554,10 @@ impl State {
             if !self.swallowed_keys.remove(&keycode) { return FilterResult::Forward; }
             opusdm_ipc::debug_log!(LOG_TAG, "hotkey release of key {} swallowed", keycode.raw());
             return FilterResult::Intercept(KeyRoute::Swallowed);
+        }
+        if let Some(vt) = vt_of(mods.ctrl, mods.alt, handle.raw_latin_sym_or_raw_current_sym(), handle.modified_sym()) {
+            self.swallowed_keys.insert(keycode);
+            return FilterResult::Intercept(KeyRoute::Vt(vt));
         }
         // A switcher or a menu whose window went since the last refresh must not eat this key.
         self.check_switcher();
@@ -795,6 +830,28 @@ mod tests {
     #[test]
     fn nothing_under_the_pointer_is_no_hit() {
         assert_eq!(first_hit(probe(&[])), None);
+    }
+
+    #[test]
+    fn ctrl_alt_f_keys_switch_vt() {
+        assert_eq!(vt_of(true, true, Some(Keysym::F1), Keysym::F1), Some(1));
+        assert_eq!(vt_of(true, true, Some(Keysym::F12), Keysym::F12), Some(12));
+        assert_eq!(vt_of(true, true, Some(Keysym::F2), Keysym::XF86_Switch_VT_2), Some(2));
+    }
+
+    #[test]
+    fn the_xkb_vt_keysym_switches_vt_whatever_the_modifiers() {
+        assert_eq!(vt_of(false, false, Some(Keysym::F7), Keysym::XF86_Switch_VT_7), Some(7));
+        assert_eq!(vt_of(false, false, None, Keysym::XF86_Switch_VT_12), Some(12));
+    }
+
+    #[test]
+    fn f_keys_without_ctrl_and_alt_and_other_keys_do_not_switch_vt() {
+        assert_eq!(vt_of(true, false, Some(Keysym::F2), Keysym::F2), None);
+        assert_eq!(vt_of(false, true, Some(Keysym::F2), Keysym::F2), None);
+        assert_eq!(vt_of(true, true, Some(Keysym::a), Keysym::a), None);
+        assert_eq!(vt_of(true, true, Some(Keysym::F13), Keysym::F13), None);
+        assert_eq!(vt_of(true, true, Some(Keysym::BackSpace), Keysym::BackSpace), None);
     }
 
     #[test]

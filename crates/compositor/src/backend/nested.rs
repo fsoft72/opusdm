@@ -8,11 +8,8 @@
 //! returns, and dropping `LoopData` disconnects every client.
 //!
 //! Screen captures (wlr-screencopy): every frame tick, after the window is
-//! drawn, the captures queued in `State` are answered from one offscreen
-//! render of the same element list as the window (`scene::scene_elements`),
-//! read back with `ExportMem`. The cursor is not in that list; the snap zone
-//! preview is (a capture shows the screen as drawn, minus the cursor). The
-//! offscreen texture lives only for that render.
+//! drawn, the captures queued in `State` are answered by
+//! `capture::service_captures` from the same scene as the window.
 
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -20,22 +17,13 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
-        allocator::dmabuf::Dmabuf,
         egl::EGLDevice,
-        input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputEvent, KeyState, KeyboardKeyEvent,
-            PointerAxisEvent, PointerButtonEvent,
-        },
-        renderer::{
-            damage::OutputDamageTracker,
-            gles::{GlesRenderer, GlesTexture},
-            Bind, ExportMem, ImportDma, ImportMemWl, Offscreen,
-        },
+        input::{AbsolutePositionEvent, ButtonState, Event, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent},
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer, ImportDma, ImportMemWl},
         winit::{self, WinitEvent, WinitGraphicsBackend, WinitInput},
     },
-    delegate_dmabuf,
     desktop::{layer_map_for_output, utils::send_frames_surface_tree},
-    input::pointer::{AxisFrame, CursorIcon, CursorImageStatus},
+    input::pointer::{CursorIcon, CursorImageStatus},
     output::Mode,
     reexports::{
         calloop::{
@@ -44,17 +32,15 @@ use smithay::{
         },
         winit::{dpi::PhysicalSize, window::Window as WinitWindow},
     },
-    utils::{Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Size, Transform},
-    wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+    utils::{IsAlive, Logical, Physical, Point, Size, Transform},
+    wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal},
 };
 
-use smithay::backend::allocator::Fourcc;
-
-use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneCache, SceneElement, SceneParts};
-use super::{announce, housekeeping, new_output, setup_common, stop_on_quit, LoopData, REFRESH_MHZ};
+use super::capture::service_captures;
+use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneCache, SceneElement, SceneParts, CLEAR_COLOR};
+use super::{announce, axis_frame, housekeeping, import_dmabufs, new_output, setup_common, stop_on_quit, LoopData, REFRESH_MHZ};
 use crate::args::Args;
 use crate::draw::DRAW_SCALE;
-use crate::protocols::screencopy::{crop_xrgb, rgba_to_xrgb, PendingCapture};
 use crate::state::{State, LOG_TAG};
 
 /// Name of the nested output.
@@ -66,17 +52,10 @@ const WINDOW_TITLE: &str = "OpusDM compositor (nested)";
 /// Period of the frame timer.
 const TICK: Duration = Duration::from_millis(16);
 
-/// Color of the output where nothing is drawn (RGBA).
-const CLEAR_COLOR: [f32; 4] = [0.1, 0.1, 0.1, 1.0];
-
 /// The GL framebuffer of the window is upside down: the damage tracker
 /// renders with this transform (as smallvil and anvil do), the output
 /// advertised to the clients stays `Normal`.
 const RENDER_TRANSFORM: Transform = Transform::Flipped180;
-
-/// Pixel format of the offscreen capture texture and of its read back
-/// (RGBA bytes, readable on every GLES 2 implementation).
-const CAPTURE_FOURCC: Fourcc = Fourcc::Abgr8888;
 
 /// Cursor shown by the host window itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +119,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         .handle()
         .insert_source(Timer::immediate(), move |_, _, data| _tick(&mut frame, data, &signal))
         .map_err(|e| format!("frame timer: {e}"))?;
-    announce(&mut state, args, &common.socket_name)?;
+    announce(&mut state, args, &common.socket_name, false)?;
     let mut data = LoopData { state, display: common.display };
     event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"))?;
     opusdm_ipc::debug_log!(LOG_TAG, "nested loop ended, disconnecting the clients");
@@ -188,21 +167,6 @@ fn _hardware_render_device(backend: &mut WinitGraphicsBackend<GlesRenderer>) -> 
     let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(meta.rdev())
 }
-
-impl DmabufHandler for State {
-    /// The dmabuf state.
-    fn dmabuf_state(&mut self) -> &mut DmabufState {
-        &mut self.dmabuf_state
-    }
-
-    /// Queues the dmabuf: the renderer lives in the frame timer, which
-    /// imports it and answers the notifier on its next frame.
-    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
-        self.pending_dmabufs.push((dmabuf, notifier));
-    }
-}
-
-delegate_dmabuf!(State);
 
 /// Handles one winit event: input goes to the seat, a resize changes the
 /// output mode, losing the focus releases what is held, a close quits.
@@ -288,32 +252,10 @@ fn _on_input(state: &mut State, input: InputEvent<WinitInput>, pressed_buttons: 
             }
             state.pointer_button(button, pressed, event.time_msec());
         }
-        InputEvent::PointerAxis { event } => state.pointer_axis(_axis_frame(&event)),
+        InputEvent::PointerAxis { event } => state.pointer_axis(axis_frame(&event)),
         InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. } => {}
         other => opusdm_ipc::debug_log!(LOG_TAG, "winit input ignored: {other:?}"),
     }
-}
-
-/// Builds the scroll frame of a winit wheel event (as anvil).
-fn _axis_frame(event: &impl PointerAxisEvent<WinitInput>) -> AxisFrame {
-    let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
-    for axis in [Axis::Horizontal, Axis::Vertical] {
-        let discrete = event.amount_v120(axis);
-        let amount = event.amount(axis).unwrap_or_else(|| discrete.unwrap_or(0.0) * 15.0 / 120.0);
-        if amount == 0.0 { continue; }
-        frame = frame.relative_direction(axis, event.relative_direction(axis)).value(axis, amount);
-        if let Some(discrete) = discrete {
-            frame = frame.v120(axis, discrete as i32);
-        }
-    }
-    if event.source() == AxisSource::Finger {
-        for axis in [Axis::Horizontal, Axis::Vertical] {
-            if event.amount(axis) == Some(0.0) {
-                frame = frame.stop(axis);
-            }
-        }
-    }
-    frame
 }
 
 /// One frame tick: stops the loop on a quit request, else answers the
@@ -321,7 +263,7 @@ fn _axis_frame(event: &impl PointerAxisEvent<WinitInput>) -> AxisFrame {
 /// shared housekeeping.
 fn _tick(frame: &mut Frame, data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
     if stop_on_quit(data, signal) { return TimeoutAction::Drop; }
-    _import_dmabufs(frame, &mut data.state);
+    import_dmabufs(frame.backend.renderer(), &mut data.state);
     _render(frame, &mut data.state);
     data.state.send_frames();
     _send_cursor_frame(&data.state);
@@ -329,23 +271,9 @@ fn _tick(frame: &mut Frame, data: &mut LoopData, signal: &LoopSignal) -> Timeout
     TimeoutAction::ToDuration(TICK)
 }
 
-/// Imports the dmabufs queued by `dmabuf_imported` and answers each notifier.
-fn _import_dmabufs(frame: &mut Frame, state: &mut State) {
-    for (dmabuf, notifier) in std::mem::take(&mut state.pending_dmabufs) {
-        if let Err(e) = frame.backend.renderer().import_dmabuf(&dmabuf, None) {
-            opusdm_ipc::err_log!(LOG_TAG, "dmabuf import failed: {e}");
-            notifier.failed();
-            continue;
-        }
-        if let Err(e) = notifier.successful::<State>() {
-            opusdm_ipc::err_log!(LOG_TAG, "dmabuf import: the client buffer is gone: {e}");
-        }
-    }
-}
-
 /// Renders one frame into the host window (`_render_window`), then
 /// answers the pending screen captures from the same scene
-/// (`_service_captures`).
+/// (`capture::service_captures`).
 fn _render(frame: &mut Frame, state: &mut State) {
     let host_cursor = _update_cursor(state);
     if frame.host_cursor != Some(host_cursor) {
@@ -360,7 +288,7 @@ fn _render(frame: &mut Frame, state: &mut State) {
     let Frame { backend, damage, errors, presented, scene, .. } = frame;
     let parts = scene.parts(state, errors);
     _render_window(backend, damage, presented, state, &parts, errors);
-    _service_captures(backend.renderer(), state, &parts, errors);
+    service_captures(backend.renderer(), state, &parts, errors);
 }
 
 /// Draws the scene `parts` and the client surfaces into the host window:
@@ -391,7 +319,7 @@ fn _render_window(
             Ok(bound) => bound,
             Err(e) => return errors.log("frame bind", &e.to_string()),
         };
-        let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, &state.output);
+        let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, &state.output, errors);
         elements.extend(scene_elements(renderer, state, &state.output, parts, errors));
         match damage.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => result.damage.cloned(),
@@ -403,56 +331,6 @@ fn _render_window(
         Ok(()) => *presented = true,
         Err(e) => errors.log("frame submit", &e.to_string()),
     }
-}
-
-/// Answers the screen captures queued in `state`: one offscreen render of
-/// the scene for all of them, each cropped to its region. A failed render
-/// fails every capture of this tick (logged by `complete_capture`).
-fn _service_captures(renderer: &mut GlesRenderer, state: &mut State, parts: &SceneParts, errors: &mut ErrorThrottle) {
-    let captures = state.take_pending_captures();
-    if captures.is_empty() { return; }
-    let area = state.output_area();
-    let full = _capture_output(renderer, state, parts, errors);
-    for capture in captures {
-        let pixels = _capture_pixels(state, &capture, &full, (area.w, area.h));
-        state.complete_capture(capture, pixels);
-    }
-}
-
-/// The pixels of `capture` cut out of the output picture `full` (of
-/// `size`); an error when the render failed or the capture is not of the
-/// nested output.
-fn _capture_pixels(state: &State, capture: &PendingCapture, full: &Result<Vec<u8>, String>, size: (i32, i32)) -> Result<Vec<u8>, String> {
-    if capture.output != state.output { return Err(format!("output {} is not the nested output", capture.output.name())); }
-    let full = full.as_ref().map_err(Clone::clone)?;
-    crop_xrgb(full, size, capture.region)
-}
-
-/// The whole output as a top-down `Xrgb8888` picture: the scene (no
-/// cursor) rendered into an offscreen texture and read back.
-fn _capture_output(
-    renderer: &mut GlesRenderer,
-    state: &State,
-    parts: &SceneParts,
-    errors: &mut ErrorThrottle,
-) -> Result<Vec<u8>, String> {
-    let area = state.output_area();
-    if area.w <= 0 || area.h <= 0 { return Err(format!("the output has no size ({}x{})", area.w, area.h)); }
-    let size = Size::<i32, BufferCoord>::from((area.w, area.h));
-    let mut texture: GlesTexture = Offscreen::<GlesTexture>::create_buffer(renderer, CAPTURE_FOURCC, size)
-        .map_err(|e| format!("capture texture: {e}"))?;
-    let elements = scene_elements(renderer, state, &state.output, parts, errors);
-    // A texture is not upside down: `Normal` puts the top row first in memory.
-    let mut damage = OutputDamageTracker::new((area.w, area.h), f64::from(DRAW_SCALE), Transform::Normal);
-    let mut target = renderer.bind(&mut texture).map_err(|e| format!("capture bind: {e}"))?;
-    damage
-        .render_output(renderer, &mut target, 0, &elements, CLEAR_COLOR)
-        .map_err(|e| format!("capture render: {e:?}"))?;
-    let mapping = renderer
-        .copy_framebuffer(&target, Rectangle::from_size(size), CAPTURE_FOURCC)
-        .map_err(|e| format!("capture read back: {e}"))?;
-    let rgba = renderer.map_texture(&mapping).map_err(|e| format!("capture map: {e}"))?;
-    Ok(rgba_to_xrgb(rgba))
 }
 
 /// Resets a cursor surface that died to the default cursor and returns

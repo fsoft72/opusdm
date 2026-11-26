@@ -35,7 +35,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("frame timer: {e}"))?;
     // Only the test backend takes synthetic input from the IPC (`debug/key`).
     state.test_input = true;
-    announce(&mut state, args, &common.socket_name)?;
+    announce(&mut state, args, &common.socket_name, false)?;
     let mut data = LoopData { state, display: common.display };
     event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"))?;
     Ok(())

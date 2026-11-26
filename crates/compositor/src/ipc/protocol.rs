@@ -172,6 +172,7 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         "debug/foreign-toplevels" => _debug_foreign_toplevels(state),
         "debug/workspaces" => _debug_workspaces(state),
         "debug/screencopy" => _debug_screencopy(state, data),
+        "debug/session" => _debug_session(state, _bool(data, "active")?).map(|_| json!({})),
         other => Err(format!("unknown method '{other}'")),
     }
 }
@@ -312,6 +313,21 @@ fn _debug_key(state: &mut State, combo: &str, step: KeyStep) -> Result<(), Strin
         }
     }
     opusdm_ipc::debug_log!(LOG_TAG, "debug/key {combo} ({step:?}) sent");
+    Ok(())
+}
+
+/// `debug/session`: runs the session pause (`active` false) or resume
+/// (`active` true) handler the DRM backend runs on a VT switch
+/// (`State::session_paused` / `session_resumed`). Refused unless the
+/// compositor runs with test input (`--headless`).
+fn _debug_session(state: &mut State, active: bool) -> Result<(), String> {
+    if !state.test_input { return Err("debug/session is only available with --headless".to_string()); }
+    if active {
+        state.session_resumed();
+    } else {
+        state.session_paused();
+    }
+    opusdm_ipc::debug_log!(LOG_TAG, "debug/session active {active} done");
     Ok(())
 }
 

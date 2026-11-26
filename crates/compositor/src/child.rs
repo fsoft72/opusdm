@@ -1,5 +1,6 @@
 //! Environment and lifetime of the startup command started by the compositor.
 
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 
 /// Environment changes for the children: `Some` sets a variable, `None` removes it.
@@ -31,12 +32,33 @@ pub fn child_env(socket_name: &str, ipc_socket: &str) -> Vec<(&'static str, Opti
     ]
 }
 
-/// Starts `sh -c command` with the `child_env` changes applied.
-pub fn spawn_startup(command: &str, socket_name: &str, ipc_socket: &str) -> std::io::Result<Child> {
+/// Starts `sh -c command` with the `child_env` changes applied. With
+/// `own_group` the child leads a new process group (its pid is the group
+/// id), which everything it starts inherits, so `terminate_group` reaches
+/// them all; without it the child stays in the compositor's group.
+pub fn spawn_startup(command: &str, socket_name: &str, ipc_socket: &str, own_group: bool) -> std::io::Result<Child> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
     _apply_child_env(&mut cmd, socket_name, ipc_socket);
+    if own_group {
+        cmd.process_group(0);
+    }
     cmd.spawn()
+}
+
+/// Sends SIGTERM to every process of the process group `pgid` (the startup
+/// command started with `own_group` and what it started). A group that is
+/// already gone is not an error (`Ok(false)`); `Ok(true)` when the signal
+/// was sent.
+pub fn terminate_group(pgid: u32) -> Result<bool, String> {
+    let id = i32::try_from(pgid).map_err(|_| format!("process group {pgid} is out of range"))?;
+    if id <= 1 { return Err(format!("process group {pgid} refused: never signal init or every process")); }
+    // SAFETY: kill(2) with a negative pid signals one process group; no memory involved.
+    let rc = unsafe { libc::kill(-id, libc::SIGTERM) };
+    if rc == 0 { return Ok(true); }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) { return Ok(false); }
+    Err(format!("SIGTERM to process group {pgid}: {err}"))
 }
 
 /// Applies the `child_env` changes to `cmd`, after any variable `cmd`
@@ -114,13 +136,13 @@ mod tests {
 
     #[test]
     fn spawn_startup_applies_the_child_environment() {
-        let status = spawn_startup(CHECK_ENV, "wayland-9", "/tmp/ipc-9.sock").unwrap().wait().unwrap();
+        let status = spawn_startup(CHECK_ENV, "wayland-9", "/tmp/ipc-9.sock", false).unwrap().wait().unwrap();
         assert!(status.success(), "the startup command saw the host session: {status}");
     }
 
     #[test]
     fn reap_clears_the_slot_once_the_child_has_exited() {
-        let mut child = Some(spawn_startup("exit 3", "wayland-9", "/tmp/ipc-9.sock").unwrap());
+        let mut child = Some(spawn_startup("exit 3", "wayland-9", "/tmp/ipc-9.sock", false).unwrap());
         for _ in 0..200 {
             reap(&mut child);
             if child.is_none() {
@@ -129,5 +151,38 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("child was never reaped");
+    }
+
+    #[test]
+    fn terminate_group_reaches_the_grandchildren_of_a_startup_in_its_own_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", marker.display());
+        let mut child = spawn_startup(&script, "wayland-9", "/tmp/ipc-9.sock", true).unwrap();
+        let pgid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let grandchild: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        assert_eq!(terminate_group(pgid), Ok(true));
+        child.wait().unwrap();
+        let mut gone = false;
+        for _ in 0..200 {
+            // SAFETY: signal 0 only checks that the pid exists.
+            if unsafe { libc::kill(grandchild, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(gone, "the grandchild {grandchild} got SIGTERM with its group");
+        assert_eq!(terminate_group(pgid), Ok(false), "a group that is gone is not an error");
+    }
+
+    #[test]
+    fn terminate_group_refuses_init_and_every_process() {
+        assert!(terminate_group(0).is_err());
+        assert!(terminate_group(1).is_err());
     }
 }

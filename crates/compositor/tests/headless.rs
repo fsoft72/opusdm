@@ -2898,3 +2898,81 @@ fn a_drag_whose_origin_window_closes_ends_at_the_next_pointer_motion() {
     b.roundtrip();
     assert!(!b.dnd_events().contains(&"drop"));
 }
+
+/// Pauses (`false`) or resumes (`true`) the session through `debug/session`,
+/// the same handler the DRM backend runs on a VT switch.
+fn session(comp: &Compositor, active: bool) {
+    let reply = ipc_request(comp, "debug/session", json!({"active": active}));
+    assert_eq!(reply["ok"], true, "debug/session {active} refused: {reply}");
+}
+
+#[test]
+fn a_session_pause_releases_every_held_key_to_the_client() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    key_state(&comp, "Ctrl+Alt+a", "press");
+    assert!(c.wait_keys(1, Duration::from_secs(2)), "the press of a reaches the client");
+    assert_eq!(c.held_keys().len(), 3, "Ctrl, Alt and a are held: {:?}", c.held_keys());
+    session(&comp, false);
+    c.roundtrip();
+    assert_eq!(c.held_keys(), Vec::<u32>::new(), "the pause released Ctrl, Alt and a");
+    assert_eq!(c.keys_received(), 2, "press and release of a");
+    assert_eq!(c.modifiers_depressed(), 0, "no modifier stays held for the client");
+    session(&comp, true);
+    key(&comp, "b");
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 4, "after the resume a new key reaches the client");
+    assert!(c.held_keys().is_empty());
+}
+
+#[test]
+fn a_session_pause_closes_the_switcher_without_activating_a_window() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let _w = three_windows(&mut c);
+    key_state(&comp, "Alt_L", "press");
+    key(&comp, "Tab");
+    session(&comp, false);
+    assert!(comp.wait_log("window switcher closed: the session was paused", Duration::from_secs(2)));
+    c.roundtrip();
+    assert_eq!(active_ids(&comp), vec![3], "the release of Alt by the pause activates nothing");
+    session(&comp, true);
+    key_state(&comp, "Alt_L", "release"); // a stale release after the resume: harmless
+    assert_eq!(active_ids(&comp), vec![3]);
+    assert!(comp.wait_log("session resumed", Duration::from_secs(2)));
+}
+
+#[test]
+fn ctrl_alt_f2_switches_vt_with_the_window_menu_open_and_the_menu_still_works() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    key(&comp, "Alt+space");
+    key(&comp, "Ctrl+Alt+F2");
+    assert!(comp.wait_log("VT switch to 2", Duration::from_secs(2)));
+    for k in ["Down", "Return"] {
+        key(&comp, k);
+    }
+    assert_eq!(ipc_request(&comp, "windows/list", json!({}))["windows"][0]["minimized"], true, "the menu still runs Minimize");
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 0, "neither F2 nor the menu keys reach the client");
+}
+
+#[test]
+fn ctrl_alt_f_keys_are_not_taken_by_a_hub_hotkey() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, json!({"hotkeys": [{"key": "Ctrl+Alt+F3", "function": "terminal"}]}));
+    key(&comp, "Ctrl+Alt+F3");
+    assert!(comp.wait_log("VT switch to 3", Duration::from_secs(2)));
+    assert!(!hub.wait_for_hotkey("terminal", Duration::from_millis(300)), "the VT switch wins over the hub");
+}
+
+#[test]
+fn debug_session_is_refused_without_a_boolean() {
+    let comp = Compositor::start();
+    let reply = ipc_request(&comp, "debug/session", json!({"active": "no"}));
+    assert!(reply["error"].is_string(), "{reply}");
+}

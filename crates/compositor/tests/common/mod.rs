@@ -600,6 +600,9 @@ struct ClientApp {
     keys: u32,
     /// Serial of the last `wl_keyboard.key` event (any key, press or release).
     key_serial: u32,
+    /// Keys (modifiers too) whose `wl_keyboard.key` press this client got
+    /// and whose release it has not got yet.
+    held_keys: std::collections::HashSet<u32>,
     /// `mods_depressed` of the last `wl_keyboard.modifiers` (0: no modifier held).
     mods_depressed: u32,
     /// Surface with the pointer of this client and the surface-local
@@ -734,6 +737,7 @@ impl TestClient {
             dismissed: Vec::new(),
             keys: 0,
             key_serial: 0,
+            held_keys: std::collections::HashSet::new(),
             mods_depressed: 0,
             pointer: None,
             presses: Vec::new(),
@@ -1110,6 +1114,12 @@ impl TestClient {
     /// Key events (presses and releases) of non-modifier keys received so far.
     pub fn keys_received(&self) -> u32 {
         self.app.keys
+    }
+
+    /// Keys (modifiers too, Linux input codes) this client got the press
+    /// of and not yet the release: empty when every press was balanced.
+    pub fn held_keys(&self) -> Vec<u32> {
+        self.app.held_keys.iter().copied().collect()
     }
 
     /// Serial of the last `wl_keyboard.key` event (press or release, any
@@ -1839,8 +1849,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientApp {
             wl_keyboard::Event::Leave { surface, .. } if app.keyboard_focus.as_ref() == Some(&surface) => {
                 app.keyboard_focus = None;
             }
-            wl_keyboard::Event::Key { key, serial, .. } => {
+            wl_keyboard::Event::Key { key, serial, state, .. } => {
                 app.key_serial = serial;
+                if state == WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                    app.held_keys.insert(key);
+                } else {
+                    app.held_keys.remove(&key);
+                }
                 if !MODIFIER_KEYCODES.contains(&key) {
                     app.keys += 1;
                 }

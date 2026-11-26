@@ -65,6 +65,29 @@ pub fn paint_buffer(
     scale: i32,
     paint: impl FnOnce(&cairo::Context) -> Result<(), cairo::Error>,
 ) -> Result<MemoryRenderBuffer, String> {
+    _paint_buffer(what, size, scale, true, paint)
+}
+
+/// As `paint_buffer`, into a buffer with transparent pixels (premultiplied
+/// ARGB8888, no opaque region): the software cursor of the DRM backend.
+pub fn paint_buffer_with_alpha(
+    what: &str,
+    size: (i32, i32),
+    scale: i32,
+    paint: impl FnOnce(&cairo::Context) -> Result<(), cairo::Error>,
+) -> Result<MemoryRenderBuffer, String> {
+    _paint_buffer(what, size, scale, false, paint)
+}
+
+/// The work of `paint_buffer` (`opaque`: the whole buffer is declared
+/// opaque) and `paint_buffer_with_alpha` (`!opaque`: no opaque region).
+fn _paint_buffer(
+    what: &str,
+    size: (i32, i32),
+    scale: i32,
+    opaque: bool,
+    paint: impl FnOnce(&cairo::Context) -> Result<(), cairo::Error>,
+) -> Result<MemoryRenderBuffer, String> {
     if scale < 1 { return Err(format!("{what}: bad scale {scale}")); }
     let (w, h) = size;
     if w <= 0 || h <= 0 { return Err(format!("{what}: empty image {w}x{h}")); }
@@ -80,8 +103,8 @@ pub fn paint_buffer(
     let stride = surface.stride();
     if stride != pw * 4 { return Err(format!("{what}: cairo stride {stride} for width {pw}")); }
     let data = surface.data().map_err(|e| format!("{what}: cairo surface data: {e}"))?;
-    let opaque: Vec<Rectangle<i32, Buffer>> = vec![Rectangle::from_size((pw, ph).into())];
-    Ok(MemoryRenderBuffer::from_slice(&data, Fourcc::Argb8888, (pw, ph), scale, Transform::Normal, Some(opaque)))
+    let opaque: Option<Vec<Rectangle<i32, Buffer>>> = opaque.then(|| vec![Rectangle::from_size((pw, ph).into())]);
+    Ok(MemoryRenderBuffer::from_slice(&data, Fourcc::Argb8888, (pw, ph), scale, Transform::Normal, opaque))
 }
 
 /// Fills `(x, y, w, h)` with the vertical gradient `colours.0` (top) to
