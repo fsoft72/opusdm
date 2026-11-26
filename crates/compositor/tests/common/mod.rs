@@ -603,6 +603,9 @@ struct ClientApp {
     /// Keys (modifiers too) whose `wl_keyboard.key` press this client got
     /// and whose release it has not got yet.
     held_keys: std::collections::HashSet<u32>,
+    /// Pointer buttons whose `wl_pointer.button` press this client got and
+    /// whose release it has not got yet.
+    held_buttons: std::collections::HashSet<u32>,
     /// `mods_depressed` of the last `wl_keyboard.modifiers` (0: no modifier held).
     mods_depressed: u32,
     /// Surface with the pointer of this client and the surface-local
@@ -738,6 +741,7 @@ impl TestClient {
             keys: 0,
             key_serial: 0,
             held_keys: std::collections::HashSet::new(),
+            held_buttons: std::collections::HashSet::new(),
             mods_depressed: 0,
             pointer: None,
             presses: Vec::new(),
@@ -1120,6 +1124,12 @@ impl TestClient {
     /// of and not yet the release: empty when every press was balanced.
     pub fn held_keys(&self) -> Vec<u32> {
         self.app.held_keys.iter().copied().collect()
+    }
+
+    /// Pointer buttons (Linux input codes) this client got the press of
+    /// and not yet the release.
+    pub fn held_buttons(&self) -> Vec<u32> {
+        self.app.held_buttons.iter().copied().collect()
     }
 
     /// Serial of the last `wl_keyboard.key` event (press or release, any
@@ -1879,7 +1889,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientApp {
                     p.2 = surface_y;
                 }
             }
-            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+            wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => {
+                app.held_buttons.remove(&button);
+            }
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                app.held_buttons.insert(button);
                 app.button_serial = serial;
                 if let Some(p) = app.pointer.clone() {
                     app.presses.push(p);

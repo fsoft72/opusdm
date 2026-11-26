@@ -2976,3 +2976,77 @@ fn debug_session_is_refused_without_a_boolean() {
     let reply = ipc_request(&comp, "debug/session", json!({"active": "no"}));
     assert!(reply["error"].is_string(), "{reply}");
 }
+
+/// Linux input code of the left button (`BTN_LEFT`), as the client sees it.
+const BTN_LEFT_CODE: u32 = 0x110;
+
+#[test]
+fn a_session_pause_releases_a_held_button_to_the_client() {
+    let mut comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    pointer_to(&comp, 200, 150);
+    button(&comp, "left", "press");
+    c.roundtrip();
+    assert_eq!(c.held_buttons(), vec![BTN_LEFT_CODE], "the client got the press");
+    session(&comp, false);
+    c.roundtrip();
+    assert!(c.held_buttons().is_empty(), "the pause released the left button");
+    session(&comp, true);
+    button(&comp, "left", "release"); // the stale release after the resume: harmless
+    assert!(comp.is_running());
+}
+
+#[test]
+fn a_session_pause_ends_a_popup_grab_with_popup_done() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    let menu = c.map_popup_grabbed(&w, Rect { x: 10, y: 10, w: 1, h: 1 }, (200, 150));
+    c.roundtrip();
+    assert!(!c.popup_done(&menu), "the menu is open before the pause");
+    session(&comp, false);
+    c.roundtrip();
+    assert!(c.popup_done(&menu), "the pause dismissed the grabbed menu");
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()), "the keyboard is back on the window");
+}
+
+#[test]
+fn a_session_pause_ends_an_alt_move_grab() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    let (before, _) = window_rect(&comp, 1);
+    pointer_to(&comp, before.0 + 200, before.1 + 150);
+    key_state(&comp, "Alt_L", "press");
+    button(&comp, "left", "press");
+    pointer_to(&comp, before.0 + 260, before.1 + 190);
+    let (moved, _) = window_rect(&comp, 1);
+    assert_ne!((moved.0, moved.1), (before.0, before.1), "the Alt drag moves the window");
+    session(&comp, false);
+    session(&comp, true);
+    pointer_to(&comp, before.0 + 500, before.1 + 400);
+    let (after, _) = window_rect(&comp, 1);
+    assert_eq!((after.0, after.1), (moved.0, moved.1), "the grab ended with the pause: the window no longer follows the pointer");
+    c.roundtrip();
+    assert!(c.held_buttons().is_empty(), "the client never saw the grab's button");
+    assert_eq!(c.keys_received(), 0);
+}
+
+#[test]
+fn a_session_pause_closes_the_window_menu() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    key(&comp, "Alt+space");
+    session(&comp, false);
+    assert!(comp.wait_log("window menu closed: the session was paused", Duration::from_secs(2)));
+    session(&comp, true);
+    key(&comp, "Return");
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 2, "Return reaches the client: no menu took it");
+    assert_eq!(ipc_request(&comp, "windows/list", json!({}))["windows"][0]["maximized"], false, "the menu ran nothing");
+}
