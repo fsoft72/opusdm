@@ -173,6 +173,7 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         "debug/workspaces" => _debug_workspaces(state),
         "debug/screencopy" => _debug_screencopy(state, data),
         "debug/session" => _debug_session(state, _bool(data, "active")?).map(|_| json!({})),
+        "debug/outputs" => _debug_outputs(state, data),
         other => Err(format!("unknown method '{other}'")),
     }
 }
@@ -399,6 +400,36 @@ fn _debug_screencopy(state: &mut State, data: &Value) -> Result<Value, String> {
         state.screencopy.set_hold(_bool(data, "hold")?);
     }
     Ok(json!({"pending": state.screencopy.pending_count(), "hold": state.screencopy.held()}))
+}
+
+/// `debug/outputs`: with `{"remove": name}` removes that output (refused
+/// for the last one), with `{"add": {"name", "width", "height", "x", "y"}}`
+/// adds a virtual output there (refused when the name is taken, it has no
+/// size or it overlaps an output); then answers the outputs (`name`,
+/// `rect`, `usable`, `primary`, primary first) and the pointer position.
+/// Refused unless the compositor runs with test input (`--headless`).
+fn _debug_outputs(state: &mut State, data: &Value) -> Result<Value, String> {
+    if !state.test_input { return Err("debug/outputs is only available with --headless".to_string()); }
+    if let Some(name) = data.get("remove") {
+        let name = name.as_str().ok_or_else(|| format!("'remove' must be an output name, got {name}"))?;
+        state.remove_output(name)?;
+    }
+    if let Some(add) = data.get("add") {
+        let make = state.virtual_output.ok_or("this backend cannot add outputs")?;
+        let name = _str(add, "name")?;
+        let size = (_i32(add, "width")?, _i32(add, "height")?);
+        if size.0 <= 0 || size.1 <= 0 { return Err(format!("output {name} has no size ({}x{})", size.0, size.1)); }
+        state.add_output(make(name, size), (_i32(add, "x")?, _i32(add, "y")?))?;
+    }
+    let primary = state.outputs.primary().name();
+    let rect = |r: Rect| json!({"x": r.x, "y": r.y, "width": r.w, "height": r.h});
+    let outputs: Vec<Value> = state
+        .outputs
+        .iter()
+        .map(|o| json!({"name": o.name(), "rect": rect(state.output_rect(o)), "usable": rect(state.usable_area_of(o)), "primary": o.name() == primary}))
+        .collect();
+    let pointer = state.seat.get_pointer().map(|p| p.current_location()).map(|p| json!({"x": p.x, "y": p.y}));
+    Ok(json!({"outputs": outputs, "pointer": pointer}))
 }
 
 /// Lowest and highest xkb keycode searched for a keysym.

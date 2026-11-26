@@ -124,10 +124,10 @@ impl State {
         let (maximized, fullscreen, snapped) = (info.maximized, info.fullscreen, info.snapped);
         if changed && !fullscreen {
             if maximized {
-                let area = self.usable_area();
+                let area = self.usable_area_for(&wl);
                 self.refill_window(&wl, area, "maximized");
             } else if let Some(zone) = snapped {
-                let area = self.snap_target(zone);
+                let area = self.snap_target_for(&wl, zone);
                 self.refill_window(&wl, area, "snapped");
             } else if decorated {
                 self._keep_title_in_area(&wl);
@@ -158,7 +158,7 @@ impl State {
             return;
         };
         let top = self.insets_of(wl).top;
-        let area = self.usable_area();
+        let area = self.usable_area_for(wl);
         if loc.y.saturating_sub(top) >= area.y { return; }
         let y = area.y.saturating_add(top);
         opusdm_ipc::debug_log!(LOG_TAG, "decoration of {}: title above the usable area, moved down to {}", wl.id(), y);

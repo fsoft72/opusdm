@@ -6,15 +6,23 @@
 //! unit tested without a display. The `State` part keeps no handle: the
 //! snapped state is `WindowInfo::snapped` / `restore` (owned by the window
 //! table) and the preview is a plain rectangle in `State::snap_preview`.
+//!
+//! Several outputs: a drag snaps on the output under the pointer (the zone
+//! is found at its edges by `snap_zone_at`, which records that output in
+//! `State::snap_output`; the preview and the snap use its usable area); a
+//! snapped window follows a change of the usable area of the output that
+//! contains its centre (`snap_target_for`).
 
 use smithay::{
     desktop::Window,
-    reexports::wayland_server::Resource,
+    output::Output,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
     utils::{Logical, Point},
     wayland::shell::xdg::XdgShellHandler,
 };
 
 use crate::geometry::Rect;
+use crate::outputs::rehome;
 use crate::state::{State, LOG_TAG};
 
 /// A zone a dragged window snaps to when it is released there.
@@ -53,34 +61,62 @@ pub fn snap_rect(zone: SnapZone, area: Rect) -> Rect {
 
 impl State {
     /// The snap zone under the space position `location` while a window is
-    /// dragged: `None` when `snap_enabled` is off in `desktop.json`.
+    /// dragged, at the edges of the usable area of the output at `location`
+    /// (recorded in `snap_output` for the preview and the snap): `None` when
+    /// `snap_enabled` is off in `desktop.json`.
     pub fn snap_zone_at(&self, location: Point<f64, Logical>) -> Option<SnapZone> {
         if !self.wm.snap_enabled { return None; }
         let p = location.to_i32_round();
+        let output = self.output_at(p);
+        self.snap_output.set(Some(output.name()));
         let threshold = i32::try_from(self.config.snap_threshold).unwrap_or(i32::MAX);
-        snap_zone((p.x, p.y), self.usable_area(), threshold)
+        snap_zone((p.x, p.y), self.usable_area_of(&output), threshold)
     }
 
-    /// The rectangle a window snapped to `zone` takes now: the only place
-    /// that computes it (the drag preview, the snap, a usable area change).
-    pub fn snap_target(&self, zone: SnapZone) -> Rect {
-        snap_rect(zone, self.usable_area())
+    /// The output the last `snap_zone_at` looked at; the primary output
+    /// (logged) when none was recorded or it is gone. Never asks the
+    /// pointer: it runs inside the move grab.
+    fn _snap_output(&self) -> Output {
+        let name = self.snap_output.take();
+        self.snap_output.set(name.clone());
+        match name.as_deref().and_then(|n| self.outputs.get(n)) {
+            Some(output) => output.clone(),
+            None => {
+                opusdm_ipc::err_log!(LOG_TAG, "snap: no output recorded for the zone ({name:?}), primary output used");
+                self.outputs.primary().clone()
+            }
+        }
     }
 
-    /// Shows the preview of `zone` (`None`: no preview), with a debug trace
-    /// when it changes.
+    /// The rectangle a window snapped to `zone` on `output` takes now: the
+    /// only place that computes it (the drag preview, the snap, a usable
+    /// area change).
+    pub fn snap_target_in(&self, zone: SnapZone, output: &Output) -> Rect {
+        snap_rect(zone, self.usable_area_of(output))
+    }
+
+    /// The rectangle the toplevel `wl` snapped to `zone` takes now, on its
+    /// output (the one that contains its centre).
+    pub fn snap_target_for(&self, wl: &WlSurface, zone: SnapZone) -> Rect {
+        self.snap_target_in(zone, &self.output_of_window(wl))
+    }
+
+    /// Shows the preview of `zone` (`None`: no preview) on the output of
+    /// the last `snap_zone_at`, with a debug trace when it changes.
     pub fn set_snap_preview(&mut self, zone: Option<SnapZone>) {
-        let preview = zone.map(|z| self.snap_target(z));
+        let preview = zone.map(|z| self.snap_target_in(z, &self._snap_output()));
         if preview == self.snap_preview { return; }
         opusdm_ipc::debug_log!(LOG_TAG, "snap preview {zone:?} {preview:?}");
         self.snap_preview = preview;
     }
 
-    /// Snaps the mapped `window`, released by a move grab in `zone`, that
-    /// has (or was just configured to) `size`: `Left` / `Right` configure it
-    /// to the half of the usable area (its frame fills the half: the client
-    /// gets the half minus the insets) and move it there, `Top` maximizes it
-    /// (the stage 1 maximize path). Its geometry before the snap (position
+    /// Snaps the mapped `window`, released by a move grab in `zone` on the
+    /// output under the pointer (the one of the last `snap_zone_at`), that has (or was just configured to)
+    /// `size`: `Left` / `Right` configure it to the half of the usable area
+    /// of that output (its frame fills the half: the client gets the half
+    /// minus the insets) and move it there, `Top` moves it onto that output
+    /// (`rehome`, when its centre is on another one) and maximizes it (the
+    /// stage 1 maximize path). Its geometry before the snap (position
     /// now, `size`) is kept in `restore`, so a later drag (or unmaximize)
     /// gives the size back. A window that is gone, not mapped, not in the
     /// table, or maximized / fullscreen meanwhile is not snapped (logged).
@@ -95,7 +131,8 @@ impl State {
             return;
         };
         let pre_snap = Rect { x: loc.x, y: loc.y, w: size.0, h: size.1 };
-        let target = self.client_rect_in(&wl, self.snap_target(zone));
+        let output = self._snap_output();
+        let target = self.client_rect_in(&wl, self.snap_target_in(zone, &output));
         let Some(info) = self.windows.get_mut(&wl) else {
             opusdm_ipc::err_log!(LOG_TAG, "snap {zone:?} refused: toplevel {} has no window entry", wl.id());
             return;
@@ -105,6 +142,13 @@ impl State {
             return;
         }
         if zone == SnapZone::Top {
+            let current = self.output_of_window(&wl);
+            let mut pre_snap = pre_snap;
+            if current != output {
+                pre_snap = rehome(pre_snap, self.output_rect(&current), self.output_rect(&output));
+                opusdm_ipc::debug_log!(LOG_TAG, "snap Top of {}: moved onto output {} first", wl.id(), output.name());
+                self.move_window(window, (pre_snap.x, pre_snap.y));
+            }
             self.maximize_request(toplevel);
             // `fill_window` stored the committed size, which may still be the size before the drag.
             match self.windows.get_mut(&wl) {

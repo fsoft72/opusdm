@@ -167,7 +167,9 @@ fn _menu_images(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MenuIm
     }
 }
 
-/// The image of the open window switcher and its box on the output,
+/// The image of the open window switcher and its box, centred on the
+/// output under the pointer (drawn on every output at that box, so it shows
+/// only on that one),
 /// drawn again only when its rows, selection or scale changed
 /// (`WindowSwitcher::images`); `None` when it is closed or drawing failed
 /// (logged, rate limited: the switcher stays usable by keyboard, it is only
@@ -175,7 +177,8 @@ fn _menu_images(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MenuIm
 fn _switcher_image(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MemoryRenderBuffer, Rect)> {
     let theme = state.menu_theme;
     let rows = state.switcher_rows()?;
-    let rect = switcher_rect(switcher_size(rows.len(), &theme), state.output_area());
+    let area = state.output_rect(&state.pointer_output());
+    let rect = switcher_rect(switcher_size(rows.len(), &theme), area);
     let switcher = state.switcher.as_mut()?;
     match switcher.image(rows, &theme, DRAW_SCALE) {
         Ok(image) => Some((image, rect)),
@@ -267,7 +270,7 @@ where
     }
     let map = layer_map_for_output(output);
     let layers = |layer: Layer| -> Vec<LayerSurface> { map.layers_on(layer).rev().cloned().collect() };
-    let fullscreen = _fullscreen_top(state);
+    let fullscreen = _fullscreen_top(state, output);
     for layer in layers(Layer::Overlay) {
         elements.extend(_layer_elements(renderer, &map, &layer));
     }
@@ -277,7 +280,8 @@ where
     for layer in layers(Layer::Top) {
         elements.extend(_layer_elements(renderer, &map, &layer));
     }
-    for window in state.space.elements().rev().filter(|w| Some(*w) != fullscreen.as_ref()) {
+    let shown = |w: &&Window| Some(*w) != fullscreen.as_ref() && !_fullscreen_elsewhere(state, w, output);
+    for window in state.space.elements().rev().filter(shown) {
         elements.extend(_window_elements(renderer, state, window, origin, frames, errors));
     }
     for layer in layers(Layer::Bottom).into_iter().chain(layers(Layer::Background)) {
@@ -336,11 +340,19 @@ where
     }
 }
 
-/// The topmost window when it is fullscreen (drawn above TOP, as hit).
-fn _fullscreen_top(state: &State) -> Option<Window> {
-    let top = state.space.elements().next_back()?;
+/// The topmost window of `output` (the one that contains its centre) when
+/// it is fullscreen: drawn above TOP there, as hit.
+fn _fullscreen_top(state: &State, output: &Output) -> Option<Window> {
+    let top = state.space.elements().rev().find(|w| w.toplevel().is_some_and(|t| state.output_of_window(t.wl_surface()) == *output))?;
     let wl = top.toplevel()?.wl_surface();
     state.windows.get(wl).is_some_and(|i| i.fullscreen).then(|| top.clone())
+}
+
+/// True when `window` is fullscreen on an output other than `output`: it
+/// is drawn only on its own output.
+fn _fullscreen_elsewhere(state: &State, window: &Window, output: &Output) -> bool {
+    let Some(wl) = window.toplevel().map(|t| t.wl_surface()) else { return false };
+    state.windows.get(wl).is_some_and(|i| i.fullscreen) && state.output_of_window(wl) != *output
 }
 
 /// Elements of `window` with its popups and its frame, at its place in the

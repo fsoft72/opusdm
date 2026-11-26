@@ -649,7 +649,7 @@ fn _render(gpu: &mut Gpu, state: &mut State) {
     let Gpu { compositor, renderer, scene, errors, cursor, pending_since, .. } = gpu;
     let parts = scene.parts(state, errors);
     let mut elements = _pointer_elements(renderer, state, cursor.as_ref(), errors);
-    elements.extend(scene_elements(renderer, state, &state.output, &parts, errors));
+    elements.extend(scene_elements(renderer, state, state.outputs.primary(), &parts, errors));
     let changed = match compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::empty()) {
         Ok(result) => !result.is_empty,
         Err(e) => {
@@ -678,7 +678,7 @@ fn _pointer_elements(
     let mut elements = Vec::new();
     let named = matches!(state.cursor_status, CursorImageStatus::Named(_));
     if let (true, Some(arrow), Some(pointer)) = (named, arrow, state.seat.get_pointer()) {
-        let area = state.output_area();
+        let area = state.output_rect(state.outputs.primary());
         let origin = Point::<f64, Logical>::from((f64::from(area.x), f64::from(area.y)));
         let loc = pointer.current_location() - origin - Point::from(CURSOR_HOTSPOT);
         match MemoryRenderBufferRenderElement::from_buffer(renderer, loc.to_physical(1.0), arrow, None, None, None, Kind::Cursor) {
@@ -686,7 +686,7 @@ fn _pointer_elements(
             Err(e) => errors.log("cursor texture", &e.to_string()),
         }
     }
-    elements.extend(cursor_elements(renderer, state, &state.output, errors));
+    elements.extend(cursor_elements(renderer, state, state.outputs.primary(), errors));
     elements
 }
 
@@ -701,7 +701,7 @@ fn _reset_dead_cursor(state: &mut State) {
 /// Sends the frame callbacks of a client cursor surface (animated cursors).
 fn _send_cursor_frame(state: &State) {
     let CursorImageStatus::Surface(surface) = &state.cursor_status else { return };
-    let output = &state.output;
+    let output = state.outputs.primary();
     send_frames_surface_tree(surface, output, state.start_time.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
 }
 
@@ -754,11 +754,11 @@ fn _on_input(state: &mut State, event: InputEvent<LibinputInputBackend>) {
                 return;
             };
             let to = pointer.current_location() + event.delta();
-            let (x, y) = clamp_to_area(state.output_area(), to.x, to.y);
+            let (x, y) = clamp_to_area(state.output_rect(state.outputs.primary()), to.x, to.y);
             state.pointer_motion((x, y).into(), event.time_msec());
         }
         InputEvent::PointerMotionAbsolute { event } => {
-            let area = state.output_area();
+            let area = state.output_rect(state.outputs.primary());
             let local = event.position_transformed((area.w, area.h).into());
             let position = Point::<f64, Logical>::from((f64::from(area.x), f64::from(area.y))) + local;
             state.pointer_motion(position, event.time_msec());

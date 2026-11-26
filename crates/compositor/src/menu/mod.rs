@@ -216,8 +216,9 @@ impl State {
             opusdm_ipc::debug_log!(LOG_TAG, "window menu ends the popup grab rooted at {}", grab_root.id());
             self.dismiss_popups_and_grabs(&grab_root);
         }
-        let output = self.output_area();
-        let origin = place_menu(anchor.unwrap_or((loc.x, loc.y)), menu_size(nav.items()), output);
+        let at = anchor.unwrap_or((loc.x, loc.y));
+        let output = self.output_rect_at(at);
+        let origin = place_menu(at, menu_size(nav.items()), output);
         self.menu = Some(WindowMenu { window, nav, origin, output, images: MenuImageCache::default() });
         opusdm_ipc::debug_log!(LOG_TAG, "window menu opened on window {} at {origin:?}", window.0);
     }

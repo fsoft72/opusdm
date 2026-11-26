@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use smithay::{
     backend::{allocator::dmabuf::Dmabuf, renderer::utils::with_renderer_surface_state},
     delegate_output, delegate_seat,
-    desktop::{layer_map_for_output, utils::send_frames_surface_tree, LayerSurface, PopupManager, Space, Window},
+    desktop::{layer_map_for_output, utils::send_frames_surface_tree, PopupManager, Space, Window},
     input::{
         keyboard::{KeyboardHandle, Keycode},
         pointer::CursorImageStatus,
@@ -49,10 +49,12 @@ use crate::input::FramePointer;
 use crate::ipc::IpcServer;
 use crate::menu::theme::MenuTheme;
 use crate::menu::WindowMenu;
+use crate::outputs::OutputSet;
 use crate::protocols::foreign_toplevel::ForeignToplevels;
 use crate::protocols::screencopy::Screencopy;
 use crate::protocols::workspace::Workspaces;
 use crate::selection::Drag;
+use crate::shell::layer::HiddenLayer;
 use crate::snap::SnapZone;
 use crate::switcher::WindowSwitcher;
 use crate::wm::desktops::Desktops;
@@ -67,6 +69,9 @@ const SEAT_NAME: &str = "seat0";
 
 /// Why `session_paused` closes the window menu, the switcher and the drag.
 const SESSION_PAUSED: &str = "the session was paused";
+
+/// Makes a virtual output named `name` of `size` (headless `debug/outputs`).
+pub type VirtualOutput = fn(&str, (i32, i32)) -> Output;
 
 /// What switches the virtual terminal: the seat session of the DRM backend
 /// (libseat). The nested and headless backends have none.
@@ -96,7 +101,7 @@ pub struct WindowInfo {
     /// Opacity in percent set by IPC `window/set-opacity`: it wins over the
     /// active / inactive opacity of `desktop.json` (`opacity.rs`).
     pub opacity_override: Option<u8>,
-    /// True while the window is maximized (it fills `usable_area()`).
+    /// True while the window is maximized (it fills the usable area of its output).
     pub maximized: bool,
     /// True when the client asked for server side decorations
     /// (`zxdg_toplevel_decoration_v1.set_mode(server_side)`): the window
@@ -213,9 +218,10 @@ pub struct State {
     /// Mapped TOP / OVERLAY layer surface with exclusive keyboard
     /// interactivity: it keeps the keyboard while it is mapped.
     pub exclusive_layer: Option<WlSurface>,
-    /// Layer surfaces hidden by a null buffer (their role kept): out of the
-    /// layer map until their next commit, which maps them again.
-    pub hidden_layers: Vec<LayerSurface>,
+    /// Layer surfaces hidden by a null buffer (their role kept), with the
+    /// output they were on: out of its layer map until their next commit,
+    /// which maps them there again.
+    pub hidden_layers: Vec<HiddenLayer>,
     pub shm_state: ShmState,
     pub seat_state: SeatState<State>,
     /// `wl_data_device_manager`: clipboard and drag and drop (`selection`).
@@ -228,7 +234,13 @@ pub struct State {
     pub drag: Option<Drag>,
     pub output_manager_state: OutputManagerState,
     pub seat: Seat<State>,
-    pub output: Output,
+    /// Every output and its global, owned here for the whole run; never
+    /// empty (see `outputs.rs`).
+    pub outputs: OutputSet,
+    /// How the backend makes a virtual output named `name` of `size` for
+    /// `debug/outputs {"add": ..}`: set by the headless backend only
+    /// (`None` on nested and DRM, where `add` is refused).
+    pub virtual_output: Option<VirtualOutput>,
     /// The `--startup` command while it runs.
     pub startup: Option<Child>,
     /// Index of the next window in the cascade.
@@ -305,6 +317,12 @@ pub struct State {
     /// window (`MoveGrab`); the nested backend draws it as a translucent
     /// preview. `None` when no grab is in a zone.
     pub snap_preview: Option<Rect>,
+    /// Name of the output the last `snap_zone_at` looked at (the output
+    /// under the dragged pointer): the preview and the snap of that zone
+    /// use its usable area. A `Cell` because `snap_zone_at` runs inside the
+    /// move grab with `&State`, where the pointer (locked by its grab)
+    /// cannot be asked for its position.
+    pub snap_output: std::cell::Cell<Option<String>>,
     /// Serial of the last input event sent to each client: key press,
     /// keyboard enter, pointer button press (`note_client_input`). The
     /// strict xdg-activation policy compares token serials with it. Owned
@@ -315,7 +333,8 @@ pub struct State {
 
 impl State {
     /// Creates the protocol globals, the seat (without devices), `desktops`
-    /// virtual desktops (clamped) and maps `output` at the origin of the space.
+    /// virtual desktops (clamped) and maps `output`, the first (primary)
+    /// output, in the space at its location (the origin for every backend).
     pub fn new(display: &DisplayHandle, output: Output, desktops: u32) -> State {
         let compositor_state = CompositorState::new::<State>(display);
         let xdg_shell_state = XdgShellState::new::<State>(display);
@@ -328,12 +347,12 @@ impl State {
         let data_device_state = DataDeviceState::new::<State>(display);
         let primary_selection_state = PrimarySelectionState::new::<State>(display);
         let seat = seat_state.new_wl_seat(display, SEAT_NAME);
-        let _global = output.create_global::<State>(display);
+        let global = output.create_global::<State>(display);
         let foreign_toplevels = ForeignToplevels::new(display);
         let workspaces = Workspaces::new(display);
         let screencopy = Screencopy::new(display);
         let mut space = Space::default();
-        space.map_output(&output, (0, 0));
+        space.map_output(&output, output.current_location());
         State {
             display_handle: display.clone(),
             space,
@@ -362,7 +381,8 @@ impl State {
             drag: None,
             output_manager_state,
             seat,
-            output,
+            outputs: OutputSet::new(output, global),
+            virtual_output: None,
             startup: None,
             cascade_index: 0,
             quit: Arc::new(AtomicBool::new(false)),
@@ -390,6 +410,7 @@ impl State {
             mru: Vec::new(),
             switcher: None,
             snap_preview: None,
+            snap_output: std::cell::Cell::new(None),
             last_input: HashMap::new(),
         }
     }
@@ -457,7 +478,7 @@ impl State {
         self.end_drag(SESSION_PAUSED);
         let time = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
         self._release_held_input(time);
-        self._end_grabs(time);
+        self.end_grabs(time, "session paused");
         opusdm_ipc::debug_log!(LOG_TAG, "session paused: held keys and buttons released, menu, switcher and grabs ended");
     }
 
@@ -498,74 +519,61 @@ impl State {
         }
     }
 
-    /// Ends the grabs still active at `time` after the releases: a popup
-    /// grab (its popups get `popup_done`, the keyboard goes back to their
-    /// root), then any pointer or keyboard grab left.
-    fn _end_grabs(&mut self, time: u32) {
-        let root = self.seat.get_keyboard().and_then(|k| k.grab_start_data()).and_then(|d| d.focus);
-        if let Some(root) = root {
-            opusdm_ipc::debug_log!(LOG_TAG, "session paused: ending the popup grab rooted at {}", root.id());
-            self.dismiss_popups_and_grabs(&root);
-        }
-        match self.seat.get_pointer() {
-            Some(pointer) if pointer.is_grabbed() => {
-                opusdm_ipc::debug_log!(LOG_TAG, "session paused: ending the pointer grab");
-                pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
-            }
-            Some(_) => {}
-            None => opusdm_ipc::err_log!(LOG_TAG, "session paused: the seat has no pointer, pointer grab not checked"),
-        }
-        match self.seat.get_keyboard() {
-            Some(keyboard) if keyboard.is_grabbed() => {
-                opusdm_ipc::debug_log!(LOG_TAG, "session paused: ending the keyboard grab");
-                keyboard.unset_grab(self);
-            }
-            Some(_) => {}
-            None => opusdm_ipc::err_log!(LOG_TAG, "session paused: the seat has no keyboard, keyboard grab not checked"),
-        }
-    }
-
-    /// Geometry of the output in the space.
-    pub fn output_area(&self) -> Rect {
-        let Some(geo) = self.space.output_geometry(&self.output) else {
-            opusdm_ipc::err_log!(LOG_TAG, "output {} is not mapped in the space", self.output.name());
-            return Rect::default();
-        };
-        Rect { x: geo.loc.x, y: geo.loc.y, w: geo.size.w, h: geo.size.h }
-    }
-
-    /// Area where windows are placed: the output geometry minus the exclusive
-    /// zones of the layer surfaces (`non_exclusive_zone` of its layer map).
-    pub fn usable_area(&self) -> Rect {
-        let output = self.output_area();
-        let zone = layer_map_for_output(&self.output).non_exclusive_zone();
-        Rect { x: output.x + zone.loc.x, y: output.y + zone.loc.y, w: zone.size.w, h: zone.size.h }
-    }
-
-    /// Sends the frame callbacks of every shown window and layer surface
-    /// (and their popups), and every `HIDDEN_FRAME_INTERVAL` those of the
-    /// hidden windows that have a buffer (minimized or on another desktop),
-    /// so their clients do not stall.
+    /// Sends the frame callbacks of every shown window (for the first
+    /// output it is on) and layer surface (for its output), with their
+    /// popups, and every `HIDDEN_FRAME_INTERVAL` those of the hidden windows
+    /// that have a buffer (minimized or on another desktop, for the primary
+    /// output), so their clients do not stall.
     pub fn send_frames(&mut self) {
         let time = self.start_time.elapsed();
-        let output = &self.output;
+        let primary = self.outputs.primary().clone();
         for window in self.space.elements() {
-            window.send_frame(output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            let output = self.space.outputs_for_element(window).into_iter().next().unwrap_or_else(|| primary.clone());
+            window.send_frame(&output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
         }
         if self.last_hidden_frame.elapsed() >= HIDDEN_FRAME_INTERVAL {
             self.last_hidden_frame = Instant::now();
             let hidden = self.windows.values().filter(|i| self.space.element_location(&i.window).is_none() && has_buffer(&i.window));
             for info in hidden {
-                info.window.send_frame(output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+                info.window.send_frame(&primary, time, Some(Duration::ZERO), |_, _| Some(primary.clone()));
             }
         }
-        let map = layer_map_for_output(output);
-        for layer in map.layers() {
-            layer.send_frame(output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        for output in self.outputs.iter() {
+            let map = layer_map_for_output(output);
+            for layer in map.layers() {
+                layer.send_frame(output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            }
         }
-        drop(map);
         if let Some((icon, _)) = self.drag_icon() {
-            send_frames_surface_tree(&icon, output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+            let output = self.pointer_output();
+            send_frames_surface_tree(&icon, &output, time, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        }
+    }
+
+    /// Ends, at `time`, the grabs still active (a popup grab: its popups get
+    /// `popup_done` and the keyboard goes back to their root; then any
+    /// pointer or keyboard grab left), logging `why`.
+    pub fn end_grabs(&mut self, time: u32, why: &str) {
+        let root = self.seat.get_keyboard().and_then(|k| k.grab_start_data()).and_then(|d| d.focus);
+        if let Some(root) = root {
+            opusdm_ipc::debug_log!(LOG_TAG, "{why}: ending the popup grab rooted at {}", root.id());
+            self.dismiss_popups_and_grabs(&root);
+        }
+        match self.seat.get_pointer() {
+            Some(pointer) if pointer.is_grabbed() => {
+                opusdm_ipc::debug_log!(LOG_TAG, "{why}: ending the pointer grab");
+                pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            }
+            Some(_) => {}
+            None => opusdm_ipc::err_log!(LOG_TAG, "{why}: the seat has no pointer, pointer grab not checked"),
+        }
+        match self.seat.get_keyboard() {
+            Some(keyboard) if keyboard.is_grabbed() => {
+                opusdm_ipc::debug_log!(LOG_TAG, "{why}: ending the keyboard grab");
+                keyboard.unset_grab(self);
+            }
+            Some(_) => {}
+            None => opusdm_ipc::err_log!(LOG_TAG, "{why}: the seat has no keyboard, keyboard grab not checked"),
         }
     }
 
@@ -697,8 +705,9 @@ impl State {
         keyboard.current_focus().is_none_or(|f| &f == surface || !f.alive())
     }
 
-    /// Drops dead windows and layer surfaces from the space, the layer map and
+    /// Drops dead windows and layer surfaces from the space, the layer maps and
     /// the tables (a safety net for `toplevel_destroyed` / `layer_destroyed`),
+    /// destroys the globals of outputs removed a while ago,
     /// closes a window menu whose window is gone or hidden, drops the
     /// input serials of disconnected clients (`prune_last_input`), drops
     /// the switcher entries of the windows that are gone (closing it under an
@@ -717,11 +726,14 @@ impl State {
         self.unmapped.retain(|w| w.alive());
         self.prune_last_input();
         self.popups.cleanup();
-        let before = self.usable_area();
-        layer_map_for_output(&self.output).cleanup();
-        self.usable_area_changed(before);
+        let before = self.usable_areas();
+        for output in self.outputs.iter() {
+            layer_map_for_output(output).cleanup();
+        }
+        self.usable_area_changed(&before);
+        self.drop_retired_output_globals();
         let hidden = self.hidden_layers.len();
-        self.hidden_layers.retain(|l| l.alive());
+        self.hidden_layers.retain(|h| h.layer.alive());
         if self.hidden_layers.len() != hidden {
             opusdm_ipc::debug_log!(LOG_TAG, "{} dead hidden layer surface(s) dropped", hidden - self.hidden_layers.len());
         }
@@ -830,6 +842,14 @@ impl SeatHandler for State {
 
 delegate_seat!(State);
 
-impl OutputHandler for State {}
+impl OutputHandler for State {
+    /// A client bound a `wl_output` (a new output, or a client that binds
+    /// late): its workspace groups and foreign-toplevel handles enter it.
+    fn output_bound(&mut self, output: Output, _wl_output: smithay::reexports::wayland_server::protocol::wl_output::WlOutput) {
+        opusdm_ipc::debug_log!(LOG_TAG, "a client bound output {}", output.name());
+        self.workspaces_update();
+        self.foreign_toplevels_sync();
+    }
+}
 
 delegate_output!(State);

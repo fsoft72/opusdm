@@ -192,13 +192,14 @@ fn _resize_output(state: &mut State, size: Size<i32, Physical>) {
         opusdm_ipc::debug_log!(LOG_TAG, "host window resized to {size:?}, ignored");
         return;
     }
-    let before = state.usable_area();
+    let before = state.usable_areas();
     let mode = Mode { size, refresh: REFRESH_MHZ };
-    state.output.change_current_state(Some(mode), None, None, None);
-    state.output.set_preferred(mode);
-    layer_map_for_output(&state.output).arrange();
+    let output = state.outputs.primary().clone();
+    output.change_current_state(Some(mode), None, None, None);
+    output.set_preferred(mode);
+    layer_map_for_output(&output).arrange();
     opusdm_ipc::debug_log!(LOG_TAG, "output {OUTPUT_NAME} resized to {}x{}", size.w, size.h);
-    state.output_area_changed(before);
+    state.output_area_changed(&before);
 }
 
 /// The host window lost the focus: the host will not send the releases of
@@ -237,7 +238,7 @@ fn _on_input(state: &mut State, input: InputEvent<WinitInput>, pressed_buttons: 
             state.keyboard_key(event.key_code(), event.state() == KeyState::Pressed, event.time_msec());
         }
         InputEvent::PointerMotionAbsolute { event } => {
-            let area = state.output_area();
+            let area = state.output_rect(state.outputs.primary());
             let local = event.position_transformed((area.w, area.h).into());
             let position = Point::<f64, Logical>::from((f64::from(area.x), f64::from(area.y))) + local;
             state.pointer_motion(position, event.time_msec());
@@ -319,8 +320,9 @@ fn _render_window(
             Ok(bound) => bound,
             Err(e) => return errors.log("frame bind", &e.to_string()),
         };
-        let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, &state.output, errors);
-        elements.extend(scene_elements(renderer, state, &state.output, parts, errors));
+        let output = state.outputs.primary();
+        let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, output, errors);
+        elements.extend(scene_elements(renderer, state, output, parts, errors));
         match damage.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => result.damage.cloned(),
             Err(e) => return errors.log("frame render_output", &format!("{e:?}")),
@@ -362,6 +364,6 @@ fn _apply_host_cursor(window: &WinitWindow, cursor: HostCursor) {
 /// Sends the frame callbacks of a client cursor surface (animated cursors).
 fn _send_cursor_frame(state: &State) {
     let CursorImageStatus::Surface(surface) = &state.cursor_status else { return };
-    let output = &state.output;
+    let output = state.outputs.primary();
     send_frames_surface_tree(surface, output, state.start_time.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
 }

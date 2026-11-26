@@ -477,10 +477,12 @@ impl State {
     /// Where the hidden toplevel `wl` is shown again: the client origin of
     /// its fill area when it is fullscreen or maximized (inside the frame
     /// of a decorated window), else the position it had (the client origin
-    /// of the usable area when it has none).
+    /// of the usable area when it has none); the areas are those of its
+    /// output (the one that contains its centre where it shows again).
     fn _show_position(&mut self, wl: &WlSurface) -> (i32, i32) {
-        let usable = self.usable_area();
-        let output = self.output_area();
+        let target = self.output_of_window(wl);
+        let usable = self.usable_area_of(&target);
+        let output = self.output_rect(&target);
         let Some(info) = self.windows.get_mut(wl) else {
             opusdm_ipc::err_log!(LOG_TAG, "show: toplevel {} has no window entry, placed at the usable origin", wl.id());
             return (usable.x, usable.y);

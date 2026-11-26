@@ -14,12 +14,56 @@ pub enum BackendKind {
     Drm,
 }
 
+/// One headless output of `--outputs`: its size and its position in the
+/// global space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputSpec {
+    /// Width and height.
+    pub size: (i32, i32),
+    /// Top-left corner in the global space.
+    pub position: (i32, i32),
+}
+
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub backend: BackendKind,
     pub size: (i32, i32),
     pub startup: Option<String>,
+    /// The headless outputs (`--outputs`); `None`: one output of `size` at
+    /// the origin.
+    pub outputs: Option<Vec<OutputSpec>>,
+}
+
+/// Parses `--outputs WxH[+X+Y][,WxH[+X+Y]...]`: an output with no position
+/// is put right of the previous one (the first one at the origin); outputs
+/// that overlap are refused.
+fn _parse_outputs(text: &str) -> Result<Vec<OutputSpec>, String> {
+    let mut specs: Vec<OutputSpec> = Vec::new();
+    for part in text.split(',') {
+        let bad = || format!("bad --outputs entry '{part}', expected WxH or WxH+X+Y");
+        let mut fields = part.split('+');
+        let size = _parse_size(fields.next().ok_or_else(bad)?).map_err(|_| bad())?;
+        let position = match (fields.next(), fields.next(), fields.next()) {
+            (None, _, _) => specs.last().map_or((0, 0), |p| (p.position.0.saturating_add(p.size.0), p.position.1)),
+            (Some(x), Some(y), None) => (x.parse::<i32>().map_err(|_| bad())?, y.parse::<i32>().map_err(|_| bad())?),
+            _ => return Err(bad()),
+        };
+        if position.0 < 0 || position.1 < 0 { return Err(bad()); }
+        let spec = OutputSpec { size, position };
+        if let Some(other) = specs.iter().find(|o| _overlap(o, &spec)) {
+            return Err(format!("--outputs: '{part}' overlaps the output at {:?}", other.position));
+        }
+        specs.push(spec);
+    }
+    Ok(specs)
+}
+
+/// True when the outputs `a` and `b` share at least one pixel.
+fn _overlap(a: &OutputSpec, b: &OutputSpec) -> bool {
+    let (ax, ay, aw, ah) = (a.position.0, a.position.1, a.size.0, a.size.1);
+    let (bx, by, bw, bh) = (b.position.0, b.position.1, b.size.0, b.size.1);
+    ax < bx.saturating_add(bw) && bx < ax.saturating_add(aw) && ay < by.saturating_add(bh) && by < ay.saturating_add(ah)
 }
 
 /// Parses `WxH` into two positive integers.
@@ -37,12 +81,14 @@ fn _parse_size(text: &str) -> Result<(i32, i32), String> {
 /// Parses the arguments (without the program name).
 ///
 /// Exactly one of `--nested`, `--headless` or `--drm` is required;
-/// `--size WxH` (not with `--drm`: the monitors give the size) and
-/// `--startup COMMAND` are optional.
+/// `--size WxH` (not with `--drm`: the monitors give the size),
+/// `--outputs WxH[+X+Y],...` (only with `--headless`, not with `--size`)
+/// and `--startup COMMAND` are optional.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut backend: Option<BackendKind> = None;
     let mut size: Option<(i32, i32)> = None;
     let mut startup: Option<String> = None;
+    let mut outputs: Option<Vec<OutputSpec>> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let kind = match arg.as_str() {
@@ -61,6 +107,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--size" => size = Some(_parse_size(it.next().ok_or("--size needs a value")?)?),
             "--startup" => startup = Some(it.next().ok_or("--startup needs a value")?.clone()),
+            "--outputs" => outputs = Some(_parse_outputs(it.next().ok_or("--outputs needs a value")?)?),
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -68,7 +115,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if backend == BackendKind::Drm && size.is_some() {
         return Err("--size is not allowed with --drm (the monitors give the size)".into());
     }
-    Ok(Args { backend, size: size.unwrap_or(DEFAULT_SIZE), startup })
+    if outputs.is_some() && backend != BackendKind::Headless {
+        return Err("--outputs is only allowed with --headless".into());
+    }
+    if outputs.is_some() && size.is_some() {
+        return Err("--outputs and --size are exclusive (--outputs gives the sizes)".into());
+    }
+    Ok(Args { backend, size: size.unwrap_or(DEFAULT_SIZE), startup, outputs })
 }
 
 #[cfg(test)]
@@ -121,6 +174,34 @@ mod tests {
     fn drm_is_exclusive_with_the_other_backends() {
         assert!(parse_args(&s(&["--drm", "--nested"])).is_err());
         assert!(parse_args(&s(&["--headless", "--drm"])).is_err());
+    }
+
+    #[test]
+    fn headless_takes_several_outputs() {
+        let a = parse_args(&s(&["--headless", "--outputs", "1920x1080+0+0,1280x1024+1920+0"])).unwrap();
+        let specs = a.outputs.unwrap();
+        assert_eq!(specs, vec![
+            OutputSpec { size: (1920, 1080), position: (0, 0) },
+            OutputSpec { size: (1280, 1024), position: (1920, 0) },
+        ]);
+    }
+
+    #[test]
+    fn an_output_with_no_position_goes_right_of_the_previous_one() {
+        let a = parse_args(&s(&["--headless", "--outputs", "800x600,1024x768"])).unwrap();
+        let positions: Vec<(i32, i32)> = a.outputs.unwrap().iter().map(|o| o.position).collect();
+        assert_eq!(positions, vec![(0, 0), (800, 0)]);
+        assert_eq!(parse_args(&s(&["--headless"])).unwrap().outputs, None);
+    }
+
+    #[test]
+    fn bad_outputs_are_refused() {
+        for bad in ["", "800x600+0", "800x600+a+0", "0x600", "800x600+0+0+0", "800x600+-5+0", "800x600+0+0,800x600+100+0"] {
+            assert!(parse_args(&s(&["--headless", "--outputs", bad])).is_err(), "{bad}");
+        }
+        assert!(parse_args(&s(&["--nested", "--outputs", "800x600"])).unwrap_err().contains("--headless"));
+        assert!(parse_args(&s(&["--headless", "--size", "800x600", "--outputs", "800x600"])).unwrap_err().contains("exclusive"));
+        assert!(parse_args(&s(&["--headless", "--outputs"])).is_err());
     }
 
     #[test]

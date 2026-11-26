@@ -36,7 +36,7 @@ const CAPTURE_FOURCC: Fourcc = Fourcc::Abgr8888;
 pub fn service_captures(renderer: &mut GlesRenderer, state: &mut State, parts: &SceneParts, errors: &mut ErrorThrottle) {
     let captures = state.take_pending_captures();
     if captures.is_empty() { return; }
-    let area = state.output_area();
+    let area = state.output_rect(state.outputs.primary());
     let full = _capture_output(renderer, state, parts, errors);
     for capture in captures {
         let pixels = _capture_pixels(state, &capture, &full, (area.w, area.h));
@@ -55,10 +55,11 @@ pub fn fail_captures(state: &mut State, why: &str) {
 
 /// The pixels of `capture` cut out of the output picture `full` (of
 /// `size`); an error when the render failed or the capture is not of the
-/// output of the state.
+/// drawn output (the primary output: this backend draws one output).
 fn _capture_pixels(state: &State, capture: &PendingCapture, full: &Result<Vec<u8>, String>, size: (i32, i32)) -> Result<Vec<u8>, String> {
-    if capture.output != state.output {
-        return Err(format!("output {} is not the drawn output {}", capture.output.name(), state.output.name()));
+    let drawn = state.outputs.primary();
+    if capture.output != *drawn {
+        return Err(format!("output {} is not the drawn output {}", capture.output.name(), drawn.name()));
     }
     let full = full.as_ref().map_err(Clone::clone)?;
     crop_xrgb(full, size, capture.region)
@@ -72,12 +73,13 @@ fn _capture_output(
     parts: &SceneParts,
     errors: &mut ErrorThrottle,
 ) -> Result<Vec<u8>, String> {
-    let area = state.output_area();
+    let output = state.outputs.primary();
+    let area = state.output_rect(output);
     if area.w <= 0 || area.h <= 0 { return Err(format!("the output has no size ({}x{})", area.w, area.h)); }
     let size = Size::<i32, BufferCoord>::from((area.w, area.h));
     let mut texture: GlesTexture = Offscreen::<GlesTexture>::create_buffer(renderer, CAPTURE_FOURCC, size)
         .map_err(|e| format!("capture texture: {e}"))?;
-    let elements = scene_elements(renderer, state, &state.output, parts, errors);
+    let elements = scene_elements(renderer, state, output, parts, errors);
     // A texture is not upside down: `Normal` puts the top row first in memory.
     let mut damage = OutputDamageTracker::new((area.w, area.h), f64::from(DRAW_SCALE), Transform::Normal);
     let mut target = renderer.bind(&mut texture).map_err(|e| format!("capture bind: {e}"))?;

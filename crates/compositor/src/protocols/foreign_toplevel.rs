@@ -11,6 +11,8 @@
 //! runs from `notify_watchers` (after every client dispatch, IPC request,
 //! window-manager operation and frame) and right at the xdg state changes
 //! (map, unmap, destroy, maximize / fullscreen, title, app id).
+//! A handle is on every output its window touches (desktops span every
+//! output) and leaves an output the window left or that was removed.
 //!
 //! Ownership: `ForeignToplevels` lives in `State` (owned by `LoopData`,
 //! owned by the backend `run` for the whole run). It holds the manager and
@@ -22,6 +24,7 @@
 //! every apply, so nothing is kept for a gone client.
 
 use smithay::{
+    output::Output,
     reexports::{
         wayland_protocols_wlr::foreign_toplevel::v1::server::{
             zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
@@ -193,12 +196,13 @@ impl State {
     }
 
     /// Sends to every handle of the window of `view` the fields that differ
-    /// from what it was last told, and `done` when anything was sent. Every
-    /// `wl_output` the client of the handle has bound is entered (one output:
-    /// every window is on it, shown or hidden), also one bound after the
-    /// handle was announced.
+    /// from what it was last told, and `done` when anything was sent. The
+    /// handle enters every `wl_output` its client bound of the outputs the
+    /// window touches (`_outputs_of_view`), also one bound after the handle
+    /// was announced, and leaves the others (an output removed, a window
+    /// moved).
     fn _foreign_toplevel_send(&mut self, view: &WindowView) {
-        let output = &self.output;
+        let outputs = self._outputs_of_view(view);
         let dh = &self.display_handle;
         for h in self.foreign_toplevels.handles.iter_mut().filter(|h| h.id.0 == view.id) {
             let mut changed = false;
@@ -221,7 +225,14 @@ impl State {
             h.outputs.retain(|o| o.is_alive());
             match dh.get_client(h.handle.id()) {
                 Ok(client) => {
-                    for o in output.client_outputs(&client) {
+                    let wanted: Vec<WlOutput> = outputs.iter().flat_map(|output| output.client_outputs(&client)).collect();
+                    let (kept, left): (Vec<WlOutput>, Vec<WlOutput>) = std::mem::take(&mut h.outputs).into_iter().partition(|o| wanted.contains(o));
+                    for o in left {
+                        h.handle.output_leave(&o);
+                        changed = true;
+                    }
+                    h.outputs = kept;
+                    for o in wanted {
                         if h.outputs.contains(&o) { continue; }
                         h.handle.output_enter(&o);
                         h.outputs.push(o);
@@ -234,6 +245,27 @@ impl State {
                 h.handle.done();
             }
         }
+    }
+}
+
+impl State {
+    /// The outputs the window of `view` touches: those its geometry
+    /// overlaps, else (off every output) the nearest one to its centre.
+    /// Every desktop spans every output, so a hidden window counts where it
+    /// would show.
+    fn _outputs_of_view(&self, view: &WindowView) -> Vec<Output> {
+        let g = view.geometry;
+        let touched: Vec<Output> = self
+            .outputs
+            .iter()
+            .filter(|o| {
+                let r = self.output_rect(o);
+                g.x < r.x.saturating_add(r.w) && r.x < g.x.saturating_add(g.w) && g.y < r.y.saturating_add(r.h) && r.y < g.y.saturating_add(g.h)
+            })
+            .cloned()
+            .collect();
+        if !touched.is_empty() { return touched; }
+        vec![self.output_at((g.x.saturating_add(g.w / 2), g.y.saturating_add(g.h / 2)).into())]
     }
 }
 

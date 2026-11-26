@@ -2,7 +2,8 @@
 //! desktops as workspaces, for the OpusDM pager (`crates/wayland`).
 //!
 //! Every bound manager gets one workspace group (no capabilities, entered
-//! on every `wl_output` the client binds) and one workspace per desktop:
+//! on every `wl_output` the client binds, of every output: desktops span
+//! every output; it leaves the `wl_output` of a removed output) and one workspace per desktop:
 //! id `"opusdm-desktop-<index>"`, name `"1"`..`"N"`, coordinates `[index]`
 //! (one u32 in the native byte order of the wire, little-endian on the
 //! machines OpusDM runs on), capabilities `activate`, state `active` on the
@@ -128,13 +129,20 @@ impl State {
             }
             None => return,
         };
-        let client_outputs: Vec<WlOutput> = self.output.client_outputs(&client).collect();
+        // Desktops span every output: the group is on all of them.
+        let client_outputs: Vec<WlOutput> = self.outputs.iter().flat_map(|o| o.client_outputs(&client)).collect();
         let dh = self.display_handle.clone();
         let Some(m) = self.workspaces.managers.get_mut(i) else { return };
         let mut changed = false;
         m.workspaces.retain(|w| w.handle.is_alive());
         m.outputs.retain(|o| o.is_alive());
         if let Some(group) = m.group.as_ref().filter(|g| g.is_alive()) {
+            let (kept, left): (Vec<WlOutput>, Vec<WlOutput>) = std::mem::take(&mut m.outputs).into_iter().partition(|o| client_outputs.contains(o));
+            for o in left {
+                group.output_leave(&o);
+                changed = true;
+            }
+            m.outputs = kept;
             for o in client_outputs {
                 if m.outputs.contains(&o) { continue; }
                 group.output_enter(&o);

@@ -1,14 +1,17 @@
 //! wlr-layer-shell: panels, docks, the Run window and their popups.
 //!
-//! Every layer surface goes into the layer map of the single output; the map
+//! Every layer surface goes into the layer map of one output: the output it
+//! asked for, else the output under the pointer when it is created. The map
 //! is arranged on every commit of a layer surface and its non exclusive zone
-//! is `State::usable_area()`.
+//! is the usable area of that output (`State::usable_area_of`). The layer
+//! surfaces of a removed output get `closed` (`close_layers_of_output`).
 
 use std::cell::Cell;
 
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{layer_map_for_output, LayerSurface, WindowSurfaceType},
+    output::Output,
     reexports::{
         wayland_protocols_wlr::layer_shell::v1::server::{
             zwlr_layer_shell_v1::ZwlrLayerShellV1,
@@ -41,23 +44,36 @@ use crate::state::{State, LOG_TAG};
 /// buffer, until it is hidden by a null buffer.
 struct LayerShown(Cell<bool>);
 
+/// A layer surface hidden by a null buffer (its role kept) and the name of
+/// the output whose layer map it left (it maps there again).
+#[derive(Debug, Clone)]
+pub struct HiddenLayer {
+    /// The layer surface.
+    pub layer: LayerSurface,
+    /// Name of the output it was on.
+    pub output: String,
+}
+
 impl WlrLayerShellHandler for State {
     /// The layer shell state.
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.layer_shell_state
     }
 
-    /// Puts the new layer surface in the layer map of the output (there is
-    /// one output: a requested output is ignored). Its initial configure goes
-    /// out on its first commit, after the map is arranged.
+    /// Puts the new layer surface in the layer map of the output it asked
+    /// for, else (none asked, or one that is gone) of the output under the
+    /// pointer. Its initial configure goes out on its first commit, after
+    /// the map is arranged.
     fn new_layer_surface(&mut self, surface: WlrLayerSurface, output: Option<WlOutput>, layer: Layer, namespace: String) {
         let id = surface.wl_surface().id();
-        if output.is_some() {
-            opusdm_ipc::debug_log!(LOG_TAG, "layer {id}: requested output ignored, one output only");
+        let asked = output.as_ref().and_then(Output::from_resource).filter(|o| self.outputs.contains(o));
+        if output.is_some() && asked.is_none() {
+            opusdm_ipc::debug_log!(LOG_TAG, "layer {id}: requested output is gone, the output under the pointer is used");
         }
-        opusdm_ipc::debug_log!(LOG_TAG, "new layer surface {id} {namespace:?} on {layer:?}");
+        let target = asked.unwrap_or_else(|| self.pointer_output());
+        opusdm_ipc::debug_log!(LOG_TAG, "new layer surface {id} {namespace:?} on {layer:?}, output {}", target.name());
         _clear_roleless_anchor(surface.wl_surface(), layer);
-        let mut map = layer_map_for_output(&self.output);
+        let mut map = layer_map_for_output(&target);
         if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
             opusdm_ipc::err_log!(LOG_TAG, "layer surface {id} not mapped: {err}");
         }
@@ -77,21 +93,23 @@ impl WlrLayerShellHandler for State {
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
         let wl = surface.wl_surface().clone();
         let hidden = self.hidden_layers.len();
-        self.hidden_layers.retain(|l| l.layer_surface() != &surface);
+        self.hidden_layers.retain(|h| h.layer.layer_surface() != &surface);
         if self.hidden_layers.len() != hidden {
             opusdm_ipc::debug_log!(LOG_TAG, "hidden layer surface {} destroyed", wl.id());
         }
-        let before = self.usable_area();
-        {
-            let mut map = layer_map_for_output(&self.output);
-            let layer = map.layers().find(|l| l.layer_surface() == &surface).cloned();
-            match layer {
-                Some(layer) => map.unmap_layer(&layer),
-                None => opusdm_ipc::debug_log!(LOG_TAG, "destroyed layer {} was not in the layer map", wl.id()),
+        let before = self.usable_areas();
+        match self.layer_output(&wl) {
+            Some(output) => {
+                let mut map = layer_map_for_output(&output);
+                let layer = map.layers().find(|l| l.layer_surface() == &surface).cloned();
+                if let Some(layer) = layer {
+                    map.unmap_layer(&layer);
+                }
             }
+            None => opusdm_ipc::debug_log!(LOG_TAG, "destroyed layer {} was not in a layer map", wl.id()),
         }
         opusdm_ipc::debug_log!(LOG_TAG, "layer surface {} destroyed", wl.id());
-        self.usable_area_changed(before);
+        self.usable_area_changed(&before);
         _release_keyboard(self, &wl);
     }
 }
@@ -225,13 +243,22 @@ fn _set_shown(layer: &LayerSurface, shown: bool) {
 }
 
 /// A commit of a hidden layer surface (the client's new initial commit):
-/// puts it back in the layer map, where the rest of `handle_commit` sends
-/// it a fresh initial configure. Not a hidden layer: nothing to do.
+/// puts it back in the layer map of its output (the output under the
+/// pointer, logged, if that one is gone), where the rest of `handle_commit`
+/// sends it a fresh initial configure. Not a hidden layer: nothing to do.
 fn _map_hidden_again(state: &mut State, surface: &WlSurface) {
-    let Some(index) = state.hidden_layers.iter().position(|l| l.wl_surface() == surface) else { return };
-    let layer = state.hidden_layers.remove(index);
-    opusdm_ipc::debug_log!(LOG_TAG, "hidden layer {} committed again, back in the layer map", surface.id());
-    if let Err(err) = layer_map_for_output(&state.output).map_layer(&layer) {
+    let Some(index) = state.hidden_layers.iter().position(|h| h.layer.wl_surface() == surface) else { return };
+    let HiddenLayer { layer, output } = state.hidden_layers.remove(index);
+    let target = match state.outputs.get(&output) {
+        Some(o) => o.clone(),
+        None => {
+            opusdm_ipc::err_log!(LOG_TAG, "hidden layer {}: its output {output} is gone, mapped on the output under the pointer", surface.id());
+            state.pointer_output()
+        }
+    };
+    opusdm_ipc::debug_log!(LOG_TAG, "hidden layer {} committed again, back in the layer map of {}", surface.id(), target.name());
+    let mapped = layer_map_for_output(&target).map_layer(&layer);
+    if let Err(err) = mapped {
         opusdm_ipc::err_log!(LOG_TAG, "hidden layer {} not mapped again: {err}", surface.id());
     }
 }
@@ -240,11 +267,11 @@ fn _map_hidden_again(state: &mut State, surface: &WlSurface) {
 /// role kept, as an xdg toplevel is unmapped: out of the layer map (its
 /// exclusive zone goes), parked in `hidden_layers`, its initial configure
 /// marked as not sent (the protocol asks the client for a new initial
-/// commit, answered with a configure), its keyboard given back. `before`
-/// is the usable area before the commit.
-fn _hide_layer(state: &mut State, layer: &LayerSurface, before: Rect) {
+/// commit, answered with a configure), its keyboard given back. `output`
+/// is its output, `before` the usable areas before the commit.
+fn _hide_layer(state: &mut State, layer: &LayerSurface, output: &Output, before: &[(String, Rect)]) {
     let surface = layer.wl_surface().clone();
-    layer_map_for_output(&state.output).unmap_layer(layer);
+    layer_map_for_output(output).unmap_layer(layer);
     let reset = with_states(&surface, |states| {
         let data = states.data_map.get::<LayerSurfaceData>()?;
         let mut attrs = data.lock().ok()?;
@@ -255,7 +282,7 @@ fn _hide_layer(state: &mut State, layer: &LayerSurface, before: Rect) {
         opusdm_ipc::err_log!(LOG_TAG, "hidden layer {}: no layer surface data, initial configure not reset", surface.id());
     }
     _set_shown(layer, false);
-    state.hidden_layers.push(layer.clone());
+    state.hidden_layers.push(HiddenLayer { layer: layer.clone(), output: output.name() });
     opusdm_ipc::debug_log!(LOG_TAG, "layer {} hidden by a null buffer, out of the layer map", surface.id());
     state.usable_area_changed(before);
     _release_keyboard(state, &surface);
@@ -268,10 +295,11 @@ fn _hide_layer(state: &mut State, layer: &LayerSurface, before: Rect) {
 /// when it maps (buffer attached) or unmaps (null buffer). Not a layer
 /// surface: nothing to do.
 pub fn handle_commit(state: &mut State, surface: &WlSurface) {
-    let before = state.usable_area();
+    let before = state.usable_areas();
     _map_hidden_again(state, surface);
+    let Some(output) = state.layer_output(surface) else { return };
     let layer = {
-        let mut map = layer_map_for_output(&state.output);
+        let mut map = layer_map_for_output(&output);
         let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).cloned() else { return };
         map.arrange();
         layer
@@ -282,13 +310,13 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     }
     let has_buffer = with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
     if !has_buffer && _is_shown(&layer) {
-        _hide_layer(state, &layer, before);
+        _hide_layer(state, &layer, &output, &before);
         return;
     }
     if has_buffer {
         _set_shown(&layer, true);
     }
-    state.usable_area_changed(before);
+    state.usable_area_changed(&before);
     let exclusive = has_buffer && _wants_exclusive_keyboard(&layer);
     let holds = state.exclusive_layer.as_ref() == Some(surface);
     if exclusive && !holds {
@@ -299,5 +327,33 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
         state.focus_layer(surface);
     } else if !exclusive && holds {
         _release_keyboard(state, surface);
+    }
+}
+
+/// The output `output` was removed: every layer surface of its layer map
+/// and every hidden layer surface of it gets `closed` (the protocol asks
+/// the client to destroy it) and leaves the map; a layer that had the
+/// keyboard gives it back to the topmost window.
+pub fn close_layers_of_output(state: &mut State, output: &Output) {
+    let name = output.name();
+    let mut closed: Vec<WlSurface> = Vec::new();
+    {
+        let mut map = layer_map_for_output(output);
+        let layers: Vec<LayerSurface> = map.layers().cloned().collect();
+        for layer in layers {
+            layer.layer_surface().send_close();
+            map.unmap_layer(&layer);
+            closed.push(layer.wl_surface().clone());
+        }
+    }
+    let (hidden, kept): (Vec<HiddenLayer>, Vec<HiddenLayer>) = std::mem::take(&mut state.hidden_layers).into_iter().partition(|h| h.output == name);
+    state.hidden_layers = kept;
+    for h in hidden {
+        h.layer.layer_surface().send_close();
+        closed.push(h.layer.wl_surface().clone());
+    }
+    opusdm_ipc::debug_log!(LOG_TAG, "output {name} removed: {} layer surface(s) closed", closed.len());
+    for surface in closed {
+        _release_keyboard(state, &surface);
     }
 }

@@ -3050,3 +3050,311 @@ fn a_session_pause_closes_the_window_menu() {
     assert_eq!(c.keys_received(), 2, "Return reaches the client: no menu took it");
     assert_eq!(ipc_request(&comp, "windows/list", json!({}))["windows"][0]["maximized"], false, "the menu ran nothing");
 }
+
+/// Two headless outputs side by side: 1920x1080 at the origin, 1280x1024 on its right.
+const TWO_OUTPUTS: &str = "1920x1080+0+0,1280x1024+1920+0";
+
+/// The reply of `debug/outputs` with `data` (refusals included).
+fn debug_outputs(comp: &Compositor, data: serde_json::Value) -> serde_json::Value {
+    ipc_request(comp, "debug/outputs", data)
+}
+
+/// `(x, y, width, height)` of the JSON rect `r`.
+fn json_rect(r: &serde_json::Value) -> (i64, i64, i64, i64) {
+    (r["x"].as_i64().expect("x"), r["y"].as_i64().expect("y"), r["width"].as_i64().expect("width"), r["height"].as_i64().expect("height"))
+}
+
+/// The output `name` of `debug/outputs`.
+fn output_entry(comp: &Compositor, name: &str) -> serde_json::Value {
+    let reply = debug_outputs(comp, json!({}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let outputs = reply["outputs"].as_array().expect("outputs array");
+    outputs.iter().find(|o| o["name"] == name).cloned().unwrap_or_else(|| panic!("no output {name} in {reply}"))
+}
+
+/// The usable area of the output `name`.
+fn usable_of(comp: &Compositor, name: &str) -> (i64, i64, i64, i64) {
+    json_rect(&output_entry(comp, name)["usable"])
+}
+
+/// True when `rect` lies fully inside `area`.
+fn inside(rect: (i64, i64, i64, i64), area: (i64, i64, i64, i64)) -> bool {
+    rect.0 >= area.0 && rect.1 >= area.1 && rect.0 + rect.2 <= area.0 + area.2 && rect.1 + rect.3 <= area.1 + area.3
+}
+
+/// The whole first and second output of `TWO_OUTPUTS`.
+const FIRST: (i64, i64, i64, i64) = (0, 0, 1920, 1080);
+const SECOND: (i64, i64, i64, i64) = (1920, 0, 1280, 1024);
+
+/// Maps a 400x300 window with the pointer on the second output, so it cascades there.
+fn window_on_second(c: &mut TestClient, comp: &Compositor) -> common::TestWindow {
+    pointer_to(comp, 2500, 500);
+    let w = c.map_toplevel((400, 300));
+    c.roundtrip();
+    w
+}
+
+#[test]
+fn two_outputs_are_side_by_side_and_the_first_is_primary() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let first = output_entry(&comp, "HEADLESS-1");
+    let second = output_entry(&comp, "HEADLESS-2");
+    assert_eq!((json_rect(&first["rect"]), first["primary"].as_bool()), (FIRST, Some(true)));
+    assert_eq!((json_rect(&second["rect"]), second["primary"].as_bool()), (SECOND, Some(false)));
+}
+
+#[test]
+fn a_window_maximized_on_the_second_output_fills_its_usable_area() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let panel = c.map_layer_on_output("HEADLESS-2", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    assert_eq!(c.layer_configure(&panel), (1280, 30));
+    c.map_layer_on_output("HEADLESS-1", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 40), 40);
+    let w = window_on_second(&mut c, &comp);
+    let (rect, _) = window_rect(&comp, 1);
+    assert!(inside(rect, SECOND), "cascaded on the output under the pointer: {rect:?}");
+    w.xdg().set_maximized();
+    assert!(c.wait_configure(&w, (1280, 994), Duration::from_secs(2)), "configure {:?}", c.last_configure(&w));
+    c.roundtrip();
+    assert_eq!(window_rect(&comp, 1), ((1920, 30, 1280, 994), true));
+}
+
+#[test]
+fn a_panel_bound_to_the_first_output_reduces_only_its_usable_area() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let panel = c.map_layer_on_output("HEADLESS-1", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    assert_eq!(c.layer_configure(&panel), (1920, 30));
+    assert_eq!(usable_of(&comp, "HEADLESS-1"), (0, 30, 1920, 1050));
+    assert_eq!(usable_of(&comp, "HEADLESS-2"), SECOND);
+}
+
+#[test]
+fn a_layer_with_no_output_goes_on_the_output_under_the_pointer() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 2500, 500);
+    let panel = c.map_layer(Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30, KeyboardInteractivity::None);
+    assert_eq!(c.layer_configure(&panel), (1280, 30));
+    assert_eq!(usable_of(&comp, "HEADLESS-2"), (1920, 30, 1280, 994));
+    assert_eq!(usable_of(&comp, "HEADLESS-1"), FIRST);
+}
+
+#[test]
+fn a_snap_left_on_the_second_output_takes_its_left_half() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let w = window_on_second(&mut c, &comp);
+    let ((x, y, _, _), _) = window_rect(&comp, 1);
+    alt_drag(&comp, (x + 50, y + 50), (1922, 500));
+    assert!(c.wait_configure(&w, (640, 1024), Duration::from_secs(2)), "configure {:?}", c.last_configure(&w));
+    c.roundtrip();
+    assert_eq!(window_rect(&comp, 1), ((1920, 0, 640, 1024), false));
+}
+
+#[test]
+fn a_drag_to_the_top_of_the_second_output_maximizes_the_window_there() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    alt_drag(&comp, (200, 150), (2500, 2));
+    assert!(c.wait_configure(&w, (1280, 1024), Duration::from_secs(2)), "configure {:?}", c.last_configure(&w));
+    c.roundtrip();
+    assert_eq!(window_rect(&comp, 1), ((1920, 0, 1280, 1024), true));
+}
+
+#[test]
+fn removing_an_output_moves_its_windows_inside_a_remaining_output_and_closes_its_layers() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let panel = c.map_layer_on_output("HEADLESS-2", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    pointer_to(&comp, 100, 100);
+    let _a = c.map_toplevel((400, 300));
+    let max = window_on_second(&mut c, &comp);
+    max.xdg().set_maximized();
+    assert!(c.wait_configure(&max, (1280, 994), Duration::from_secs(2)));
+    let b = window_on_second(&mut c, &comp);
+    c.roundtrip();
+    assert!(c.wait_keyboard_focus(&b, Duration::from_secs(2)));
+    assert_eq!(active_ids(&comp), vec![3]);
+    let reply = debug_outputs(&comp, json!({"remove": "HEADLESS-2"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["outputs"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert!(c.wait_configure(&max, (1920, 1080), Duration::from_secs(2)), "maximized again on the first output: {:?}", c.last_configure(&max));
+    c.roundtrip();
+    assert!(c.layer_closed(&panel), "the layer of the removed output gets closed");
+    assert_eq!(window_rect(&comp, 2), (FIRST, true));
+    let (rect, maximized) = window_rect(&comp, 3);
+    assert!(inside(rect, FIRST) && !maximized, "fully inside the first output: {rect:?}");
+    assert_eq!(rect.2, 400);
+    assert_eq!(active_ids(&comp), vec![3], "the active window stays");
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()));
+    let pointer = &reply["pointer"];
+    let p = (pointer["x"].as_f64().expect("x"), pointer["y"].as_f64().expect("y"));
+    assert!(p.0 >= 0.0 && p.0 < 1920.0 && p.1 >= 0.0 && p.1 < 1080.0, "pointer moved onto the first output: {p:?}");
+}
+
+#[test]
+fn removing_the_primary_output_makes_the_next_one_primary() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 100, 100);
+    let w = c.map_toplevel((400, 300));
+    w.xdg().set_fullscreen(None);
+    assert!(c.wait_configure(&w, (1920, 1080), Duration::from_secs(2)));
+    let reply = debug_outputs(&comp, json!({"remove": "HEADLESS-1"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(c.wait_configure(&w, (1280, 1024), Duration::from_secs(2)), "fullscreen on the new output: {:?}", c.last_configure(&w));
+    c.roundtrip();
+    assert_eq!(output_entry(&comp, "HEADLESS-2")["primary"], true);
+    let ((x, y, _, _), _) = window_rect(&comp, 1);
+    assert_eq!((x, y), (1920, 0));
+}
+
+#[test]
+fn snapped_and_fullscreen_windows_of_a_removed_output_are_fitted_to_the_new_one() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let snapped = window_on_second(&mut c, &comp);
+    let ((x, y, _, _), _) = window_rect(&comp, 1);
+    alt_drag(&comp, (x + 50, y + 50), (1922, 500));
+    assert!(c.wait_configure(&snapped, (640, 1024), Duration::from_secs(2)));
+    let full = window_on_second(&mut c, &comp);
+    full.xdg().set_fullscreen(None);
+    assert!(c.wait_configure(&full, (1280, 1024), Duration::from_secs(2)), "fullscreen on its output: {:?}", c.last_configure(&full));
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    assert!(c.wait_configure(&full, (1920, 1080), Duration::from_secs(2)), "configure {:?}", c.last_configure(&full));
+    assert!(c.wait_configure(&snapped, (960, 1080), Duration::from_secs(2)), "configure {:?}", c.last_configure(&snapped));
+    c.roundtrip();
+    assert_eq!(window_rect(&comp, 1), ((0, 0, 960, 1080), false));
+    assert_eq!(window_rect(&comp, 2).0, FIRST);
+}
+
+#[test]
+fn a_move_grab_ends_when_an_output_is_removed() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let _w = window_on_second(&mut c, &comp);
+    let ((x, y, _, _), _) = window_rect(&comp, 1);
+    pointer_to(&comp, x + 50, y + 50);
+    key_state(&comp, "Alt_L", "press");
+    button(&comp, "left", "press");
+    pointer_to(&comp, x + 120, y + 120);
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    let (after_remove, _) = window_rect(&comp, 1);
+    assert!(inside(after_remove, FIRST), "{after_remove:?}");
+    pointer_to(&comp, 300, 700);
+    button(&comp, "left", "release");
+    key_state(&comp, "Alt_L", "release");
+    assert_eq!(window_rect(&comp, 1).0, after_remove, "the grab ended: the window does not follow the pointer");
+}
+
+#[test]
+fn a_window_menu_on_a_removed_output_closes() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let w = window_on_second(&mut c, &comp);
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    key(&comp, "Alt+space");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    assert!(comp.wait_log("window menu closed: its output was removed", Duration::from_secs(2)));
+    key(&comp, "a");
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 2, "the menu is gone, keys reach the window again");
+}
+
+#[test]
+fn the_last_output_cannot_be_removed_and_bad_outputs_are_refused() {
+    let comp = Compositor::start_debug();
+    assert!(debug_outputs(&comp, json!({"remove": "HEADLESS-1"}))["error"].as_str().is_some_and(|e| e.contains("last output")));
+    assert!(debug_outputs(&comp, json!({"remove": "NOPE-1"}))["error"].is_string());
+    let overlap = json!({"add": {"name": "HEADLESS-2", "width": 800, "height": 600, "x": 100, "y": 0}});
+    assert!(debug_outputs(&comp, overlap)["error"].is_string(), "overlapping output");
+    let same = json!({"add": {"name": "HEADLESS-1", "width": 800, "height": 600, "x": 1920, "y": 0}});
+    assert!(debug_outputs(&comp, same)["error"].is_string(), "name taken");
+    let empty = json!({"add": {"name": "HEADLESS-2", "width": 0, "height": 600, "x": 1920, "y": 0}});
+    assert!(debug_outputs(&comp, empty)["error"].is_string(), "no size");
+    let reply = debug_outputs(&comp, json!({}));
+    assert_eq!(reply["outputs"].as_array().map(Vec::len), Some(1), "{reply}");
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_frame(&w, Duration::from_secs(2)), "still drawing after the refusals");
+}
+
+#[test]
+fn an_added_output_takes_layers_and_windows_and_the_workspace_group() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    assert_eq!(c.workspace_group_outputs(), 1);
+    let add = json!({"add": {"name": "HEADLESS-2", "width": 1280, "height": 1024, "x": 1920, "y": 0}});
+    let reply = debug_outputs(&comp, add);
+    assert_eq!(reply["ok"], true, "{reply}");
+    c.roundtrip();
+    assert_eq!(c.workspace_group_outputs(), 2, "desktops span every output");
+    let panel = c.map_layer_on_output("HEADLESS-2", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    assert_eq!(c.layer_configure(&panel), (1280, 30));
+    let _w = window_on_second(&mut c, &comp);
+    let (rect, _) = window_rect(&comp, 1);
+    assert!(inside(rect, (1920, 30, 1280, 994)), "{rect:?}");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    assert_eq!(c.workspace_group_outputs(), 1);
+}
+
+#[test]
+fn a_foreign_toplevel_enters_every_output_its_window_touches() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let _w = window_on_second(&mut c, &comp);
+    assert_eq!(c.toplevels().first().map(|t| t.outputs), Some(1));
+    let reply = ipc_request(&comp, "window/set-geometry", json!({"id": 1, "x": 1800, "y": 100, "width": 400, "height": 300}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(c.toplevels().first().map(|t| t.outputs), Some(2), "on both outputs");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    assert_eq!(c.toplevels().first().map(|t| t.outputs), Some(1), "left the removed output");
+}
+
+#[test]
+fn a_client_menu_on_a_removed_output_is_dismissed() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let w = window_on_second(&mut c, &comp);
+    let menu = c.map_popup_with_grab(&w, Rect { x: 10, y: 10, w: 1, h: 1 }, (200, 150));
+    assert_eq!(c.keyboard_focus(), Some(menu.wl_surface().clone()));
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    c.roundtrip();
+    assert!(c.popup_done(&menu), "the popup grab ends with the output");
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)), "the keyboard goes back to the window");
+}
+
+#[test]
+fn the_switcher_stays_usable_when_an_output_is_removed() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 2500, 500);
+    let _a = map_titled(&mut c, "A");
+    let b = map_titled(&mut c, "B");
+    assert!(c.wait_keyboard_focus(&b, Duration::from_secs(2)));
+    key_state(&comp, "Alt_L", "press");
+    key(&comp, "Tab");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    key_state(&comp, "Alt_L", "release");
+    c.roundtrip();
+    assert_eq!(active_ids(&comp), vec![1], "the switcher still switches after the removal");
+    for id in [1, 2] {
+        assert!(inside(window_rect(&comp, id).0, FIRST));
+    }
+}
+
+#[test]
+fn a_hidden_window_of_a_removed_output_shows_again_on_a_remaining_output() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let _w = window_on_second(&mut c, &comp);
+    let reply = ipc_request(&comp, "window/move-to-desktop", json!({"id": 1, "desktop": 1}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    assert!(inside(window_rect(&comp, 1).0, FIRST), "where it will show: {:?}", window_rect(&comp, 1));
+    assert_eq!(ipc_request(&comp, "desktops/switch", json!({"index": 1}))["ok"], true);
+    c.roundtrip();
+    assert!(inside(window_rect(&comp, 1).0, FIRST), "shown on the first output: {:?}", window_rect(&comp, 1));
+}

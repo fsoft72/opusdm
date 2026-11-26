@@ -732,10 +732,12 @@ impl State {
         keyboard.modifier_state().alt
     }
 
-    /// Hit on the layer surfaces of `layer` (topmost first), popups included.
+    /// Hit on the layer surfaces of `layer` of the output under `pos`
+    /// (topmost first), popups included; none outside every output.
     fn _layer_hit(&self, layer: Layer, pos: Point<f64, Logical>) -> Option<Hit> {
-        let output_loc = self.space.output_geometry(&self.output)?.loc.to_f64();
-        let map = layer_map_for_output(&self.output);
+        let output = self.output_under(pos)?;
+        let output_loc = self.space.output_geometry(&output)?.loc.to_f64();
+        let map = layer_map_for_output(&output);
         let local = pos - output_loc;
         let surface = map.layer_under(layer, local)?;
         let geo = map.layer_geometry(surface)?;

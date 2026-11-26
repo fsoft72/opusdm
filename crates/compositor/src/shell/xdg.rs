@@ -11,6 +11,7 @@ use smithay::{
         pointer::{Focus, GrabStartData},
         Seat,
     },
+    output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
@@ -23,7 +24,7 @@ use smithay::{
 };
 
 use crate::geometry::{cascade_position, Edges, Rect};
-use crate::snap::SnapZone;
+use crate::outputs::rehome;
 use crate::state::{client_pid, has_buffer, State, WindowInfo, LOG_TAG};
 
 impl XdgShellHandler for State {
@@ -144,7 +145,8 @@ impl XdgShellHandler for State {
         surface.send_repositioned(token);
     }
 
-    /// Maximizes the window: it fills `usable_area()` until unmaximized.
+    /// Maximizes the window: it fills the usable area of its output (the one
+    /// that contains its centre) until unmaximized.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         self.fill_window(&surface, Fill::Maximized);
     }
@@ -155,11 +157,14 @@ impl XdgShellHandler for State {
         self.unfill_window(&surface, Fill::Maximized);
     }
 
-    /// Makes the window fullscreen on the output (one output: a requested
-    /// output is ignored): it fills the whole output until unfullscreened.
+    /// Makes the window fullscreen on its output (the one that contains its
+    /// centre): it fills the whole output until unfullscreened. A mapped
+    /// window asking for another output of the set first moves there
+    /// (`rehome`); a requested output that is gone, or asked by a window not
+    /// mapped yet, is ignored (logged).
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
-        if output.is_some() {
-            opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: requested output ignored, one output only", surface.wl_surface().id());
+        if let Some(wl_output) = output {
+            self._move_to_requested_output(surface.wl_surface(), &wl_output);
         }
         self.fill_window(&surface, Fill::Fullscreen);
     }
@@ -304,10 +309,10 @@ fn _edges_from_xdg(edge: xdg_toplevel::ResizeEdge) -> Edges {
     Edges { top, bottom, left, right }
 }
 
-/// The two states where a window fills an area of the output.
+/// The two states where a window fills an area of its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fill {
-    /// Fills `usable_area()` (the output minus the exclusive zones).
+    /// Fills the usable area (the output minus the exclusive zones).
     Maximized,
     /// Fills the whole output, above the TOP layer.
     Fullscreen,
@@ -323,8 +328,9 @@ impl State {
         if let Some(window) = window {
             return self.space.element_geometry(window).map(|geo| geo.loc);
         }
-        let output_loc = self.space.output_geometry(&self.output)?.loc;
-        let map = layer_map_for_output(&self.output);
+        let output = self.layer_output(root)?;
+        let output_loc = self.space.output_geometry(&output)?.loc;
+        let map = layer_map_for_output(&output);
         let layer = map.layer_for_surface(root, WindowSurfaceType::TOPLEVEL)?;
         let geo = map.layer_geometry(layer)?;
         // `layer_geometry` is the bounding box of the surface tree; its
@@ -337,12 +343,38 @@ impl State {
         self.space.elements().find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface)).cloned()
     }
 
-    /// Area `fill` covers: the usable area or the whole output.
-    fn fill_area(&self, fill: Fill) -> Rect {
+    /// Area `fill` covers on `output`: its usable area or all of it.
+    fn fill_area_on(&self, fill: Fill, output: &Output) -> Rect {
         match fill {
-            Fill::Maximized => self.usable_area(),
-            Fill::Fullscreen => self.output_area(),
+            Fill::Maximized => self.usable_area_of(output),
+            Fill::Fullscreen => self.output_rect(output),
         }
+    }
+
+    /// Area `fill` covers for the toplevel `wl`, on its output.
+    fn fill_area(&self, fill: Fill, wl: &WlSurface) -> Rect {
+        self.fill_area_on(fill, &self.output_of_window(wl))
+    }
+
+    /// A fullscreen request of the toplevel `wl` named `wl_output`: a mapped
+    /// window on another output moves onto it (`rehome`) so it goes
+    /// fullscreen there; a gone output or a window not mapped yet: ignored
+    /// (logged).
+    fn _move_to_requested_output(&mut self, wl: &WlSurface, wl_output: &WlOutput) {
+        let Some(output) = Output::from_resource(wl_output).filter(|o| self.outputs.contains(o)) else {
+            opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: requested output is gone, its own output is used", wl.id());
+            return;
+        };
+        let Some(window) = self.mapped_window(wl) else {
+            opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: not mapped yet, requested output {} ignored", wl.id(), output.name());
+            return;
+        };
+        let current = self.output_of_window(wl);
+        if current == output { return; }
+        let Some(rect) = self.window_rect_of(wl) else { return };
+        let to = rehome(rect, self.output_rect(&current), self.output_rect(&output));
+        opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: moves to the requested output {}", wl.id(), output.name());
+        self.move_window(&window, (to.x, to.y));
     }
 
     /// Puts the toplevel `surface` in the `fill` state: stores the geometry
@@ -363,7 +395,7 @@ impl State {
         });
         // Fullscreen wins over maximized: a maximized window going fullscreen fills the output.
         let effective = if fill == Fill::Maximized && self.windows.get(wl).is_some_and(|i| i.fullscreen) { Fill::Fullscreen } else { fill };
-        let area = self.fill_area(effective);
+        let area = self.fill_area(effective, wl);
         let Some(info) = self.windows.get_mut(wl) else {
             opusdm_ipc::err_log!(LOG_TAG, "{fill:?} {} refused: unknown toplevel", wl.id());
             if surface.is_initial_configure_sent() {
@@ -416,8 +448,13 @@ impl State {
             Fill::Fullscreen => info.fullscreen = false,
         }
         let other = if info.maximized { Some(Fill::Maximized) } else if info.fullscreen { Some(Fill::Fullscreen) } else { None };
-        let target = match other {
-            Some(other) => Some(self.client_rect_in(wl, self.fill_area(other))),
+        let other_area = other.map(|other| self.client_rect_in(wl, self.fill_area(other, wl)));
+        let Some(info) = self.windows.get_mut(wl) else {
+            opusdm_ipc::err_log!(LOG_TAG, "un{fill:?} {}: the window entry went away, not reconfigured", wl.id());
+            return;
+        };
+        let target = match other_area {
+            Some(area) => Some(area),
             None => {
                 info.snapped = None;
                 info.restore.take()
@@ -440,41 +477,42 @@ impl State {
         self.foreign_toplevels_sync();
     }
 
-    /// Called after something may have changed the usable area (a layer
-    /// surface mapped, changed or went away), with the area `before` it:
-    /// when it changed, every maximized (not fullscreen) window is
-    /// configured to the new area and moved to its origin, and every snapped
-    /// (not maximized or fullscreen) window to its new half.
-    pub fn usable_area_changed(&mut self, before: Rect) {
-        let area = self.usable_area();
-        if area == before { return; }
-        opusdm_ipc::debug_log!(LOG_TAG, "usable area {before:?} -> {area:?}");
-        let maximized: Vec<WlSurface> =
-            self.windows.iter().filter(|(_, i)| i.maximized && !i.fullscreen).map(|(s, _)| s.clone()).collect();
-        for wl in maximized {
-            self.refill_window(&wl, area, "maximized");
-        }
-        let snapped: Vec<(WlSurface, SnapZone)> = self
-            .windows
-            .iter()
-            .filter(|(_, i)| !i.maximized && !i.fullscreen)
-            .filter_map(|(s, i)| i.snapped.map(|zone| (s.clone(), zone)))
-            .collect();
-        for (wl, zone) in snapped {
-            let target = self.snap_target(zone);
-            self.refill_window(&wl, target, "snapped");
+    /// Called after something may have changed a usable area (a layer
+    /// surface mapped, changed or went away), with the usable areas `before`
+    /// it (`usable_areas`): on every output whose usable area changed, every
+    /// maximized (not fullscreen) window of it is configured to the new area
+    /// and moved to its origin, and every snapped (not maximized or
+    /// fullscreen) window to its new half.
+    pub fn usable_area_changed(&mut self, before: &[(String, Rect)]) {
+        for (name, area) in self.usable_areas() {
+            let old = before.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+            if old == Some(area) { continue; }
+            opusdm_ipc::debug_log!(LOG_TAG, "usable area of {name} {old:?} -> {area:?}");
+            let Some(output) = self.outputs.get(&name).cloned() else { continue };
+            let on_output: Vec<WlSurface> = self.windows.keys().filter(|wl| self.output_of_window(wl) == output).cloned().collect();
+            for wl in on_output {
+                let Some(info) = self.windows.get(&wl) else { continue };
+                if info.fullscreen { continue; }
+                if info.maximized {
+                    self.refill_window(&wl, area, "maximized");
+                } else if let Some(zone) = info.snapped {
+                    let target = self.snap_target_in(zone, &output);
+                    self.refill_window(&wl, target, "snapped");
+                }
+            }
         }
     }
 
-    /// Called after the output changed size (the nested host window was
-    /// resized), with the usable area `before` it: the maximized windows
-    /// follow the new usable area (`usable_area_changed`) and every
-    /// fullscreen window is configured to the new output size.
-    pub fn output_area_changed(&mut self, before_usable: Rect) {
+    /// Called after an output changed size (the nested host window was
+    /// resized), with the usable areas `before` it: the maximized and
+    /// snapped windows follow the new usable areas (`usable_area_changed`)
+    /// and every fullscreen window is configured to the new size of its
+    /// output.
+    pub fn output_area_changed(&mut self, before_usable: &[(String, Rect)]) {
         self.usable_area_changed(before_usable);
-        let area = self.output_area();
         let fullscreen: Vec<WlSurface> = self.windows.iter().filter(|(_, i)| i.fullscreen).map(|(s, _)| s.clone()).collect();
         for wl in fullscreen {
+            let area = self.output_rect(&self.output_of_window(&wl));
             self.refill_window(&wl, area, "fullscreen");
         }
     }
@@ -501,7 +539,9 @@ impl State {
         }
     }
 
-    /// Moves the pending geometry of `popup` inside the output with its
+    /// Moves the pending geometry of `popup` inside the output of its root
+    /// (the output of a layer surface, the one that contains the centre of
+    /// a toplevel) with its
     /// constraint adjustment. The target is the output geometry expressed
     /// relative to the popup's parent (its root position plus the offsets of
     /// the parent popups). An unknown root leaves the geometry as asked and
@@ -517,8 +557,9 @@ impl State {
             opusdm_ipc::err_log!(LOG_TAG, "popup {id} not unconstrained: root {} is not a mapped toplevel or layer surface", root.id());
             return;
         };
-        let Some(output_geo) = self.space.output_geometry(&self.output) else {
-            opusdm_ipc::err_log!(LOG_TAG, "popup {id} not unconstrained: the output is not mapped");
+        let output = self.layer_output(&root).unwrap_or_else(|| self.output_of_window(&root));
+        let Some(output_geo) = self.space.output_geometry(&output) else {
+            opusdm_ipc::err_log!(LOG_TAG, "popup {id} not unconstrained: output {} is not mapped", output.name());
             return;
         };
         let mut target = output_geo;
@@ -565,15 +606,20 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     let window = state.unmapped.remove(index);
     window.on_commit();
     let size = window.geometry().size;
+    // A window that had a place maps on the output of that place, a new one on the output under the pointer.
+    let output = match last {
+        Some((x, y)) => state.output_at((x.saturating_add(size.w / 2), y.saturating_add(size.h / 2)).into()),
+        None => state.pointer_output(),
+    };
     let (x, y) = match (fill, last) {
         (Some(fill), _) => {
-            let area = state.client_rect_in(surface, state.fill_area(fill));
+            let area = state.client_rect_in(surface, state.fill_area_on(fill, &output));
             (area.x, area.y)
         }
         (None, Some(pos)) => pos,
         (None, None) => {
             let frame = state.frame_rect_of(surface, Rect { x: 0, y: 0, w: size.w, h: size.h });
-            let (x, y) = cascade_position(state.usable_area(), (frame.w, frame.h), state.cascade_index);
+            let (x, y) = cascade_position(state.usable_area_of(&output), (frame.w, frame.h), state.cascade_index);
             state.cascade_index = state.cascade_index.wrapping_add(1);
             // `frame` is around a client at the origin: its origin is minus the left / top insets.
             (x.saturating_sub(frame.x), y.saturating_sub(frame.y))

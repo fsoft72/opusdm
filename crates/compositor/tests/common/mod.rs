@@ -159,9 +159,22 @@ impl Compositor {
         Compositor::_start(false, files)
     }
 
+    /// Starts the compositor as `start_debug` does, with the headless
+    /// outputs `spec` (`--outputs WxH+X+Y,...`, no `--size`).
+    pub fn start_outputs(spec: &str) -> Compositor {
+        Compositor::_start_args(true, &[], &["--outputs", spec])
+    }
+
     /// Starts the compositor (see `start`); `debug` sets `OPUSDM_DEBUG`,
     /// `files` are written into the config directory first.
     fn _start(debug: bool, files: &[(&str, &str)]) -> Compositor {
+        Compositor::_start_args(debug, files, &["--size", OUTPUT_SIZE])
+    }
+
+    /// Starts the compositor (see `start`) with `--headless` and `args`;
+    /// `debug` sets `OPUSDM_DEBUG`, `files` are written into the config
+    /// directory first.
+    fn _start_args(debug: bool, files: &[(&str, &str)], args: &[&str]) -> Compositor {
         let runtime = tempfile::tempdir().expect("temp XDG_RUNTIME_DIR");
         if !files.is_empty() {
             let dir = runtime.path().join("config").join("opusdm");
@@ -177,7 +190,8 @@ impl Compositor {
             command.env_remove("OPUSDM_DEBUG");
         }
         let mut child = command
-            .args(["--headless", "--size", OUTPUT_SIZE])
+            .arg("--headless")
+            .args(args)
             .env("XDG_RUNTIME_DIR", runtime.path())
             .env("HOME", runtime.path())
             .env("XDG_CONFIG_HOME", runtime.path().join("config"))
@@ -596,6 +610,10 @@ struct ClientApp {
     keyboard_serial: u32,
     /// Popups the compositor dismissed (`xdg_popup.popup_done`), by `wl_surface` id.
     dismissed: Vec<ObjectId>,
+    /// Layer surfaces the compositor closed (`zwlr_layer_surface_v1.closed`), by `wl_surface` id.
+    closed_layers: Vec<ObjectId>,
+    /// Outputs the workspace groups entered and did not leave (`output_enter` / `output_leave`).
+    group_outputs: Vec<ObjectId>,
     /// `wl_keyboard.key` events (press and release) of non-modifier keys.
     keys: u32,
     /// Serial of the last `wl_keyboard.key` event (any key, press or release).
@@ -738,6 +756,8 @@ impl TestClient {
             keyboard_focus: None,
             keyboard_serial: 0,
             dismissed: Vec::new(),
+            closed_layers: Vec::new(),
+            group_outputs: Vec::new(),
             keys: 0,
             key_serial: 0,
             held_keys: std::collections::HashSet::new(),
@@ -955,6 +975,37 @@ impl TestClient {
         self._map_layer_on(Surface::from(surface), layer, anchor, size, exclusive_zone, keyboard)
     }
 
+    /// Maps a layer surface bound to the output named `output` (its
+    /// `wl_output.name`), as `map_layer` does.
+    pub fn map_layer_on_output(
+        &mut self,
+        output: &str,
+        layer: Layer,
+        anchor: Anchor,
+        size: (u32, u32),
+        exclusive_zone: i32,
+    ) -> TestLayer {
+        let states = &self.app.output_state;
+        let wl_output = states
+            .outputs()
+            .find(|o| states.info(o).and_then(|i| i.name).as_deref() == Some(output))
+            .unwrap_or_else(|| panic!("no output named {output}"));
+        let surface = Surface::from(self.app.compositor.create_surface(&self.qh));
+        let ls = self.app.layer_shell.create_layer_surface(&self.qh, surface, layer, Some("opusdm-test"), Some(&wl_output));
+        self._configure_and_map_layer(ls, anchor, size, exclusive_zone, KeyboardInteractivity::None)
+    }
+
+    /// True once the compositor closed the layer surface `l` (`closed`).
+    pub fn layer_closed(&self, l: &TestLayer) -> bool {
+        self.app.closed_layers.contains(&l.wl_surface().id())
+    }
+
+    /// Number of outputs the workspace groups of this client are on.
+    pub fn workspace_group_outputs(&mut self) -> usize {
+        self.roundtrip();
+        self.app.group_outputs.len()
+    }
+
     /// Maps a new layer surface on the `wl_surface` of `old`, whose layer
     /// role was destroyed by `hide_layer_keeping_surface` (what GTK does when
     /// a hidden layer window is shown again), as `map_layer` does.
@@ -995,6 +1046,19 @@ impl TestClient {
         keyboard: KeyboardInteractivity,
     ) -> TestLayer {
         let ls = self.app.layer_shell.create_layer_surface(&self.qh, surface, layer, Some("opusdm-test"), None);
+        self._configure_and_map_layer(ls, anchor, size, exclusive_zone, keyboard)
+    }
+
+    /// Sets the size, anchor, exclusive zone and keyboard of the new layer
+    /// surface `ls` and maps it (see `map_layer`).
+    fn _configure_and_map_layer(
+        &mut self,
+        ls: LayerSurface,
+        anchor: Anchor,
+        size: (u32, u32),
+        exclusive_zone: i32,
+        keyboard: KeyboardInteractivity,
+    ) -> TestLayer {
         ls.set_size(size.0, size.1);
         ls.set_anchor(anchor);
         ls.set_exclusive_zone(exclusive_zone);
@@ -1618,8 +1682,10 @@ impl PopupHandler for ClientApp {
 }
 
 impl LayerShellHandler for ClientApp {
-    /// The tests do not close layer surfaces from the compositor side.
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {}
+    /// Records a layer surface the compositor closed (its output went away).
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        self.closed_layers.push(layer.wl_surface().id());
+    }
 
     /// Records the configured size and answers it (SCTK has already acked it) with a buffer.
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _serial: u32) {
@@ -1699,7 +1765,8 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for ClientApp {
 }
 
 impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for ClientApp {
-    /// Forgets (and destroys) a removed group; the other group events are not needed.
+    /// Forgets (and destroys) a removed group and follows the outputs it
+    /// entered; the other group events are not needed.
     fn event(
         app: &mut Self,
         group: &ExtWorkspaceGroupHandleV1,
@@ -1708,9 +1775,14 @@ impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for ClientApp {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let ext_workspace_group_handle_v1::Event::Removed = event {
-            app.workspace_groups.retain(|g| g != group);
-            group.destroy();
+        match event {
+            ext_workspace_group_handle_v1::Event::Removed => {
+                app.workspace_groups.retain(|g| g != group);
+                group.destroy();
+            }
+            ext_workspace_group_handle_v1::Event::OutputEnter { output } => app.group_outputs.push(output.id()),
+            ext_workspace_group_handle_v1::Event::OutputLeave { output } => app.group_outputs.retain(|o| *o != output.id()),
+            _ => {}
         }
     }
 }
