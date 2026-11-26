@@ -1,13 +1,18 @@
 //! DRM backend: the compositor on a VT of the real machine. A libseat
 //! session (logind or seatd) gives the DRM device and the input devices;
-//! the primary GPU (udev) drives one output, the first connected connector
-//! at its preferred mode (`pick_mode`), through a `DrmCompositor` (GBM
-//! buffers, GLES rendering), one frame per vblank; libinput gives the
-//! keyboard and the pointer; the cursor is drawn in software with the
-//! scene. Modelled on anvil v0.7.0 `udev.rs`, with one GPU and one output
-//! (no multi-GPU renderer, no hot plug: stage 4 task 4), a `DrmCompositor`
-//! made directly instead of anvil's `DrmOutputManager`, no cursor or
-//! overlay plane and no direct scan-out.
+//! the primary GPU (udev) drives every connected connector it has a CRTC
+//! for, each through its own `DrmCompositor` (GBM buffers, GLES rendering),
+//! one frame per vblank of that CRTC; libinput gives the keyboard and the
+//! pointer; the cursor is drawn in software with the scene. At startup the
+//! first connected connector is opened at its preferred mode (`pick_mode`),
+//! then the layout of `screens.json` (or every monitor side by side) is set
+//! through `DrmScreens`, the `OutputBackend` of this backend; a udev change
+//! of the GPU (a monitor plugged or unplugged) sets it again
+//! (`State::rescan_screens`). Modelled on anvil v0.7.0 `udev.rs`, with one
+//! GPU (no multi-GPU renderer), a `DrmCompositor` per CRTC made directly
+//! instead of anvil's `DrmOutputManager`, its own connector scan instead of
+//! `smithay-drm-extras`, no cursor or overlay plane, no direct scan-out
+//! and no non-desktop (VR) connector handling.
 //!
 //! Ownership (rule 2): the seat is owned by the `LibSeatSessionNotifier`
 //! (Smithay keeps the only strong reference there; every `LibSeatSession`,
@@ -17,18 +22,25 @@
 //! the DRM master release in `InternalDrmDeviceFd::drop`) is shared by the
 //! `DrmDevice` handle in the `Gpu` and by the `DrmDeviceNotifier`, the DRM
 //! event source, and goes with the last of them. The `Gpu` (renderer,
-//! `DrmCompositor` with its surface and GBM allocator, the `DrmDevice`
-//! handle, one libinput clone, the scene cache) is in a `ReleaseFirst`
-//! slot whose clones are in the session, vblank and timer callbacks
-//! (calloop never runs two at once, a failed borrow is logged). calloop
+//! one `DrmOutput` per connector that is on: its `DrmCompositor` with its
+//! surface (its CRTC) and GBM allocator; the `DrmDevice` handle, one
+//! libinput clone, the scene cache) is in a `ReleaseFirst` slot whose
+//! clones are in the session, vblank and timer callbacks and in the
+//! `DrmScreens` of `State::screens` (calloop never runs two at once, a
+//! failed borrow is logged). A `DrmOutput` is dropped when its monitor is
+//! turned off or unplugged (`DrmScreens::disable`, after its output left
+//! the state): the drop of its surface clears its CRTC while the session is
+//! active (while paused the kernel state is left alone and the rescan of
+//! the resume drops it). calloop
 //! 0.14.5 drops sources only with the last `LoopHandle`, in insertion
 //! order, so `run` does not rely on that: `OrderedExit`, declared after
 //! the event loop and its handle, runs on a normal return, a setup error
-//! and the unwinding of a panic, and (1) releases the `Gpu`, (2) removes
-//! the frame timer, (3) removes the DRM event source (device state
-//! restored, DRM master dropped, while the seat is still open), (4) removes
-//! the libinput source (input devices closed through the seat), (5)
-//! removes the session source (seat closed, VT given back). Before it, on
+//! and the unwinding of a panic, and (1) releases the `Gpu` (every
+//! `DrmCompositor`), (2) removes the udev source, (3) removes the frame
+//! timer, (4) removes the DRM event source (device state restored, DRM
+//! master dropped, while the seat is still open), (5) removes the libinput
+//! source (input devices closed through the seat), (6) removes the
+//! session source (seat closed, VT given back). Before it, on
 //! a normal return, the startup process group gets SIGTERM
 //! (`child::GroupTerminator`, also run while a panic unwinds) and the
 //! clients are disconnected. Each step is a `drm exit:` debug line,
@@ -36,9 +48,17 @@
 //!
 //! Session pause (VT switched away): `State::session_paused` releases what
 //! is held, libinput is suspended, the DRM device paused; input that still
-//! comes is dropped and the screen captures fail until the resume. Resume:
-//! libinput resumed, the DRM device activated, the compositor state reset
-//! and the whole output redrawn.
+//! comes is dropped, the screen captures fail and udev connector changes
+//! wait until the resume. Resume: libinput resumed, the DRM device
+//! activated, the state of every `DrmCompositor` reset, the monitors read
+//! again (a monitor unplugged meanwhile leaves, one plugged comes) and
+//! every output redrawn.
+//!
+//! A modeset the kernel refuses (the test commit of `use_mode`, or the
+//! `DrmCompositor` of a new connector) falls back to the preferred mode of
+//! the connector, reported; when that fails too the output keeps its
+//! previous mode (a new connector stays off), reported. Screen captures are
+//! answered for the primary output only (the others fail, logged).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -71,7 +91,7 @@ use smithay::{
             ImportDma, ImportMemWl,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
-        udev::{all_gpus, primary_gpu},
+        udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent},
     },
     desktop::utils::send_frames_surface_tree,
     input::pointer::CursorImageStatus,
@@ -81,7 +101,7 @@ use smithay::{
             timer::{TimeoutAction, Timer},
             LoopHandle, LoopSignal, RegistrationToken,
         },
-        drm::control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags, ResourceHandles},
+        drm::control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, ResourceHandles},
         input::Libinput,
         rustix::fs::OFlags,
     },
@@ -91,11 +111,14 @@ use smithay::{
 
 use super::capture::{fail_captures, service_captures};
 use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneCache, SceneElement, CLEAR_COLOR};
+use opusdm_screen::{Layout, Mode as ScreenMode, Monitor, MonitorConfig, Rotation};
+
 use super::{announce, axis_frame, housekeeping, import_dmabufs, setup_common, stop_on_quit, LoopData};
 use crate::args::Args;
 use crate::child::GroupTerminator;
 use crate::draw::{paint_buffer_with_alpha, DRAW_SCALE};
 use crate::geometry::Rect;
+use crate::layout::{monitor_from_connector, rate_mode, OutputBackend};
 use crate::state::{State, VtSwitch, LOG_TAG};
 
 /// Period of the frame timer: housekeeping, the quit check, and a new
@@ -121,6 +144,9 @@ const UNKNOWN: &str = "Unknown";
 
 /// Why the screen captures fail while the session is paused.
 const PAUSED_CAPTURE: &str = "the session is paused (VT switched away)";
+
+/// Name of the connector property that holds the EDID blob.
+const EDID_PROPERTY: &str = "EDID";
 
 /// The `DrmCompositor` of the output: GBM buffers, framebuffers exported
 /// from GBM, no per-frame user data, GBM device type of the cursor plane
@@ -169,12 +195,27 @@ impl VtSwitch for SeatVt {
     }
 }
 
-/// What the output owns for the whole run (see the module comment).
+/// One connector that is on: its output, its CRTC and its compositor.
+struct DrmOutput {
+    /// The output of the connector (the state owns it; this is a handle).
+    output: Output,
+    /// The CRTC that drives it (one per output).
+    crtc: crtc::Handle,
+    /// The compositor of the CRTC (its surface and GBM allocator inside).
+    compositor: OutputCompositor,
+    /// When the frame waiting for its vblank was queued; `None` when no
+    /// frame is waiting (a new one may be rendered).
+    pending_since: Option<Instant>,
+}
+
+/// What the outputs own for the whole run (see the module comment).
 struct Gpu {
     /// The DRM device: paused and activated with the session.
     device: DrmDevice,
-    /// The compositor of the one output (its GBM allocator inside).
-    compositor: OutputCompositor,
+    /// Every connector that is on, the first one opened first.
+    outputs: Vec<DrmOutput>,
+    /// The GBM device: allocators and framebuffer exporters of new outputs.
+    gbm: GbmDevice<DrmDeviceFd>,
     /// The GLES renderer on the GBM device.
     renderer: GlesRenderer,
     /// What the scene keeps between frames (snap preview, title bars).
@@ -184,9 +225,6 @@ struct Gpu {
     /// The software cursor image (`None` when drawing it failed, logged:
     /// then only client cursor surfaces are shown).
     cursor: Option<MemoryRenderBuffer>,
-    /// When the frame waiting for its vblank was queued; `None` when no
-    /// frame is waiting (a new one may be rendered).
-    pending_since: Option<Instant>,
     /// False while the session is paused: nothing is rendered.
     active: bool,
     /// The libinput context (one clone; the other is in the libinput event
@@ -216,6 +254,8 @@ pub fn run(args: &Args) -> Result<(), String> {
         .udev_assign_seat(&session.seat())
         .map_err(|()| format!("drm: libinput cannot take the input devices of seat {}", session.seat()))?;
     let Opened { mut gpu, notifier: drm_notifier, output } = _open_output(&mut session, libinput.clone())?;
+    let gpu_id = gpu.device.device_id();
+    let initial_layout = _initial_layout(&output);
     let common = setup_common(output)?;
     let mut event_loop = common.event_loop;
     let mut state = common.state;
@@ -247,6 +287,18 @@ pub fn run(args: &Args) -> Result<(), String> {
         .insert_source(Timer::immediate(), move |_, _, data: &mut LoopData| _tick(&tick_gpu, data, &signal))
         .map_err(|e| format!("drm: frame timer: {e}"))?;
     exit.push(token, "frame timer removed");
+    match UdevBackend::new(session.seat()) {
+        Ok(udev) => {
+            let token = handle
+                .insert_source(udev, move |event, _, data: &mut LoopData| _on_udev(gpu_id, data, event))
+                .map_err(|e| format!("drm: udev source: {e}"))?;
+            exit.push(token, "udev source removed");
+        }
+        Err(e) => opusdm_ipc::err_log!(LOG_TAG, "drm: no udev monitor ({e}): monitors plugged or unplugged are not seen until a restart"),
+    }
+    state.set_output_backend(Box::new(DrmScreens { gpu: exit.share() }), initial_layout);
+    // Every connected monitor, as screens.json saves them (else side by side); problems are logged.
+    state.rescan_screens(true);
     announce(&mut state, args, &common.socket_name, true)?;
     // Dropped on any return and while a panic unwinds: the hub never outlives the compositor.
     let children = GroupTerminator::new(state.startup.as_ref().map(std::process::Child::id));
@@ -386,27 +438,8 @@ fn _open_output(session: &mut LibSeatSession, libinput: Libinput) -> Result<Open
     let mode = _chosen_mode(&connector)?;
     let output = _output_for(&connector, mode);
     opusdm_ipc::debug_log!(LOG_TAG, "drm: output {} at {}x{}@{}", output.name(), mode.size().0, mode.size().1, mode.vrefresh());
-    let surface = device
-        .create_surface(crtc, mode, &[connector.handle()])
-        .map_err(|e| format!("drm: surface of {}: {e}", output.name()))?;
-    let mut planes = surface.planes().clone();
-    planes.cursor.clear();
-    planes.overlay.clear();
-    let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-    let exporter = GbmFramebufferExporter::new(gbm, None);
-    let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
-    let compositor = OutputCompositor::new(
-        &output,
-        surface,
-        Some(planes),
-        allocator,
-        exporter,
-        COLOR_FORMATS,
-        render_formats,
-        device.cursor_size(),
-        None,
-    )
-    .map_err(|e| format!("drm: compositor of {}: {e}", output.name()))?;
+    let compositor = _new_compositor(&mut device, &gbm, &renderer, &output, &connector, crtc, mode)?;
+    let first = DrmOutput { output: output.clone(), crtc, compositor, pending_since: None };
     let cursor = match _cursor_image() {
         Ok(image) => Some(image),
         Err(e) => {
@@ -416,16 +449,61 @@ fn _open_output(session: &mut LibSeatSession, libinput: Libinput) -> Result<Open
     };
     let gpu = Gpu {
         device,
-        compositor,
+        outputs: vec![first],
+        gbm,
         renderer,
         scene: SceneCache::default(),
         errors: ErrorThrottle::default(),
         cursor,
-        pending_since: None,
         active: true,
         libinput,
     };
     Ok(Opened { gpu, notifier, output })
+}
+
+/// The `DrmCompositor` of `output` on the connector `info` driven by
+/// `crtc` at `mode`: its DRM surface (the test commit of the mode), a GBM
+/// allocator and exporter, no cursor or overlay plane. Every failure is an
+/// error naming the output.
+fn _new_compositor(
+    device: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    renderer: &GlesRenderer,
+    output: &Output,
+    info: &connector::Info,
+    crtc: crtc::Handle,
+    mode: DrmMode,
+) -> Result<OutputCompositor, String> {
+    let surface = device
+        .create_surface(crtc, mode, &[info.handle()])
+        .map_err(|e| format!("drm: surface of {}: {e}", output.name()))?;
+    let mut planes = surface.planes().clone();
+    planes.cursor.clear();
+    planes.overlay.clear();
+    let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
+    let render_formats = renderer.egl_context().dmabuf_render_formats().clone();
+    OutputCompositor::new(output, surface, Some(planes), allocator, exporter, COLOR_FORMATS, render_formats, device.cursor_size(), None)
+        .map_err(|e| format!("drm: compositor of {}: {e}", output.name()))
+}
+
+/// The layout of the output opened by `_open_output` before the state
+/// existed: on at its mode, at the origin, primary (the EDID id is the
+/// name until the first `rescan_screens` reads the monitors).
+fn _initial_layout(output: &Output) -> Layout {
+    let size = output.current_mode().map(|m| m.size).unwrap_or_default();
+    let config = MonitorConfig {
+        name: output.name(),
+        edid_id: output.name(),
+        enabled: true,
+        mode: (u32::try_from(size.w).unwrap_or(0), u32::try_from(size.h).unwrap_or(0)),
+        rate: None,
+        pos: (0, 0),
+        rotation: Rotation::Normal,
+        scale: 1.0,
+        primary: true,
+    };
+    Layout { monitors: vec![config] }
 }
 
 /// The device path of the primary GPU of `seat` (udev `boot_vga`), else of
@@ -459,7 +537,7 @@ fn _connected_connector(device: &DrmDevice) -> Result<(connector::Info, crtc::Ha
             opusdm_ipc::err_log!(LOG_TAG, "drm: {name} is connected but offers no mode, skipped");
             continue;
         }
-        match _crtc_for(device, &resources, &info) {
+        match _crtc_for(device, &resources, &info, &[]) {
             Some(crtc) => return Ok((info, crtc)),
             None => opusdm_ipc::err_log!(LOG_TAG, "drm: {name} is connected but has no CRTC, skipped"),
         }
@@ -467,8 +545,8 @@ fn _connected_connector(device: &DrmDevice) -> Result<(connector::Info, crtc::Ha
     Err("drm: no connected monitor with a mode and a CRTC".to_string())
 }
 
-/// The first CRTC an encoder of `info` can drive.
-fn _crtc_for(device: &DrmDevice, resources: &ResourceHandles, info: &connector::Info) -> Option<crtc::Handle> {
+/// The first CRTC an encoder of `info` can drive that is not in `used`.
+fn _crtc_for(device: &DrmDevice, resources: &ResourceHandles, info: &connector::Info, used: &[crtc::Handle]) -> Option<crtc::Handle> {
     info.encoders()
         .iter()
         .filter_map(|handle| match device.get_encoder(*handle) {
@@ -478,7 +556,7 @@ fn _crtc_for(device: &DrmDevice, resources: &ResourceHandles, info: &connector::
                 None
             }
         })
-        .find_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()).into_iter().next())
+        .find_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()).into_iter().find(|c| !used.contains(c)))
 }
 
 /// The mode of `info` chosen by `pick_mode` (the preferred one, else the
@@ -582,11 +660,11 @@ fn _borrow<'a>(gpu: &'a SharedGpu, what: &str) -> Option<std::cell::RefMut<'a, G
 }
 
 /// One frame timer tick: stops the loop on a quit request; else renders
-/// when no vblank is awaited, and does the shared housekeeping. A vblank
-/// that did not come within `VBLANK_TIMEOUT` is treated as lost: the
-/// queued frame is marked shown with `DrmCompositor::frame_submitted` (the
-/// call a vblank makes; Smithay 0.7.0 only submits a new frame once the
-/// pending one is cleared that way) and rendering goes on. Logged each
+/// every output that awaits no vblank, and does the shared housekeeping. A
+/// vblank that did not come within `VBLANK_TIMEOUT` is treated as lost:
+/// the queued frame is marked shown with `DrmCompositor::frame_submitted`
+/// (the call a vblank makes; Smithay 0.7.0 only submits a new frame once
+/// the pending one is cleared that way) and rendering goes on. Logged each
 /// time: a frozen screen shows as these lines repeating. The buffer shown
 /// before then goes back to the swapchain and may be drawn into while it is
 /// still scanned out (a possible single torn frame); a real vblank that
@@ -595,62 +673,96 @@ fn _borrow<'a>(gpu: &'a SharedGpu, what: &str) -> Option<std::cell::RefMut<'a, G
 fn _tick(gpu: &SharedGpu, data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
     if stop_on_quit(data, signal) { return TimeoutAction::Drop; }
     if let Some(mut gpu) = _borrow(gpu, "frame tick") {
-        if let Some(since) = gpu.pending_since.filter(|t| t.elapsed() >= VBLANK_TIMEOUT) {
-            opusdm_ipc::err_log!(LOG_TAG, "drm: no vblank {} ms after the last queued frame: marking it shown and rendering on (if this repeats the screen is frozen: DRM device lost?)", since.elapsed().as_millis());
-            if let Err(e) = gpu.compositor.frame_submitted() {
-                opusdm_ipc::err_log!(LOG_TAG, "drm: the frame without a vblank could not be marked shown: {e}");
+        for out in &mut gpu.outputs {
+            let Some(since) = out.pending_since.filter(|t| t.elapsed() >= VBLANK_TIMEOUT) else { continue };
+            opusdm_ipc::err_log!(LOG_TAG, "drm: {}: no vblank {} ms after the last queued frame: marking it shown and rendering on (if this repeats the screen is frozen: DRM device lost?)", out.output.name(), since.elapsed().as_millis());
+            if let Err(e) = out.compositor.frame_submitted() {
+                opusdm_ipc::err_log!(LOG_TAG, "drm: {}: the frame without a vblank could not be marked shown: {e}", out.output.name());
             }
-            gpu.pending_since = None;
+            out.pending_since = None;
         }
-        if gpu.pending_since.is_none() || !gpu.active {
-            _frame(&mut gpu, data);
-        }
+        _frame(&mut gpu, data, None);
     }
     housekeeping(data);
     TimeoutAction::ToDuration(TICK)
 }
 
-/// A DRM event: a vblank ends the frame waiting for it and the next one is
-/// rendered at once; an error of the device is logged.
+/// A DRM event: a vblank ends the frame its CRTC waited for and that
+/// output is rendered again at once; an error of the device is logged.
 fn _on_drm_event(gpu: &SharedGpu, data: &mut LoopData, event: DrmEvent) {
     match event {
-        DrmEvent::VBlank(_crtc) => {
+        DrmEvent::VBlank(crtc) => {
             let Some(mut gpu) = _borrow(gpu, "vblank") else { return };
-            if let Err(e) = gpu.compositor.frame_submitted() {
-                gpu.errors.log("frame submitted", &e.to_string());
+            let Gpu { outputs, errors, .. } = &mut *gpu;
+            let Some(out) = outputs.iter_mut().find(|o| o.crtc == crtc) else {
+                opusdm_ipc::debug_log!(LOG_TAG, "drm: vblank of CRTC {crtc:?}, which drives no output now (turned off), ignored");
+                return;
+            };
+            if let Err(e) = out.compositor.frame_submitted() {
+                errors.log("frame submitted", &e.to_string());
             }
-            gpu.pending_since = None;
-            _frame(&mut gpu, data);
+            out.pending_since = None;
+            _frame(&mut gpu, data, Some(crtc));
         }
         DrmEvent::Error(e) => opusdm_ipc::err_log!(LOG_TAG, "drm: device error: {e}"),
     }
 }
 
 /// One frame: while the session is paused only fails the waiting screen
-/// captures; else imports the client dmabufs, renders the output, answers
-/// the captures and sends the frame callbacks.
-fn _frame(gpu: &mut Gpu, data: &mut LoopData) {
+/// captures; else imports the client dmabufs and renders the output of
+/// `only` (a vblank), or every output that awaits no vblank (`None`). The
+/// primary output's render also answers the screen captures and sends the
+/// frame callbacks (so clients follow the vblanks of one output); with no
+/// `DrmOutput` for the primary output (never expected, logged) every frame
+/// sends them.
+fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
     if !gpu.active {
         fail_captures(&mut data.state, PAUSED_CAPTURE);
         return;
     }
     import_dmabufs(&mut gpu.renderer, &mut data.state);
-    _render(gpu, &mut data.state);
-    data.state.send_frames();
-    _send_cursor_frame(&data.state);
+    _reset_dead_cursor(&mut data.state);
+    let primary = data.state.outputs.primary().clone();
+    let Gpu { outputs, renderer, scene, errors, cursor, .. } = gpu;
+    let has_primary = outputs.iter().any(|o| o.output == primary);
+    if !has_primary {
+        errors.log("primary output", &format!("{} has no DRM output: frame callbacks sent every frame", primary.name()));
+    }
+    let parts = scene.parts(&mut data.state, errors);
+    let mut primary_drawn = false;
+    for out in outputs.iter_mut() {
+        let wanted = match only {
+            Some(crtc) => out.crtc == crtc,
+            None => out.pending_since.is_none(),
+        };
+        if !wanted { continue; }
+        _render(out, renderer, &data.state, cursor.as_ref(), &parts, errors);
+        if out.output == primary {
+            service_captures(renderer, &mut data.state, &parts, errors);
+            primary_drawn = true;
+        }
+    }
+    if primary_drawn || !has_primary {
+        data.state.send_frames();
+        _send_cursor_frame(&data.state);
+    }
 }
 
-/// Renders the scene with the cursor in front through the `DrmCompositor`
-/// and queues the frame when something changed (its vblank is then
-/// awaited); answers the screen captures from the same scene. A failure is
-/// logged (rate limited) and the frame is skipped.
-fn _render(gpu: &mut Gpu, state: &mut State) {
-    _reset_dead_cursor(state);
-    let Gpu { compositor, renderer, scene, errors, cursor, pending_since, .. } = gpu;
-    let parts = scene.parts(state, errors);
-    let mut elements = _pointer_elements(renderer, state, cursor.as_ref(), errors);
-    elements.extend(scene_elements(renderer, state, state.outputs.primary(), &parts, errors));
-    let changed = match compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::empty()) {
+/// Renders the scene of `out` with the cursor in front through its
+/// `DrmCompositor` and queues the frame when something changed (its vblank
+/// is then awaited). A failure is logged (rate limited) and the frame is
+/// skipped.
+fn _render(
+    out: &mut DrmOutput,
+    renderer: &mut GlesRenderer,
+    state: &State,
+    cursor: Option<&MemoryRenderBuffer>,
+    parts: &super::scene::SceneParts,
+    errors: &mut ErrorThrottle,
+) {
+    let mut elements = _pointer_elements(renderer, state, &out.output, cursor, errors);
+    elements.extend(scene_elements(renderer, state, &out.output, parts, errors));
+    let changed = match out.compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::empty()) {
         Ok(result) => !result.is_empty,
         Err(e) => {
             errors.log("frame render", &e.to_string());
@@ -658,27 +770,28 @@ fn _render(gpu: &mut Gpu, state: &mut State) {
         }
     };
     if changed {
-        match compositor.queue_frame(()) {
-            Ok(()) => *pending_since = Some(Instant::now()),
+        match out.compositor.queue_frame(()) {
+            Ok(()) => out.pending_since = Some(Instant::now()),
             Err(e) => errors.log("frame queue", &e.to_string()),
         }
     }
-    service_captures(renderer, state, &parts, errors);
 }
 
-/// The elements drawn with the pointer, front to back: the software arrow
-/// for a named cursor (every named cursor is the arrow in this stage), then
+/// The elements drawn with the pointer on `output`, front to back: the
+/// software arrow for a named cursor (every named cursor is the arrow in
+/// this stage; off the output it is simply not seen), then
 /// `cursor_elements` (client cursor surface, drag icon).
 fn _pointer_elements(
     renderer: &mut GlesRenderer,
     state: &State,
+    output: &Output,
     arrow: Option<&MemoryRenderBuffer>,
     errors: &mut ErrorThrottle,
 ) -> Vec<SceneElement<GlesRenderer>> {
     let mut elements = Vec::new();
     let named = matches!(state.cursor_status, CursorImageStatus::Named(_));
     if let (true, Some(arrow), Some(pointer)) = (named, arrow, state.seat.get_pointer()) {
-        let area = state.output_rect(state.outputs.primary());
+        let area = state.output_rect(output);
         let origin = Point::<f64, Logical>::from((f64::from(area.x), f64::from(area.y)));
         let loc = pointer.current_location() - origin - Point::from(CURSOR_HOTSPOT);
         match MemoryRenderBufferRenderElement::from_buffer(renderer, loc.to_physical(1.0), arrow, None, None, None, Kind::Cursor) {
@@ -686,7 +799,7 @@ fn _pointer_elements(
             Err(e) => errors.log("cursor texture", &e.to_string()),
         }
     }
-    elements.extend(cursor_elements(renderer, state, state.outputs.primary(), errors));
+    elements.extend(cursor_elements(renderer, state, output, errors));
     elements
 }
 
@@ -705,11 +818,14 @@ fn _send_cursor_frame(state: &State) {
     send_frames_surface_tree(surface, output, state.start_time.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
 }
 
-/// A session event: pause (VT switched away) or activate (VT back).
+/// A session event: pause (VT switched away) or activate (VT back). On
+/// activate the monitors are read again once the GPU is active (a monitor
+/// may have been plugged or unplugged meanwhile: its udev change was
+/// left for now), then every output is redrawn.
 fn _on_session(gpu: &SharedGpu, data: &mut LoopData, event: SessionEvent) {
-    let Some(mut gpu) = _borrow(gpu, "session event") else { return };
     match event {
         SessionEvent::PauseSession => {
+            let Some(mut gpu) = _borrow(gpu, "session pause") else { return };
             data.state.session_paused();
             gpu.libinput.suspend();
             gpu.device.pause();
@@ -717,23 +833,253 @@ fn _on_session(gpu: &SharedGpu, data: &mut LoopData, event: SessionEvent) {
             opusdm_ipc::debug_log!(LOG_TAG, "drm: session paused: input suspended, DRM device paused");
         }
         SessionEvent::ActivateSession => {
-            if gpu.libinput.resume().is_err() {
-                opusdm_ipc::err_log!(LOG_TAG, "drm: libinput did not resume: no input until the next VT switch (Ctrl+Alt+Fn needs input: switch with chvt from another VT)");
+            {
+                let Some(mut gpu) = _borrow(gpu, "session activate") else { return };
+                if gpu.libinput.resume().is_err() {
+                    opusdm_ipc::err_log!(LOG_TAG, "drm: libinput did not resume: no input until the next VT switch (Ctrl+Alt+Fn needs input: switch with chvt from another VT)");
+                }
+                if let Err(e) = gpu.device.activate(false) {
+                    opusdm_ipc::err_log!(LOG_TAG, "drm: DRM device not activated: {e}");
+                }
+                for out in &mut gpu.outputs {
+                    if let Err(e) = out.compositor.reset_state() {
+                        opusdm_ipc::err_log!(LOG_TAG, "drm: {}: compositor state not reset: {e}", out.output.name());
+                    }
+                    out.compositor.reset_buffers();
+                    out.pending_since = None;
+                }
+                gpu.active = true;
             }
-            if let Err(e) = gpu.device.activate(false) {
-                opusdm_ipc::err_log!(LOG_TAG, "drm: DRM device not activated: {e}");
-            }
-            if let Err(e) = gpu.compositor.reset_state() {
-                opusdm_ipc::err_log!(LOG_TAG, "drm: compositor state not reset: {e}");
-            }
-            gpu.compositor.reset_buffers();
-            gpu.pending_since = None;
-            gpu.active = true;
             data.state.session_resumed();
-            opusdm_ipc::debug_log!(LOG_TAG, "drm: session active again: input resumed, full redraw");
-            _frame(&mut gpu, data);
+            data.state.rescan_screens(false);
+            opusdm_ipc::debug_log!(LOG_TAG, "drm: session active again: input resumed, monitors read again, full redraw");
+            if let Some(mut gpu) = _borrow(gpu, "session redraw") {
+                _frame(&mut gpu, data, None);
+            }
         }
     }
+}
+
+/// A udev event: a change of the GPU `gpu_id` (a connector plugged or
+/// unplugged) reads the monitors again and sets their layout
+/// (`State::rescan_screens`), or waits for the session resume while the
+/// session is paused; other GPUs are ignored (one GPU), logged.
+fn _on_udev(gpu_id: libc::dev_t, data: &mut LoopData, event: UdevEvent) {
+    match event {
+        UdevEvent::Changed { device_id } if device_id == gpu_id => {
+            if !data.state.session_active {
+                opusdm_ipc::debug_log!(LOG_TAG, "drm: connectors changed while the session is paused: read again at the resume");
+                return;
+            }
+            opusdm_ipc::debug_log!(LOG_TAG, "drm: connectors changed, reading the monitors again");
+            data.state.rescan_screens(false);
+        }
+        UdevEvent::Changed { device_id } => opusdm_ipc::debug_log!(LOG_TAG, "drm: udev change of another GPU ({device_id}), ignored"),
+        UdevEvent::Added { device_id, path } => opusdm_ipc::debug_log!(LOG_TAG, "drm: GPU {device_id} ({}) added, ignored (one GPU)", path.display()),
+        UdevEvent::Removed { device_id } if device_id == gpu_id => {
+            opusdm_ipc::err_log!(LOG_TAG, "drm: the GPU was removed: nothing can be shown any more");
+        }
+        UdevEvent::Removed { device_id } => opusdm_ipc::debug_log!(LOG_TAG, "drm: GPU {device_id} removed, ignored (not ours)"),
+    }
+}
+
+/// The `OutputBackend` of the DRM backend: the connectors of the GPU. It
+/// holds a clone of the shared GPU slot (`ReleaseFirst`): once the GPU is
+/// released every call fails, logged.
+struct DrmScreens {
+    /// The shared GPU.
+    gpu: SharedGpu,
+}
+
+impl OutputBackend for DrmScreens {
+    /// Every connected connector that lists a mode (`_monitor_of`).
+    fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+        let gpu = _borrow(&self.gpu, "monitors").ok_or("the GPU is not available")?;
+        let resources = gpu.device.resource_handles().map_err(|e| format!("resources of the device: {e}"))?;
+        let mut monitors = Vec::new();
+        for handle in resources.connectors() {
+            let info = match gpu.device.get_connector(*handle, true) {
+                Ok(info) => info,
+                Err(e) => {
+                    opusdm_ipc::err_log!(LOG_TAG, "drm: connector {handle:?} not read: {e}");
+                    continue;
+                }
+            };
+            if info.state() != connector::State::Connected { continue; }
+            if info.modes().is_empty() {
+                opusdm_ipc::err_log!(LOG_TAG, "drm: {} is connected but offers no mode, left out", _connector_name(&info));
+                continue;
+            }
+            monitors.push(_monitor_of(&gpu.device, &info));
+        }
+        Ok(monitors)
+    }
+
+    /// The output of the connector `name` at its preferred mode.
+    fn new_output(&mut self, name: &str) -> Result<Output, String> {
+        let gpu = _borrow(&self.gpu, "new output").ok_or("the GPU is not available")?;
+        let info = _connector_named(&gpu.device, name)?;
+        Ok(_output_for(&info, _chosen_mode(&info)?))
+    }
+
+    /// Sets the mode of `config` (`_drm_mode_for`) on the connector of
+    /// `output`: `use_mode` (a test commit) on an output that is on, a new
+    /// `DrmCompositor` on a free CRTC for one that is off. A refused mode
+    /// falls back to the preferred mode (reported); when that fails too the
+    /// output keeps its mode (an output that was off stays off): an error.
+    fn enable(&mut self, output: &Output, config: &mut MonitorConfig) -> Result<(OutputMode, Option<String>), String> {
+        let mut gpu = _borrow(&self.gpu, "enable").ok_or("the GPU is not available")?;
+        if !gpu.active { return Err("the session is paused: no modeset now".to_string()); }
+        let info = _connector_named(&gpu.device, &config.name)?;
+        let preferred = _chosen_mode(&info)?;
+        let wanted = _drm_mode_for(&info, config).unwrap_or_else(|| {
+            opusdm_ipc::err_log!(LOG_TAG, "drm: {} has no {}x{} mode, its preferred mode is tried", config.name, config.mode.0, config.mode.1);
+            preferred
+        });
+        // The transform is set by the state once the mode is set (`change_outputs`, `_new_output`).
+        let (used, note) = match gpu.outputs.iter_mut().find(|o| o.output == *output) {
+            Some(out) => _change_mode(out, wanted, preferred)?,
+            None => _open_connector(&mut gpu, output, &info, wanted, preferred)?,
+        };
+        if used != wanted {
+            config.mode = (u32::from(used.size().0), u32::from(used.size().1));
+            config.rate = None;
+        }
+        Ok((OutputMode::from(used), note))
+    }
+
+    /// Drops the `DrmOutput` of `name` (its surface clears its CRTC);
+    /// logged.
+    fn disable(&mut self, name: &str) {
+        let Some(mut gpu) = _borrow(&self.gpu, "disable") else { return };
+        let before = gpu.outputs.len();
+        gpu.outputs.retain(|o| o.output.name() != name);
+        if gpu.outputs.len() == before {
+            opusdm_ipc::err_log!(LOG_TAG, "drm: {name} turned off, but it had no DRM output");
+        } else {
+            opusdm_ipc::debug_log!(LOG_TAG, "drm: {name} turned off, its CRTC released");
+        }
+    }
+}
+
+/// `use_mode` of `wanted` on `out` (nothing when it is the mode set now),
+/// else of `preferred`: the mode set and the problem of a fallback; an
+/// error when both are refused (the mode set before is kept).
+fn _change_mode(out: &mut DrmOutput, wanted: DrmMode, preferred: DrmMode) -> Result<(DrmMode, Option<String>), String> {
+    if out.compositor.pending_mode() == wanted { return Ok((wanted, None)); }
+    let name = out.output.name();
+    let refused = match out.compositor.use_mode(wanted) {
+        Ok(()) => {
+            opusdm_ipc::debug_log!(LOG_TAG, "drm: {name} set to {}", _mode_text(wanted));
+            return Ok((wanted, None));
+        }
+        Err(e) => format!("the kernel refused {} ({e})", _mode_text(wanted)),
+    };
+    if preferred == wanted { return Err(format!("{refused}: the previous mode is kept")); }
+    match out.compositor.use_mode(preferred) {
+        Ok(()) => Ok((preferred, Some(format!("{refused}: its preferred mode {} is used", _mode_text(preferred))))),
+        Err(e) => Err(format!("{refused}, and its preferred mode {} too ({e}): the previous mode is kept", _mode_text(preferred))),
+    }
+}
+
+/// Turns on the connector `info` of `output` on a free CRTC at `wanted`,
+/// else at `preferred`: a new `DrmOutput` in `gpu`; the mode set and the
+/// problem of a fallback; an error when both fail (the connector stays
+/// off).
+fn _open_connector(gpu: &mut Gpu, output: &Output, info: &connector::Info, wanted: DrmMode, preferred: DrmMode) -> Result<(DrmMode, Option<String>), String> {
+    let resources = gpu.device.resource_handles().map_err(|e| format!("resources of the device: {e}"))?;
+    let used: Vec<crtc::Handle> = gpu.outputs.iter().map(|o| o.crtc).collect();
+    let crtc = _crtc_for(&gpu.device, &resources, info, &used).ok_or("no free CRTC for it (every CRTC drives another monitor)")?;
+    let mut note = None;
+    let mut attempt = |mode: DrmMode| {
+        output.change_current_state(Some(OutputMode::from(mode)), None, None, None);
+        _new_compositor(&mut gpu.device, &gpu.gbm, &gpu.renderer, output, info, crtc, mode)
+    };
+    let (mode, compositor) = match attempt(wanted) {
+        Ok(compositor) => (wanted, compositor),
+        Err(e) if preferred != wanted => {
+            let compositor = attempt(preferred).map_err(|e2| format!("{} refused ({e}), its preferred mode {} too ({e2}): left off", _mode_text(wanted), _mode_text(preferred)))?;
+            note = Some(format!("{} refused ({e}): its preferred mode {} is used", _mode_text(wanted), _mode_text(preferred)));
+            (preferred, compositor)
+        }
+        Err(e) => return Err(format!("{} refused ({e}): left off", _mode_text(wanted))),
+    };
+    opusdm_ipc::debug_log!(LOG_TAG, "drm: {} turned on at {} on CRTC {crtc:?}", output.name(), _mode_text(mode));
+    gpu.outputs.push(DrmOutput { output: output.clone(), crtc, compositor, pending_since: None });
+    Ok((mode, note))
+}
+
+/// `WxH@Hz` of `mode`, for the logs.
+fn _mode_text(mode: DrmMode) -> String {
+    format!("{}x{}@{:.2}", mode.size().0, mode.size().1, _rate_hz(mode))
+}
+
+/// The refresh rate of `mode` in Hz.
+fn _rate_hz(mode: DrmMode) -> f64 {
+    f64::from(OutputMode::from(mode).refresh) / 1000.0
+}
+
+/// The connected connector named `name` (`eDP-1`), read now.
+fn _connector_named(device: &DrmDevice, name: &str) -> Result<connector::Info, String> {
+    let resources = device.resource_handles().map_err(|e| format!("resources of the device: {e}"))?;
+    resources
+        .connectors()
+        .iter()
+        .filter_map(|handle| device.get_connector(*handle, false).ok())
+        .find(|info| _connector_name(info) == name && info.state() == connector::State::Connected)
+        .ok_or_else(|| format!("no connected connector named {name}"))
+}
+
+/// The monitor of the connected connector `info`: its EDID (the `EDID`
+/// property blob; none when it cannot be read, logged), its progressive
+/// modes and the size of its preferred one (`monitor_from_connector`).
+fn _monitor_of(device: &DrmDevice, info: &connector::Info) -> Monitor {
+    let name = _connector_name(info);
+    let modes: Vec<(u32, u32, f64)> = info
+        .modes()
+        .iter()
+        .filter(|m| !m.flags().contains(ModeFlags::INTERLACE))
+        .map(|m| (u32::from(m.size().0), u32::from(m.size().1), _rate_hz(*m)))
+        .collect();
+    let preferred = info.modes().iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)).map(|m| (u32::from(m.size().0), u32::from(m.size().1)));
+    let edid = _edid_of(device, info.handle());
+    if edid.is_none() {
+        opusdm_ipc::debug_log!(LOG_TAG, "drm: {name} has no readable EDID: its id is its name");
+    }
+    monitor_from_connector(&name, edid.as_deref(), &modes, preferred)
+}
+
+/// The EDID blob of the connector `handle`; `None` when it has none or it
+/// cannot be read.
+fn _edid_of(device: &DrmDevice, handle: connector::Handle) -> Option<Vec<u8>> {
+    let props = device.get_properties(handle).ok()?;
+    let (ids, values) = props.as_props_and_values();
+    let index = ids.iter().position(|id| device.get_property(*id).is_ok_and(|p| p.name().to_str() == Ok(EDID_PROPERTY)))?;
+    let blob = *values.get(index)?;
+    if blob == 0 { return None; }
+    device.get_property_blob(blob).ok()
+}
+
+/// The mode of the connector `info` for `config`: of its resolution (not
+/// interlaced), at the rate nearest to `config.rate` (`rate_mode`); with
+/// no rate asked the preferred mode when it has that resolution, else the
+/// fastest. `None` when the connector has no mode of that resolution.
+fn _drm_mode_for(info: &connector::Info, config: &MonitorConfig) -> Option<DrmMode> {
+    let candidates: Vec<DrmMode> = info
+        .modes()
+        .iter()
+        .copied()
+        .filter(|m| !m.flags().contains(ModeFlags::INTERLACE) && (u32::from(m.size().0), u32::from(m.size().1)) == config.mode)
+        .collect();
+    if config.rate.is_none() {
+        if let Some(preferred) = candidates.iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)) {
+            return Some(*preferred);
+        }
+    }
+    let mut rates: Vec<f64> = candidates.iter().map(|m| _rate_hz(*m)).collect();
+    rates.sort_by(|a, b| b.total_cmp(a));
+    let target = rate_mode(&ScreenMode { width: config.mode.0, height: config.mode.1, rates }, config.rate);
+    candidates.into_iter().min_by(|a, b| (_rate_hz(*a) - target).abs().total_cmp(&(_rate_hz(*b) - target).abs()))
 }
 
 /// One libinput event, in output (= space) coordinates; dropped (logged)
@@ -754,7 +1100,9 @@ fn _on_input(state: &mut State, event: InputEvent<LibinputInputBackend>) {
                 return;
             };
             let to = pointer.current_location() + event.delta();
-            let (x, y) = clamp_to_area(state.output_rect(state.outputs.primary()), to.x, to.y);
+            // Kept on the output the pointer goes to (the nearest one when it leaves every output).
+            let area = state.output_rect_at((to.x.round() as i32, to.y.round() as i32));
+            let (x, y) = clamp_to_area(area, to.x, to.y);
             state.pointer_motion((x, y).into(), event.time_msec());
         }
         InputEvent::PointerMotionAbsolute { event } => {

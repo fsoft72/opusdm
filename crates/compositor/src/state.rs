@@ -241,6 +241,9 @@ pub struct State {
     /// `debug/outputs {"add": ..}`: set by the headless backend only
     /// (`None` on nested and DRM, where `add` is refused).
     pub virtual_output: Option<VirtualOutput>,
+    /// The connected monitors, the layout set now (`screens.json`, IPC
+    /// `outputs/*`) and the backend that sets modes (see `layout.rs`).
+    pub screens: crate::layout::Screens,
     /// The `--startup` command while it runs.
     pub startup: Option<Child>,
     /// Index of the next window in the cascade.
@@ -383,6 +386,7 @@ impl State {
             seat,
             outputs: OutputSet::new(output, global),
             virtual_output: None,
+            screens: crate::layout::Screens::default(),
             startup: None,
             cascade_index: 0,
             quit: Arc::new(AtomicBool::new(false)),
@@ -418,7 +422,10 @@ impl State {
     /// The IPC `reload`: reads `compositor.json` and `desktop.json` again
     /// (read only), stores them in `config` and `wm`, applies the desktop
     /// count with `set_desktop_count`, parses the title bar layout and
-    /// rebuilds the built-in bindings, keeping the hotkeys of the hub.
+    /// rebuilds the built-in bindings, keeping the hotkeys of the hub; then
+    /// reads `screens.json` again and sets the profile saved for the
+    /// connected monitors (`reload_screens`, read only, its problems
+    /// included).
     /// Returns the problems (each also logged): those of `compositor.json`
     /// (the title layout's unknown or repeated buttons included), the hub
     /// hotkeys a built-in now takes, and a `desktop.json` that exists but cannot be read or parsed
@@ -441,6 +448,7 @@ impl State {
                 errors.push(e);
             }
         }
+        errors.extend(self.reload_screens());
         opusdm_ipc::debug_log!(LOG_TAG, "reload: {:?}, {} errors", self.wm, errors.len());
         errors
     }

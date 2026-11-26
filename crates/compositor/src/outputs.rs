@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     desktop::layer_map_for_output,
-    output::Output,
+    output::{Mode as OutputMode, Output},
     desktop::WindowSurfaceType,
     reexports::wayland_server::{backend::GlobalId, protocol::wl_surface::WlSurface, Resource},
-    utils::{Logical, Point},
+    utils::{Logical, Point, Transform},
 };
 
 use crate::geometry::Rect;
@@ -31,6 +31,23 @@ const RETIRED_GLOBAL_DELAY: Duration = Duration::from_secs(5);
 
 /// Why the window menu closes when its output goes away (also in the tests).
 const MENU_OUTPUT_REMOVED: &str = "its output was removed";
+
+/// Why the window menu closes when its output moves or changes its mode.
+const MENU_OUTPUT_CHANGED: &str = "its output changed";
+
+/// A change of an output that exists: its new mode, transform and place
+/// in the global space (`State::change_outputs`).
+#[derive(Debug, Clone)]
+pub struct OutputChange {
+    /// The output (in the set).
+    pub output: Output,
+    /// Its new mode.
+    pub mode: OutputMode,
+    /// Its new transform (rotation).
+    pub transform: Transform,
+    /// Its new top left corner in the global space.
+    pub loc: (i32, i32),
+}
 
 /// One output of the set and its `wl_output` global.
 #[derive(Debug)]
@@ -83,6 +100,15 @@ impl OutputSet {
         1 + self.others.len()
     }
 
+    /// Makes the output `name` the primary one (the old primary goes
+    /// where it was among the others); refused for an unknown name.
+    fn set_primary(&mut self, name: &str) -> Result<(), String> {
+        if self.primary.output.name() == name { return Ok(()); }
+        let entry = self.others.iter_mut().find(|e| e.output.name() == name).ok_or_else(|| format!("no output named {name}"))?;
+        std::mem::swap(&mut self.primary, entry);
+        Ok(())
+    }
+
     /// Adds `output`, its global made by `make_global` only once the
     /// output is accepted; refused (no global made) when its name is taken.
     fn add(&mut self, output: Output, make_global: impl FnOnce(&Output) -> GlobalId) -> Result<(), String> {
@@ -126,6 +152,13 @@ impl OutputSet {
 /// the distance from `point` to its rectangle; the first one on a tie).
 /// `None` only when `rects` is empty.
 pub fn output_for(rects: &[(String, Rect)], point: Point<i32, Logical>) -> Option<String> {
+    _nearest(rects.iter().map(|(name, r)| (name, *r)), point).cloned()
+}
+
+/// The item of `items` whose rectangle contains `point`, else the nearest
+/// one (the first one on a tie); `None` only when `items` is empty. The
+/// rule of `output_for`, without collecting the rectangles.
+fn _nearest<T>(items: impl Iterator<Item = (T, Rect)>, point: Point<i32, Logical>) -> Option<T> {
     let distance = |r: &Rect| -> i64 {
         let (px, py) = (i64::from(point.x), i64::from(point.y));
         let (x0, y0) = (i64::from(r.x), i64::from(r.y));
@@ -134,7 +167,7 @@ pub fn output_for(rects: &[(String, Rect)], point: Point<i32, Logical>) -> Optio
         let dy = (y0 - py).max(0).max(py - y1);
         dx * dx + dy * dy
     };
-    rects.iter().min_by_key(|(_, r)| distance(r)).map(|(name, _)| name.clone())
+    items.min_by_key(|(_, r)| distance(r)).map(|(item, _)| item)
 }
 
 /// `window` moved from the output `from` to the output `to`: the same
@@ -178,10 +211,11 @@ impl State {
         Some(Rect { x: geo.loc.x, y: geo.loc.y, w: geo.size.w, h: geo.size.h })
     }
 
-    /// The output that contains `point`, else the nearest one (`output_for`).
+    /// The output that contains `point`, else the nearest one (`output_for`);
+    /// runs per window per frame, so the rectangles are not collected.
     pub fn output_at(&self, point: Point<i32, Logical>) -> Output {
-        let name = output_for(&self.output_rects(), point);
-        name.and_then(|n| self.outputs.get(&n).cloned()).unwrap_or_else(|| self.outputs.primary().clone())
+        let mapped = self.outputs.iter().filter_map(|o| self._mapped_rect(o).map(|r| (o, r)));
+        _nearest(mapped, point).unwrap_or_else(|| self.outputs.primary()).clone()
     }
 
     /// The output that contains `point` (`None` outside every output).
@@ -258,12 +292,28 @@ impl State {
     /// Its `wl_output` global is created; desktops span it at once
     /// (workspace groups and foreign toplevels are told).
     pub fn add_output(&mut self, output: Output, loc: (i32, i32)) -> Result<(), String> {
+        self._add_output(output, loc, false)
+    }
+
+    /// Adds `output` at `loc` as `add_output` does, except that it may
+    /// overlap other outputs: the layout it belongs to was sanitised
+    /// (`layout::sanitise_layout`), where only mirrors (the same area)
+    /// overlap, and outputs that move with it may still be on their way.
+    pub fn add_layout_output(&mut self, output: Output, loc: (i32, i32)) -> Result<(), String> {
+        self._add_output(output, loc, true)
+    }
+
+    /// `add_output`, the overlap check skipped with `allow_overlap`. The
+    /// size checked is the size the output takes in the space (turned by
+    /// its transform).
+    fn _add_output(&mut self, output: Output, loc: (i32, i32), allow_overlap: bool) -> Result<(), String> {
         let name = output.name();
         if self.outputs.get(&name).is_some() { return Err(format!("an output named {name} already exists")); }
         let Some(mode) = output.current_mode() else { return Err(format!("output {name} has no mode")) };
         if mode.size.w <= 0 || mode.size.h <= 0 { return Err(format!("output {name} has no size ({}x{})", mode.size.w, mode.size.h)); }
-        let rect = Rect { x: loc.0, y: loc.1, w: mode.size.w, h: mode.size.h };
-        if let Some((other, _)) = self.output_rects().into_iter().find(|(_, r)| _overlap(*r, rect)) {
+        let size = output.current_transform().transform_size(mode.size);
+        let rect = Rect { x: loc.0, y: loc.1, w: size.w, h: size.h };
+        if let (false, Some((other, _))) = (allow_overlap, self.output_rects().into_iter().find(|(_, r)| _overlap(*r, rect))) {
             return Err(format!("output {name} at {rect:?} overlaps output {other}"));
         }
         output.change_current_state(None, None, None, Some(loc.into()));
@@ -334,6 +384,7 @@ impl State {
             let own_usable = self.usable_area_of(&own);
             self._rehome_window(&wl, own_usable, own_usable, &own);
         }
+        self._clamp_restores_out_of(from);
         if let Some(switcher) = self.switcher.as_mut().filter(|s| s.output == name) {
             opusdm_ipc::debug_log!(LOG_TAG, "window switcher was on output {name}: shown on {} now", target.name());
             switcher.output = target.name();
@@ -392,6 +443,96 @@ impl State {
             let area = self.client_rect_in(wl, moved);
             self.refill_window(wl, area, "rehomed");
         }
+    }
+
+    /// Every restore geometry (pre-maximize / pre-snap) that still reaches
+    /// into `gone` (the area of a removed output) is moved fully inside the
+    /// usable area of the output of its window, so leaving the maximized
+    /// or snapped state never puts the window off-screen (logged).
+    fn _clamp_restores_out_of(&mut self, gone: Rect) {
+        let reaching: Vec<WlSurface> =
+            self.windows.iter().filter(|(_, i)| i.restore.is_some_and(|r| _overlap(r, gone))).map(|(wl, _)| wl.clone()).collect();
+        for wl in reaching {
+            let usable = self.usable_area_for(&wl);
+            let Some(info) = self.windows.get_mut(&wl) else { continue };
+            let Some(restore) = info.restore else { continue };
+            let clamped = rehome(restore, usable, usable);
+            opusdm_ipc::debug_log!(LOG_TAG, "restore geometry of {} reached into a removed output: {restore:?} -> {clamped:?}", wl.id());
+            info.restore = Some(clamped);
+        }
+    }
+
+    /// Makes the output `name` the primary one: the windows of a removed
+    /// output go there, and the DRM backend draws the software cursor
+    /// frames, the screen captures and the frame callbacks with it.
+    pub fn set_primary_output(&mut self, name: &str) -> Result<(), String> {
+        self.outputs.set_primary(name)?;
+        opusdm_ipc::debug_log!(LOG_TAG, "output {name} is the primary output");
+        Ok(())
+    }
+
+    /// Applies `changes` to outputs of the set at once (an output not in
+    /// the set is logged and skipped, one that would not change is
+    /// skipped): new mode, transform and place, its layers arranged again.
+    /// The output of each window is taken before any output changes, so
+    /// outputs that swap places do not mix their windows: every window of
+    /// a changed output keeps its offset from the corner of its usable
+    /// area and goes through `rehome` into the new usable area (a
+    /// maximized, fullscreen or snapped one fills it again); the pointer
+    /// follows its output the same way; the window menu on a changed
+    /// output closes; every grab and drag ends (as `remove_output`).
+    pub fn change_outputs(&mut self, changes: Vec<OutputChange>) {
+        let changes: Vec<OutputChange> = changes.into_iter().filter(|c| self._is_change(c)).collect();
+        if changes.is_empty() { return; }
+        let rects = self.output_rects();
+        let usable = self.usable_areas();
+        let changed = |name: &str| changes.iter().find(|c| c.output.name() == name).cloned();
+        let homes: Vec<(WlSurface, String)> = self
+            .windows
+            .keys()
+            .filter_map(|wl| Some((wl.clone(), output_for(&rects, _centre(self.window_rect_of(wl)?))?)))
+            .filter(|(_, name)| changed(name).is_some())
+            .collect();
+        let pointer = self.seat.get_pointer().map(|p| p.current_location());
+        let pointer_home = pointer.and_then(|p| output_for(&rects, p.to_i32_round())).filter(|n| changed(n).is_some());
+        let old_rect = |name: &str| rects.iter().find(|(n, _)| n == name).map(|(_, r)| *r).unwrap_or_default();
+        let old_usable = |name: &str| usable.iter().find(|(n, _)| n == name).map(|(_, r)| *r).unwrap_or_default();
+        if self.menu.as_ref().is_some_and(|m| changes.iter().any(|c| m.output == old_rect(&c.output.name()))) {
+            self.close_window_menu(MENU_OUTPUT_CHANGED);
+        }
+        let time = u32::try_from(self.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+        self.end_drag("an output changed");
+        self.end_grabs(time, "output changed");
+        for c in &changes {
+            c.output.change_current_state(Some(c.mode), Some(c.transform), None, Some(c.loc.into()));
+            self.space.map_output(&c.output, c.loc);
+            layer_map_for_output(&c.output).arrange();
+            opusdm_ipc::debug_log!(LOG_TAG, "output {} changed: {}x{} {:?} at {},{}", c.output.name(), c.mode.size.w, c.mode.size.h, c.transform, c.loc.0, c.loc.1);
+        }
+        for (wl, name) in homes {
+            let Some(c) = changed(&name) else { continue };
+            let to = self.usable_area_of(&c.output);
+            self._rehome_window(&wl, old_usable(&name), to, &c.output);
+        }
+        if let (Some(name), Some(p)) = (pointer_home, pointer) {
+            let to = self.outputs.get(&name).map(|o| self.output_rect(o)).unwrap_or_default();
+            let at = rehome(Rect { x: p.x.round() as i32, y: p.y.round() as i32, w: 1, h: 1 }, old_rect(&name), to);
+            opusdm_ipc::debug_log!(LOG_TAG, "pointer follows output {name} to {},{}", at.x, at.y);
+            self.pointer_motion((f64::from(at.x), f64::from(at.y)).into(), time);
+        }
+        self.space.refresh();
+        self.notify_watchers();
+    }
+
+    /// True when `change` is for an output of the set and changes its
+    /// mode, transform or place (an unknown output is logged).
+    fn _is_change(&self, change: &OutputChange) -> bool {
+        if !self.outputs.contains(&change.output) {
+            opusdm_ipc::err_log!(LOG_TAG, "output change: {} is not an output of the set, skipped", change.output.name());
+            return false;
+        }
+        let rect = self.output_rect(&change.output);
+        change.output.current_mode() != Some(change.mode) || change.output.current_transform() != change.transform || (rect.x, rect.y) != change.loc
     }
 
     /// Destroys the globals of removed outputs once they were disabled for

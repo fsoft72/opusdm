@@ -174,8 +174,17 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         "debug/screencopy" => _debug_screencopy(state, data),
         "debug/session" => _debug_session(state, _bool(data, "active")?).map(|_| json!({})),
         "debug/outputs" => _debug_outputs(state, data),
+        "outputs/list" => state.outputs_list(),
+        "outputs/apply" => Ok(json!({"errors": state.apply_layout(_layout(data)?, "outputs/apply")})),
         other => Err(format!("unknown method '{other}'")),
     }
+}
+
+/// The `"layout"` of an `outputs/apply` request: a layout as
+/// `screens.json` stores it (`opusdm_screen::Layout`).
+fn _layout(data: &Value) -> Result<opusdm_screen::Layout, String> {
+    let layout = data.get("layout").ok_or("missing 'layout'")?;
+    serde_json::from_value(layout.clone()).map_err(|e| format!("'layout' is not a layout: {e}"))
 }
 
 /// The `id` of `data` as a window id.

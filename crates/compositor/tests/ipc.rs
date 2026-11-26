@@ -556,3 +556,58 @@ fn window_set_geometry_refuses_bad_requests() {
         assert!(reply["error"].is_string(), "{bad}: {reply}");
     }
 }
+
+#[test]
+fn outputs_list_shows_the_headless_monitor_and_its_layout() {
+    let comp = Compositor::start();
+    let reply = ipc_request(&comp, "outputs/list", json!({}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let monitor = &reply["monitors"][0];
+    assert_eq!(reply["monitors"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(monitor["name"], "HEADLESS-1");
+    assert_eq!(monitor["edid_id"], "HEADLESS-1");
+    assert_eq!(monitor["modes"], json!([{"width": 1920, "height": 1080, "rates": [60.0]}]));
+    assert_eq!(monitor["preferred"], json!([1920, 1080]));
+    let config = &reply["layout"]["monitors"][0];
+    assert_eq!((config["enabled"].clone(), config["pos"].clone(), config["primary"].clone()), (json!(true), json!([0, 0]), json!(true)), "{reply}");
+    assert_eq!(config["mode"], json!([1920, 1080]));
+}
+
+#[test]
+fn a_saved_profile_is_applied_at_startup() {
+    let screens = r#"{"profiles": [{"key": ["HEADLESS-1"], "layout": {"monitors": [
+        {"name": "HEADLESS-1", "edid_id": "HEADLESS-1", "enabled": true, "mode": [1920, 1080], "rate": 60.0, "pos": [0, 0], "rotation": "left", "scale": 1.0, "primary": true}
+    ]}}]}"#;
+    let comp = Compositor::start_with_config(&[("screens.json", screens)]);
+    let reply = ipc_request(&comp, "outputs/list", json!({}));
+    assert_eq!(reply["layout"]["monitors"][0]["rotation"], "left", "{reply}");
+    let outputs = ipc_request(&comp, "debug/outputs", json!({}));
+    assert_eq!(outputs["outputs"][0]["rect"], json!({"x": 0, "y": 0, "width": 1080, "height": 1920}), "{outputs}");
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_frame(&w, Duration::from_secs(2)));
+}
+
+#[test]
+fn reload_reports_a_malformed_screens_json_and_keeps_the_outputs() {
+    let comp = Compositor::start();
+    comp.write_config("screens.json", "{ not json");
+    let reply = ipc_request(&comp, "reload", json!({}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(errors[0].as_str().is_some_and(|e| e.contains("screens.json")), "{reply}");
+    assert!(!comp.config_path("screens.json.bak").exists(), "the compositor never writes the config directory");
+    assert_eq!(ipc_request(&comp, "outputs/list", json!({}))["layout"]["monitors"][0]["enabled"], true);
+}
+
+#[test]
+fn outputs_apply_answers_the_errors_of_the_layout() {
+    let comp = Compositor::start();
+    let mut layout = ipc_request(&comp, "outputs/list", json!({}))["layout"].clone();
+    layout["monitors"][0]["pos"] = json!([100, 50]);
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": layout}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(ipc_request(&comp, "outputs/list", json!({}))["layout"]["monitors"][0]["pos"], json!([0, 0]), "shifted to the origin");
+    assert!(ipc_request(&comp, "outputs/apply", json!({}))["error"].is_string(), "no layout");
+}

@@ -3636,6 +3636,7 @@ dependencies = [
  "cairo-rs",
  "libc",
  "opusdm-ipc",
+ "opusdm-screen",
  "opusdm-wayland",
  "pangocairo",
  "serde",

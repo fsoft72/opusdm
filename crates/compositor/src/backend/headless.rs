@@ -3,6 +3,11 @@
 //! It has one output of `--size` at the origin, or the outputs of
 //! `--outputs` (named `HEADLESS-1`, `HEADLESS-2`, ... in that order, the
 //! first one primary); `debug/outputs` adds and removes outputs at run time.
+//! The outputs of `--outputs` are its monitors (`HeadlessScreens`: one
+//! mode each, no EDID, so their EDID id is their name): at startup the
+//! profile `screens.json` saves for them is set (`State::reload_screens`),
+//! and `outputs/apply` turns them on and off and moves them. The outputs
+//! `debug/outputs` adds are not monitors: layouts leave them alone.
 
 use std::time::Duration;
 
@@ -11,10 +16,14 @@ use smithay::reexports::calloop::{
     LoopSignal,
 };
 
-use super::{announce, housekeeping, new_output, setup_common, stop_on_quit, LoopData};
+use opusdm_screen::{Layout, Monitor, MonitorConfig, Rotation};
+use smithay::output::{Mode as OutputMode, Output};
+
+use super::{announce, housekeeping, new_output, setup_common, stop_on_quit, LoopData, REFRESH_MHZ};
 use crate::args::{Args, OutputSpec};
 use crate::geometry::Rect;
-use crate::state::State;
+use crate::layout::{monitor_from_connector, OutputBackend};
+use crate::state::{State, LOG_TAG};
 
 /// Prefix of the names of the headless outputs (`HEADLESS-1`, ...).
 const OUTPUT_PREFIX: &str = "HEADLESS-";
@@ -32,6 +41,7 @@ pub const HEADLESS_CAPTURE_PIXEL: [u8; 4] = [0x20, 0x20, 0x20, 0xff];
 /// Runs the headless compositor until SIGTERM or SIGINT.
 pub fn run(args: &Args) -> Result<(), String> {
     let specs = args.outputs.clone().unwrap_or_else(|| vec![OutputSpec { size: args.size, position: (0, 0) }]);
+    let (monitors, layout) = _monitors_and_layout(&specs);
     let mut specs = specs.into_iter().enumerate();
     let Some((_, first)) = specs.next() else { return Err("--outputs gave no output".to_string()) };
     let common = setup_common(_output(1, first))?;
@@ -40,6 +50,9 @@ pub fn run(args: &Args) -> Result<(), String> {
     for (index, spec) in specs {
         state.add_output(_output(index + 1, spec), spec.position)?;
     }
+    state.set_output_backend(Box::new(HeadlessScreens { monitors }), layout);
+    // Its problems are logged; the outputs of `--outputs` stay as they are then.
+    state.reload_screens();
     let signal = event_loop.get_signal();
     event_loop
         .handle()
@@ -53,6 +66,70 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut data = LoopData { state, display: common.display };
     event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"))?;
     Ok(())
+}
+
+/// The monitors of the headless outputs of `specs` (`HEADLESS-1`, ...: one
+/// mode at 60 Hz, preferred, no EDID) and the layout they have at startup
+/// (their positions, the first one primary).
+fn _monitors_and_layout(specs: &[OutputSpec]) -> (Vec<Monitor>, Layout) {
+    let mut monitors = Vec::new();
+    let mut layout = Layout::default();
+    for (index, spec) in specs.iter().enumerate() {
+        let name = format!("{OUTPUT_PREFIX}{}", index + 1);
+        let size = (u32::try_from(spec.size.0).unwrap_or(0), u32::try_from(spec.size.1).unwrap_or(0));
+        let monitor = monitor_from_connector(&name, None, &[(size.0, size.1, f64::from(REFRESH_MHZ) / 1000.0)], Some(size));
+        layout.monitors.push(MonitorConfig {
+            name: name.clone(),
+            edid_id: monitor.edid_id.clone(),
+            enabled: true,
+            mode: size,
+            rate: None,
+            pos: spec.position,
+            rotation: Rotation::Normal,
+            scale: 1.0,
+            primary: index == 0,
+        });
+        monitors.push(monitor);
+    }
+    (monitors, layout)
+}
+
+/// The monitors of the headless backend: the outputs of `--outputs`,
+/// always connected. Turning one on makes a new headless output at the
+/// mode asked (the monitor lists only its own), turning it off has nothing
+/// to release.
+struct HeadlessScreens {
+    /// The monitors, `HEADLESS-1` first.
+    monitors: Vec<Monitor>,
+}
+
+impl OutputBackend for HeadlessScreens {
+    /// The monitors of `--outputs`.
+    fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+        Ok(self.monitors.clone())
+    }
+
+    /// A headless output for the monitor `name`, at its default size.
+    fn new_output(&mut self, name: &str) -> Result<Output, String> {
+        let monitor = self.monitors.iter().find(|m| m.name == name).ok_or_else(|| format!("no headless monitor named {name}"))?;
+        let (w, h) = monitor.default_size().ok_or_else(|| format!("headless monitor {name} has no mode"))?;
+        let size = (i32::try_from(w).map_err(|e| e.to_string())?, i32::try_from(h).map_err(|e| e.to_string())?);
+        Ok(new_output(name, OUTPUT_MODEL, size))
+    }
+
+    /// The mode of `config` at 60 Hz (a mode the monitor does not list is
+    /// refused: the layout was sanitised against the monitors).
+    fn enable(&mut self, _output: &Output, config: &mut MonitorConfig) -> Result<(OutputMode, Option<String>), String> {
+        let monitor = self.monitors.iter().find(|m| m.name == config.name).ok_or_else(|| format!("no headless monitor named {}", config.name))?;
+        if monitor.mode(config.mode).is_none() { return Err(format!("no {}x{} mode", config.mode.0, config.mode.1)); }
+        let size = (i32::try_from(config.mode.0).map_err(|e| e.to_string())?, i32::try_from(config.mode.1).map_err(|e| e.to_string())?);
+        Ok((OutputMode { size: size.into(), refresh: REFRESH_MHZ }, None))
+    }
+
+    /// Nothing to release for a headless output (traced).
+    fn disable(&mut self, name: &str) {
+        opusdm_ipc::debug_log!(LOG_TAG, "headless monitor {name} turned off");
+    }
 }
 
 /// The headless output number `number` (from 1) of `spec`, at its position.

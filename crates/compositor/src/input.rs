@@ -747,9 +747,12 @@ impl State {
         Some(Hit { surface: wl, location: origin + loc.to_f64(), owner: HitOwner::Layer(surface.clone()) })
     }
 
-    /// Hit on the topmost window when it is fullscreen.
+    /// Hit on the topmost window of the output under `pos` (the one whose
+    /// centre is on it) when it is fullscreen: the window the scene draws
+    /// above TOP on that output (`scene::_fullscreen_top`).
     fn _fullscreen_hit(&self, pos: Point<f64, Logical>) -> Option<Hit> {
-        let top = self.space.elements().next_back()?;
+        let output = self.output_under(pos)?;
+        let top = self.space.elements().rev().find(|w| w.toplevel().is_some_and(|t| self.output_of_window(t.wl_surface()) == output))?;
         let wl = top.toplevel()?.wl_surface();
         if !self.windows.get(wl).is_some_and(|i| i.fullscreen) { return None; }
         let loc = self.space.element_location(top)?;

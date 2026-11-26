@@ -3414,3 +3414,131 @@ fn a_commit_of_a_layer_closed_with_its_output_is_logged() {
     c.roundtrip();
     assert!(comp.wait_log("in no layer map (closed with its output), ignored", Duration::from_secs(2)));
 }
+
+/// A `screens.json` profile for the two headless outputs of `TWO_OUTPUTS`
+/// (EDID ids are the output names: headless outputs have no EDID) with the
+/// order swapped: HEADLESS-2 on the left, HEADLESS-1 (primary) on its right.
+const SWAPPED_SCREENS: &str = r#"{"profiles": [{"key": ["HEADLESS-1", "HEADLESS-2"], "layout": {"monitors": [
+    {"name": "HEADLESS-2", "edid_id": "HEADLESS-2", "enabled": true, "mode": [1280, 1024], "rate": null, "pos": [0, 0], "rotation": "normal", "scale": 1.0, "primary": false},
+    {"name": "HEADLESS-1", "edid_id": "HEADLESS-1", "enabled": true, "mode": [1920, 1080], "rate": null, "pos": [1280, 0], "rotation": "normal", "scale": 1.0, "primary": true}
+]}}]}"#;
+
+/// The layout config of the monitor `name` in the `outputs/list` reply.
+fn layout_config(comp: &Compositor, name: &str) -> serde_json::Value {
+    let reply = ipc_request(comp, "outputs/list", json!({}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let monitors = reply["layout"]["monitors"].as_array().unwrap_or_else(|| panic!("no layout in {reply}"));
+    monitors.iter().find(|m| m["name"] == name).cloned().unwrap_or_else(|| panic!("no {name} in {reply}"))
+}
+
+/// The `outputs/list` layout with the config of `name` changed by `edit`.
+fn edited_layout(comp: &Compositor, name: &str, edit: impl Fn(&mut serde_json::Value)) -> serde_json::Value {
+    let mut layout = ipc_request(comp, "outputs/list", json!({}))["layout"].clone();
+    let monitors = layout["monitors"].as_array_mut().expect("layout monitors");
+    let config = monitors.iter_mut().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name}"));
+    edit(config);
+    layout
+}
+
+#[test]
+fn reload_applies_a_saved_profile_with_the_outputs_swapped() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 100, 100);
+    let _w = c.map_toplevel((400, 300));
+    let (before, _) = window_rect(&comp, 1);
+    comp.write_config("screens.json", SWAPPED_SCREENS);
+    let reply = ipc_request(&comp, "reload", json!({}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(layout_config(&comp, "HEADLESS-2")["pos"], json!([0, 0]));
+    assert_eq!(layout_config(&comp, "HEADLESS-1")["pos"], json!([1280, 0]));
+    assert_eq!(json_rect(&output_entry(&comp, "HEADLESS-2")["rect"]), (0, 0, 1280, 1024));
+    let first = output_entry(&comp, "HEADLESS-1");
+    assert_eq!((json_rect(&first["rect"]), first["primary"].as_bool()), ((1280, 0, 1920, 1080), Some(true)));
+    let (after, _) = window_rect(&comp, 1);
+    assert_eq!((after.0, after.1), (before.0 + 1280, before.1), "the window moved with its output");
+}
+
+#[test]
+fn outputs_apply_with_the_second_output_off_rehomes_its_windows() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    let _w = window_on_second(&mut c, &comp);
+    let off = edited_layout(&comp, "HEADLESS-2", |m| m["enabled"] = json!(false));
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": off}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(debug_outputs(&comp, json!({}))["outputs"].as_array().map(Vec::len), Some(1));
+    assert!(inside(window_rect(&comp, 1).0, FIRST), "rehomed: {:?}", window_rect(&comp, 1));
+    assert_eq!(layout_config(&comp, "HEADLESS-2")["enabled"], false);
+    let on = edited_layout(&comp, "HEADLESS-2", |m| m["enabled"] = json!(true));
+    assert_eq!(ipc_request(&comp, "outputs/apply", json!({"layout": on}))["errors"], json!([]));
+    assert_eq!(json_rect(&output_entry(&comp, "HEADLESS-2")["rect"]), SECOND, "turned on again");
+}
+
+#[test]
+fn a_bad_layout_returns_errors_and_keeps_an_output_on() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut layout = ipc_request(&comp, "outputs/list", json!({}))["layout"].clone();
+    for m in layout["monitors"].as_array_mut().expect("monitors") {
+        m["enabled"] = json!(false);
+        m["mode"] = json!([800, 600]);
+        m["scale"] = json!(2.0);
+    }
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": layout}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let errors = reply["errors"].as_array().expect("errors");
+    assert!(errors.len() >= 2, "{reply}");
+    let outputs = debug_outputs(&comp, json!({}))["outputs"].as_array().cloned().expect("outputs");
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert_eq!(json_rect(&outputs[0]["rect"]), FIRST, "the first monitor on, at its own mode");
+    assert!(comp.wait_log("outputs/apply:", Duration::from_secs(2)), "the problems are logged");
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_frame(&w, Duration::from_secs(2)), "still drawing");
+}
+
+#[test]
+fn a_malformed_layout_is_refused_and_nothing_changes() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": {"monitors": "nope"}}));
+    assert!(reply["error"].is_string(), "{reply}");
+    assert_eq!(debug_outputs(&comp, json!({}))["outputs"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn a_fullscreen_window_under_another_window_is_hit_on_its_own_output() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    c.map_layer_on_output("HEADLESS-2", Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30);
+    let full = window_on_second(&mut c, &comp);
+    full.xdg().set_fullscreen(None);
+    assert!(c.wait_configure(&full, (1280, 1024), Duration::from_secs(2)));
+    c.roundtrip();
+    pointer_to(&comp, 100, 100);
+    let _top = c.map_toplevel((400, 300));
+    c.roundtrip();
+    assert_eq!(ipc_request(&comp, "debug/click", json!({"x": 2500, "y": 10}))["ok"], true);
+    c.roundtrip();
+    let presses = c.pointer_presses();
+    let last = presses.last().expect("a press");
+    assert_eq!(&last.0, full.wl_surface(), "the fullscreen window is drawn above the panel there, so it gets the click");
+}
+
+#[test]
+fn a_maximized_window_whose_restore_reaches_into_a_removed_output_comes_back_inside() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = TestClient::new(&comp);
+    pointer_to(&comp, 100, 100);
+    let w = c.map_toplevel((400, 300));
+    let reply = ipc_request(&comp, "window/set-geometry", json!({"id": 1, "x": 1700, "y": 100, "width": 400, "height": 300}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    w.xdg().set_maximized();
+    assert!(c.wait_configure(&w, (1920, 1080), Duration::from_secs(2)), "maximized on the first output: {:?}", c.last_configure(&w));
+    c.roundtrip();
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    w.xdg().unset_maximized();
+    assert!(c.wait_configure(&w, (400, 300), Duration::from_secs(2)), "{:?}", c.last_configure(&w));
+    c.roundtrip();
+    let (rect, maximized) = window_rect(&comp, 1);
+    assert!(!maximized && inside(rect, FIRST), "restored inside the remaining output: {rect:?}");
+}

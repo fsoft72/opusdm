@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 opusdm-ipc = { path = "../ipc" }
+opusdm-screen = { path = "../screen", default-features = false }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

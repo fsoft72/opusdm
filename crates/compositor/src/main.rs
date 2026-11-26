@@ -12,6 +12,7 @@ mod grabs;
 mod hotkeys;
 mod input;
 mod ipc;
+mod layout;
 mod menu;
 mod opacity;
 mod outputs;
