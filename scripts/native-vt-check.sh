@@ -189,7 +189,8 @@ if [ "$SESSION_MODE" = 1 ]; then
     # The session script must call the three live-touching commands by bare
     # name, or the stubs would not catch them.
     if grep -qE '/(systemctl|dbus-update-activation-environment|pkill)' "$SESSION_BIN"; then
-        _fail "native-vt-check: $SESSION_BIN calls systemctl, dbus-update-activation-environment or pkill by a path: the stubs would not catch it"
+        echo "native-vt-check: $SESSION_BIN calls systemctl, dbus-update-activation-environment or pkill by a path: the stubs would not catch it" >&2
+        exit 1
     fi
 fi
 COMPOSITOR_FALLBACK_DIR="${COMPOSITOR_FALLBACK_DIR:-}"
@@ -213,6 +214,7 @@ TIMER_PID=""
 _cleanup() {
     [ -n "$CAPTURE_PID" ] && kill "$CAPTURE_PID" 2>/dev/null
     [ -n "$TIMER_PID" ] && kill "$TIMER_PID" 2>/dev/null
+    [ "$DRY_RUN" = 1 ] && rm -rf "$LOG_DIR"
     rm -rf ${CONFIG_DIR:+"$CONFIG_DIR"} ${HUB_RUNTIME_DIR:+"$HUB_RUNTIME_DIR"} ${PRIVATE_CONFIG_HOME:+"$PRIVATE_CONFIG_HOME"}
     true
 }
@@ -255,7 +257,7 @@ if [ "$SESSION_MODE" = 1 ]; then
     elif [ ! -d "$PORTAL_DIR" ]; then
         mkdir "$PORTAL_DIR"
     fi
-    [ ! -L "$PORTAL_DIR" ] || _fail "native-vt-check: $PORTAL_DIR is still a symlink: the session script could write the live portal config"
+    [ ! -L "$PORTAL_DIR" ] || { echo "native-vt-check: $PORTAL_DIR is still a symlink: the session script could write the live portal config" >&2; exit 1; }
     echo "Portal config: private copy $PORTAL_DIR (not a symlink)"
     # Every other entry of the copy is a symlink into the live config home (by
     # design of _make_private_config, as in the default mode): the session
@@ -281,8 +283,12 @@ if [ "$SESSION_MODE" = 1 ]; then
     export PATH="$STUB_DIR${COMPOSITOR_FALLBACK_DIR:+:$COMPOSITOR_FALLBACK_DIR}:$PATH"
     # The stubs must be what the session script finds, or the live user would be touched.
     for stub in systemctl dbus-update-activation-environment pkill; do
-        [ "$(command -v "$stub")" = "$STUB_DIR/$stub" ] \
-            || _fail "native-vt-check: '$stub' resolves to '$(command -v "$stub")', not the stub $STUB_DIR/$stub: refusing to start"
+        if [ "$(command -v "$stub")" != "$STUB_DIR/$stub" ]; then
+            # Always exit, also in a dry run: the dry-run stub test and the
+            # session would otherwise run the REAL command on the live user.
+            echo "native-vt-check: '$stub' resolves to '$(command -v "$stub")', not the stub $STUB_DIR/$stub: refusing to go on" >&2
+            exit 1
+        fi
     done
     # The session script writes its log under XDG_STATE_HOME/opusdm.
     export XDG_STATE_HOME="$LOG_DIR"
@@ -377,6 +383,9 @@ if [ "$DRY_RUN" = 1 ]; then
         echo "DRY-RUN: opusdm-hub would resolve to: $(PATH="$DIST_DIR/bin:$PATH" command -v opusdm-hub || echo NOT-FOUND)"
         echo "DRY-RUN: private config opusdm: $(ls "$PRIVATE_CONFIG_HOME/opusdm" | tr '\n' ' ')"
         echo "DRY-RUN: startup_apps in the copy: $(jq -c '.startup_apps' "$PRIVATE_CONFIG_HOME/opusdm/desktop.json" 2>/dev/null || echo n/a)"
+        for name in systemctl dbus-update-activation-environment pkill; do
+            [ "$(command -v "$name")" = "$STUB_DIR/$name" ] || { echo "native-vt-check: '$name' is not the stub: no stub test" >&2; exit 1; }
+        done
         echo "DRY-RUN: stub test:"
         systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service
         dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY
