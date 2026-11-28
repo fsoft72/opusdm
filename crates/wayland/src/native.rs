@@ -285,6 +285,33 @@ fn _reload_reply(reply: Value) -> Result<Vec<String>, String> {
     Ok(errors.iter().filter_map(Value::as_str).map(str::to_string).collect())
 }
 
+/// The monitors and the layout of the compositor (`outputs/list`): the
+/// reply as the compositor sent it, `{"monitors": [...], "layout": {...}}`.
+pub fn outputs_list() -> Result<Value, String> {
+    _outputs_list_reply(call("outputs/list", json!({}))?)
+}
+
+/// The reply of `outputs/list`, checked to have its two parts.
+fn _outputs_list_reply(reply: Value) -> Result<Value, String> {
+    if !reply.get("monitors").is_some_and(Value::is_array) { return Err(format!("outputs/list: no 'monitors' array in {reply}")); }
+    if !reply.get("layout").is_some_and(Value::is_object) { return Err(format!("outputs/list: no 'layout' object in {reply}")); }
+    Ok(reply)
+}
+
+/// Set the layout of the compositor (`outputs/apply`) from `layout`, a
+/// layout as `screens.json` stores it. Returns the problems the compositor
+/// found (it sanitises the layout and logs each one). It does not write
+/// `screens.json`. A blocking request: never call it on a GTK thread.
+pub fn outputs_apply(layout: Value) -> Result<Vec<String>, String> {
+    _apply_reply(call("outputs/apply", json!({ "layout": layout }))?)
+}
+
+/// The `errors` of an `outputs/apply` reply.
+fn _apply_reply(reply: Value) -> Result<Vec<String>, String> {
+    let errors = reply.get("errors").and_then(Value::as_array).ok_or_else(|| format!("outputs/apply: no 'errors' array in {reply}"))?;
+    Ok(errors.iter().filter_map(Value::as_str).map(str::to_string).collect())
+}
+
 /// The built-in key bindings of the compositor as (name, key) pairs; an
 /// empty key is a disabled binding.
 pub fn builtin_bindings() -> Result<Vec<(String, String)>, String> {
@@ -758,6 +785,39 @@ mod tests {
         server.join().unwrap();
         assert_eq!(_reload_reply(reply).unwrap(), vec!["bad key".to_string(), "bad layout".to_string()]);
         assert!(_reload_reply(json!({ "ok": true })).is_err());
+    }
+
+    #[test]
+    fn outputs_list_is_the_reply_of_the_compositor() {
+        let dir = TempDir::new();
+        let answer = json!({ "ok": true, "monitors": [{ "name": "WL-1", "edid_id": "WL-1", "modes": [], "preferred": null }], "layout": { "monitors": [] } });
+        let server = serve_one(&dir, "outputs/list", answer.clone());
+        let reply = Client::_connect_at(&dir.socket()).unwrap().request("outputs/list", json!({})).unwrap();
+        server.join().unwrap();
+        assert_eq!(_outputs_list_reply(reply).unwrap(), answer);
+        assert!(_outputs_list_reply(json!({ "layout": {} })).is_err());
+        assert!(_outputs_list_reply(json!({ "monitors": [] })).is_err());
+    }
+
+    #[test]
+    fn outputs_apply_sends_the_layout_and_returns_the_errors() {
+        let dir = TempDir::new();
+        let server = serve_one(&dir, "outputs/apply", json!({ "ok": true, "errors": ["WL-2 is gone"] }));
+        let layout = json!({ "monitors": [{ "name": "WL-1" }] });
+        let reply = Client::_connect_at(&dir.socket()).unwrap().request("outputs/apply", json!({ "layout": layout })).unwrap();
+        let data = server.join().unwrap();
+        assert_eq!(data, json!({ "layout": { "monitors": [{ "name": "WL-1" }] } }));
+        assert_eq!(_apply_reply(reply).unwrap(), vec!["WL-2 is gone".to_string()]);
+        assert!(_apply_reply(json!({ "ok": true })).is_err());
+    }
+
+    #[test]
+    fn an_outputs_error_reply_is_an_error() {
+        let dir = TempDir::new();
+        let server = serve_one(&dir, "outputs/apply", json!({ "error": "'layout' is not a layout" }));
+        let err = Client::_connect_at(&dir.socket()).unwrap().request("outputs/apply", json!({})).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("outputs/apply") && err.contains("not a layout"), "{err}");
     }
 
     #[test]

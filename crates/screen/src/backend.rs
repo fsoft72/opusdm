@@ -1,6 +1,7 @@
 //! The boundary to the system tools. `ScreenBackend` is what the session
-//! and the hub use; `XrandrBackend` (X11, `xrandr`) and `WlrRandrBackend`
-//! (Wayland, `wlr-randr`) are the real ones, [`for_session`] picks one.
+//! and the hub use; `XrandrBackend` (X11, `xrandr`), `WlrRandrBackend`
+//! (Wayland, `wlr-randr`) and `NativeBackend` (opusdm-compositor, its IPC)
+//! are the real ones, [`for_session`] picks one.
 
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -81,10 +82,39 @@ pub fn session_problem() -> Option<String> {
     session_problem_from(opusdm_ipc::session::current())
 }
 
-/// The real backend of this session: `wlr-randr` on Wayland, `xrandr`
+/// Which real backend a session uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// opusdm-compositor, through its IPC.
+    Native,
+    /// `wlr-randr`.
+    WlrRandr,
+    /// `xrandr`.
+    Xrandr,
+}
+
+/// The backend kind for a session: the native compositor first (when this
+/// build has it), then `wlr-randr` on Wayland, `xrandr` otherwise.
+fn _kind(native: bool, wayland: bool) -> Kind {
+    if cfg!(feature = "native") && native { Kind::Native } else if wayland { Kind::WlrRandr } else { Kind::Xrandr }
+}
+
+/// The real backend of this session: the compositor's own IPC under
+/// opusdm-compositor, `wlr-randr` on other Wayland compositors, `xrandr`
 /// otherwise.
 pub fn for_session() -> Box<dyn ScreenBackend + Send> {
-    if opusdm_ipc::session::is_wayland() { Box::new(WlrRandrBackend) } else { Box::new(XrandrBackend) }
+    #[cfg(feature = "native")]
+    let native = opusdm_wayland::native::under_native();
+    #[cfg(not(feature = "native"))]
+    let native = false;
+    match _kind(native, opusdm_ipc::session::is_wayland()) {
+        #[cfg(feature = "native")]
+        Kind::Native => Box::new(NativeBackend),
+        #[cfg(not(feature = "native"))]
+        Kind::Native => Box::new(WlrRandrBackend),
+        Kind::WlrRandr => Box::new(WlrRandrBackend),
+        Kind::Xrandr => Box::new(XrandrBackend),
+    }
 }
 
 /// Read all of `pipe` on a helper thread.
@@ -185,9 +215,118 @@ impl ScreenBackend for WlrRandrBackend {
     }
 }
 
+/// The backend of opusdm-compositor: the monitors and the layout come from
+/// and go to its IPC (`outputs/list`, `outputs/apply`). It does not write
+/// `screens.json`; the caller saves profiles as it does for every backend.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeBackend;
+
+#[cfg(feature = "native")]
+impl ScreenBackend for NativeBackend {
+    /// Ask the compositor for its monitors and layout.
+    fn query(&self) -> Result<Parsed, ScreenError> {
+        let reply = opusdm_wayland::native::outputs_list().map_err(ScreenError::Session)?;
+        parse_outputs_list(&reply)
+    }
+
+    /// Hand the layout to the compositor. The compositor sanitises it and
+    /// reports what it had to change; that is an error here, so the window
+    /// does not show a layout the screen does not have.
+    fn apply(&self, layout: &Layout) -> Result<(), ScreenError> {
+        let value = serde_json::to_value(layout).map_err(|e| ScreenError::Session(format!("the layout cannot be written as JSON: {e}")))?;
+        let errors = opusdm_wayland::native::outputs_apply(value).map_err(ScreenError::Session)?;
+        if errors.is_empty() { Ok(()) } else { Err(ScreenError::Invalid(errors.join("; "))) }
+    }
+}
+
+/// Read an `outputs/list` reply: `monitors` (name, edid_id, modes with
+/// rates, preferred size or null) and `layout` (as `screens.json`).
+pub fn parse_outputs_list(reply: &serde_json::Value) -> Result<Parsed, ScreenError> {
+    let bad = |what: &str| ScreenError::Session(format!("outputs/list: {what} in {reply}"));
+    let list = reply.get("monitors").and_then(|v| v.as_array()).ok_or_else(|| bad("no 'monitors' array"))?;
+    let layout = reply.get("layout").ok_or_else(|| bad("no 'layout'"))?;
+    let layout: Layout = serde_json::from_value(layout.clone()).map_err(|e| bad(&format!("bad 'layout' ({e})")))?;
+    let monitors = list.iter().map(|m| _parse_monitor(m).ok_or_else(|| bad("bad monitor entry"))).collect::<Result<Vec<_>, _>>()?;
+    Ok(Parsed { monitors, layout })
+}
+
+/// One monitor entry of `outputs/list`; `None` when a field is missing.
+fn _parse_monitor(v: &serde_json::Value) -> Option<crate::Monitor> {
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let number = |x: &serde_json::Value| x.as_u64().and_then(|n| u32::try_from(n).ok());
+    let modes = v.get("modes")?.as_array()?.iter().map(|m| {
+        let rates = m.get("rates")?.as_array()?.iter().map(|r| r.as_f64()).collect::<Option<Vec<f64>>>()?;
+        Some(crate::Mode { width: number(m.get("width")?)?, height: number(m.get("height")?)?, rates })
+    }).collect::<Option<Vec<_>>>()?;
+    let preferred = match v.get("preferred")? {
+        p if p.is_null() => None,
+        p => { let size = p.as_array()?; Some((number(size.first()?)?, number(size.get(1)?)?)) }
+    };
+    Some(crate::Monitor { name: text("name")?, edid_id: text("edid_id")?, modes, preferred })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply of the compositor with one monitor, as `tests/ipc.rs` of the
+    /// compositor shows it.
+    fn recorded_reply() -> serde_json::Value {
+        serde_json::json!({"ok": true,
+            "monitors": [{"name": "HEADLESS-1", "edid_id": "HEADLESS-1",
+                "modes": [{"width": 1920, "height": 1080, "rates": [60.0]}], "preferred": [1920, 1080]}],
+            "layout": {"monitors": [{"name": "HEADLESS-1", "edid_id": "HEADLESS-1", "enabled": true, "mode": [1920, 1080],
+                "rate": 60.0, "pos": [0, 0], "rotation": "normal", "scale": 1.0, "primary": true}]}})
+    }
+
+    #[test]
+    fn an_outputs_list_reply_becomes_monitors_and_a_layout() {
+        let parsed = parse_outputs_list(&recorded_reply()).unwrap();
+        let monitor = crate::Monitor {
+            name: "HEADLESS-1".to_string(),
+            edid_id: "HEADLESS-1".to_string(),
+            modes: vec![crate::Mode { width: 1920, height: 1080, rates: vec![60.0] }],
+            preferred: Some((1920, 1080)),
+        };
+        assert_eq!(parsed.monitors, vec![monitor]);
+        let config = parsed.layout.get("HEADLESS-1").unwrap();
+        assert_eq!((config.enabled, config.mode, config.rate, config.pos, config.primary), (true, (1920, 1080), Some(60.0), (0, 0), true));
+    }
+
+    #[test]
+    fn a_monitor_without_a_preferred_size_has_none() {
+        let mut reply = recorded_reply();
+        reply["monitors"][0]["preferred"] = serde_json::Value::Null;
+        assert_eq!(parse_outputs_list(&reply).unwrap().monitors[0].preferred, None);
+    }
+
+    #[test]
+    fn a_broken_outputs_list_reply_is_an_error() {
+        assert!(parse_outputs_list(&serde_json::json!({"ok": true})).is_err());
+        let mut no_name = recorded_reply();
+        no_name["monitors"][0].as_object_mut().unwrap().remove("name");
+        assert!(parse_outputs_list(&no_name).is_err());
+        let mut no_layout = recorded_reply();
+        no_layout.as_object_mut().unwrap().remove("layout");
+        assert!(parse_outputs_list(&no_layout).is_err());
+    }
+
+    #[test]
+    fn the_native_backend_is_chosen_only_under_the_native_compositor() {
+        assert_eq!(_kind(true, true), if cfg!(feature = "native") { Kind::Native } else { Kind::WlrRandr });
+        assert_eq!(_kind(false, true), Kind::WlrRandr);
+        assert_eq!(_kind(false, false), Kind::Xrandr);
+        assert_eq!(_kind(true, false), if cfg!(feature = "native") { Kind::Native } else { Kind::Xrandr });
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_native_backend_reports_a_missing_compositor() {
+        // The test environment has no compositor socket.
+        if opusdm_wayland::native::under_native() { return; }
+        assert!(matches!(NativeBackend.query(), Err(ScreenError::Session(_))));
+    }
 
     #[test]
     fn only_no_display_at_all_is_a_problem() {
