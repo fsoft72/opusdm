@@ -1,5 +1,7 @@
-//! The boundary to the X tools. `Backend` is what the session and the hub
-//! use; `XBackend` is the real one (it starts `xinput`, `setxkbmap`, `xset`).
+//! The boundary to the system. `Backend` is what the session and the hub
+//! use; `XBackend` starts the X tools (`xinput`, `setxkbmap`, `xset`),
+//! `NativeBackend` talks to opusdm-compositor, [`for_session`] picks the
+//! real one (feature `native`).
 
 use std::cell::RefCell;
 use std::io::Read;
@@ -77,52 +79,206 @@ pub fn session_problem_from(window_system: opusdm_ipc::session::WindowSystem, kn
     }
 }
 
-/// `session_problem_from` for the current environment.
+/// `session_problem_from` for the current environment. Under
+/// opusdm-compositor there is no problem: the compositor takes the settings
+/// through its IPC.
+#[cfg(feature = "native")]
 pub fn session_problem() -> Option<String> {
+    if opusdm_wayland::native::under_native() { return None; }
     let known_compositor = opusdm_wayland::labwc::under_labwc() || opusdm_wayland::wayfire::under_wayfire();
     session_problem_from(opusdm_ipc::session::current(), known_compositor)
 }
 
-/// The real backend of this session: Wayfire's or labwc's configuration on
-/// Wayland, the X tools otherwise.
+/// The real backend of this session: the native compositor's IPC under
+/// opusdm-compositor, Wayfire's or labwc's configuration on other Wayland
+/// compositors, the X tools otherwise.
+#[cfg(feature = "native")]
 pub enum SessionBackend {
     X(XBackend),
     Labwc(crate::labwc::LabwcBackend),
     Wayfire(crate::wayfire::WayfireBackend),
+    Native(NativeBackend),
+}
+
+/// Which real backend a session uses.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// opusdm-compositor, through its IPC.
+    Native,
+    /// The X tools.
+    X,
+    /// Wayfire's configuration.
+    Wayfire,
+    /// labwc's configuration.
+    Labwc,
+}
+
+/// The backend kind for a session: the native compositor first, then the
+/// X tools outside Wayland, then Wayfire, then labwc (as before the native
+/// compositor existed).
+#[cfg(feature = "native")]
+fn _kind(native: bool, wayland: bool, wayfire: bool) -> Kind {
+    if native { return Kind::Native; }
+    if !wayland { return Kind::X; }
+    if wayfire { Kind::Wayfire } else { Kind::Labwc }
 }
 
 /// The backend for this session (see [`session_problem`] first).
+#[cfg(feature = "native")]
 pub fn for_session() -> SessionBackend {
-    if !opusdm_ipc::session::is_wayland() { return SessionBackend::X(XBackend::new()); }
-    if opusdm_wayland::wayfire::under_wayfire() { return SessionBackend::Wayfire(crate::wayfire::WayfireBackend::new()); }
-    SessionBackend::Labwc(crate::labwc::LabwcBackend::new())
+    let native = opusdm_wayland::native::under_native();
+    let wayland = opusdm_ipc::session::is_wayland();
+    // Only asked on Wayland without the native compositor, as before.
+    let wayfire = !native && wayland && opusdm_wayland::wayfire::under_wayfire();
+    match _kind(native, wayland, wayfire) {
+        Kind::Native => SessionBackend::Native(NativeBackend::new()),
+        Kind::X => SessionBackend::X(XBackend::new()),
+        Kind::Wayfire => SessionBackend::Wayfire(crate::wayfire::WayfireBackend::new()),
+        Kind::Labwc => SessionBackend::Labwc(crate::labwc::LabwcBackend::new()),
+    }
 }
 
+#[cfg(feature = "native")]
 impl Backend for SessionBackend {
     /// Ask the backend of the session.
     fn status(&self) -> Status {
-        match self { SessionBackend::X(b) => b.status(), SessionBackend::Labwc(b) => b.status(), SessionBackend::Wayfire(b) => b.status() }
+        match self {
+            SessionBackend::X(b) => b.status(),
+            SessionBackend::Labwc(b) => b.status(),
+            SessionBackend::Wayfire(b) => b.status(),
+            SessionBackend::Native(b) => b.status(),
+        }
     }
 
     /// Ask the backend of the session.
     fn read_current(&self) -> InputSettings {
-        match self { SessionBackend::X(b) => b.read_current(), SessionBackend::Labwc(b) => b.read_current(), SessionBackend::Wayfire(b) => b.read_current() }
+        match self {
+            SessionBackend::X(b) => b.read_current(),
+            SessionBackend::Labwc(b) => b.read_current(),
+            SessionBackend::Wayfire(b) => b.read_current(),
+            SessionBackend::Native(b) => b.read_current(),
+        }
     }
 
     /// Ask the backend of the session.
     fn apply(&self, change: &Change) -> Result<(), InputError> {
-        match self { SessionBackend::X(b) => b.apply(change), SessionBackend::Labwc(b) => b.apply(change), SessionBackend::Wayfire(b) => b.apply(change) }
+        match self {
+            SessionBackend::X(b) => b.apply(change),
+            SessionBackend::Labwc(b) => b.apply(change),
+            SessionBackend::Wayfire(b) => b.apply(change),
+            SessionBackend::Native(b) => b.apply(change),
+        }
     }
 
     /// Ask the backend of the session.
     fn signature(&self) -> String {
-        match self { SessionBackend::X(b) => b.signature(), SessionBackend::Labwc(b) => b.signature(), SessionBackend::Wayfire(b) => b.signature() }
+        match self {
+            SessionBackend::X(b) => b.signature(),
+            SessionBackend::Labwc(b) => b.signature(),
+            SessionBackend::Wayfire(b) => b.signature(),
+            SessionBackend::Native(b) => b.signature(),
+        }
     }
 
     /// Ask the backend of the session.
     fn refresh(&self) {
-        match self { SessionBackend::X(b) => b.refresh(), SessionBackend::Labwc(b) => b.refresh(), SessionBackend::Wayfire(b) => b.refresh() }
+        match self {
+            SessionBackend::X(b) => b.refresh(),
+            SessionBackend::Labwc(b) => b.refresh(),
+            SessionBackend::Wayfire(b) => b.refresh(),
+            SessionBackend::Native(b) => b.refresh(),
+        }
     }
+}
+
+/// Hands the whole settings to the compositor and says what it applied.
+#[cfg(feature = "native")]
+type SendSettings = Box<dyn Fn(&InputSettings) -> Result<opusdm_wayland::native::InputApplied, String>>;
+
+/// The input backend under opusdm-compositor: it keeps the settings with
+/// every change folded in (`labwc::fold`) and hands the whole settings to
+/// the compositor (IPC `input/apply`), which applies them at once without
+/// saving them. What the compositor did not apply is not kept: a keymap
+/// that does not compile leaves the previous keyboard settings in place
+/// (layouts and key repeat, the compositor kept both), and the error is
+/// returned. Pointer settings a device refused stay folded in (the other
+/// devices took them) and the error is returned.
+#[cfg(feature = "native")]
+pub struct NativeBackend {
+    settings: RefCell<InputSettings>,
+    send: SendSettings,
+}
+
+#[cfg(feature = "native")]
+impl NativeBackend {
+    /// A backend starting from the saved settings (what the compositor
+    /// applied at its start), or the defaults when there are none.
+    pub fn new() -> Self {
+        let initial = crate::store::load_from(&crate::store::input_path()).unwrap_or_default();
+        Self::_with_sender(initial, Box::new(_send_to_compositor))
+    }
+
+    /// A backend starting from `initial` that hands the settings to `send`
+    /// (the tests give a recorder).
+    fn _with_sender(initial: InputSettings, send: SendSettings) -> Self {
+        Self { settings: RefCell::new(initial), send }
+    }
+}
+
+#[cfg(feature = "native")]
+impl Default for NativeBackend {
+    /// Same as [`NativeBackend::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Send `settings` to the running compositor (`input/apply`).
+#[cfg(feature = "native")]
+fn _send_to_compositor(settings: &InputSettings) -> Result<opusdm_wayland::native::InputApplied, String> {
+    let value = serde_json::to_value(settings).map_err(|e| format!("the input settings cannot be written as JSON: {e}"))?;
+    opusdm_wayland::native::input_apply(Some(&value))
+}
+
+#[cfg(feature = "native")]
+impl Backend for NativeBackend {
+    /// The compositor takes every setting (it has no touchpad or mouse
+    /// list to show yet).
+    fn status(&self) -> Status {
+        Status::all_ok()
+    }
+
+    /// The settings the compositor applied last (through this backend), or
+    /// the saved ones it applied at its start.
+    fn read_current(&self) -> InputSettings {
+        self.settings.borrow().clone()
+    }
+
+    /// Fold the change in and hand the whole settings to the compositor.
+    /// A lost compositor changes nothing; a keyboard the compositor could
+    /// not apply keeps the previous keyboard settings; any problem the
+    /// compositor reports is returned as the error.
+    fn apply(&self, change: &Change) -> Result<(), InputError> {
+        let mut next = self.settings.borrow().clone();
+        crate::labwc::fold(&mut next, change);
+        let applied = (self.send)(&next).map_err(InputError::Session)?;
+        if !applied.keyboard_applied {
+            next.keyboard = self.settings.borrow().keyboard.clone();
+        }
+        *self.settings.borrow_mut() = next;
+        if applied.errors.is_empty() { return Ok(()); }
+        Err(InputError::Session(applied.errors.join("; ")))
+    }
+
+    /// The compositor applies the settings to new devices by itself: there
+    /// is never anything to reapply after a plug.
+    fn signature(&self) -> String {
+        "native".to_string()
+    }
+
+    /// Nothing to look at again.
+    fn refresh(&self) {}
 }
 
 /// The Debian package that holds `tool`, for the error message.
@@ -316,6 +472,70 @@ mod tests {
         assert!(session_problem_from(WindowSystem::Wayland, false).is_some());
         assert_eq!(session_problem_from(WindowSystem::Wayland, true), None);
         assert_eq!(session_problem_from(WindowSystem::X11, false), None);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_native_backend_is_chosen_only_under_the_native_compositor() {
+        assert_eq!(_kind(true, true, false), Kind::Native);
+        assert_eq!(_kind(false, false, false), Kind::X);
+        assert_eq!(_kind(false, true, false), Kind::Labwc);
+        assert_eq!(_kind(false, true, true), Kind::Wayfire);
+    }
+
+    /// A native backend starting from the defaults whose compositor answers
+    /// `answer` and records every settings it gets.
+    #[cfg(feature = "native")]
+    fn native_with(answer: opusdm_wayland::native::InputApplied) -> (NativeBackend, std::rc::Rc<RefCell<Vec<InputSettings>>>) {
+        let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&sent);
+        let send: SendSettings = Box::new(move |s: &InputSettings| {
+            log.borrow_mut().push(s.clone());
+            Ok(answer.clone())
+        });
+        (NativeBackend::_with_sender(InputSettings::default(), send), sent)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_native_backend_sends_the_whole_folded_settings() {
+        use opusdm_wayland::native::InputApplied;
+        let (b, sent) = native_with(InputApplied { errors: Vec::new(), keyboard_applied: true });
+        b.apply(&Change::MouseSpeed(0.5)).unwrap();
+        b.apply(&Change::Repeat { delay_ms: 250, rate: 40 }).unwrap();
+        let mut expected = InputSettings::default();
+        expected.mouse.speed = 0.5;
+        assert_eq!(sent.borrow()[0], expected, "the first change on top of the defaults");
+        expected.keyboard.repeat_delay_ms = 250;
+        expected.keyboard.repeat_rate = 40;
+        assert_eq!(sent.borrow()[1], expected, "the second change keeps the first one");
+        assert_eq!(b.read_current(), expected);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_keyboard_the_compositor_refused_is_not_kept_but_the_pointer_is() {
+        use opusdm_wayland::native::InputApplied;
+        let refused = InputApplied { errors: vec!["keymap 'zz' does not compile".into()], keyboard_applied: false };
+        let (b, sent) = native_with(refused);
+        let layouts = vec![crate::LayoutEntry { layout: "zz".into(), variant: String::new() }];
+        let err = b.apply(&Change::Layout { layouts, switch_option: String::new(), extra_options: Vec::new() }).unwrap_err();
+        assert!(err.to_string().contains("zz"), "{err}");
+        assert_eq!(sent.borrow()[0].keyboard.layouts[0].layout, "zz", "the compositor was asked");
+        assert_eq!(b.read_current().keyboard, InputSettings::default().keyboard, "the previous keyboard is what the compositor has");
+        let partial = InputApplied { errors: vec!["touchpad X refused tap".into()], keyboard_applied: true };
+        let (b, _) = native_with(partial);
+        assert!(b.apply(&Change::TouchpadTap(true)).is_err());
+        assert!(b.read_current().touchpad.tap_to_click, "the other devices took it");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_lost_compositor_changes_nothing() {
+        let send: SendSettings = Box::new(|_: &InputSettings| Err("cannot connect".to_string()));
+        let b = NativeBackend::_with_sender(InputSettings::default(), send);
+        assert!(matches!(b.apply(&Change::MouseSpeed(0.5)), Err(InputError::Session(_))));
+        assert_eq!(b.read_current(), InputSettings::default());
     }
 
     #[test]

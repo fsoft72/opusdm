@@ -165,6 +165,7 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
             let bindings: Vec<Value> = state.hotkeys.list().into_iter().map(|(name, key)| json!({"name": name, "key": key})).collect();
             Ok(json!({"bindings": bindings}))
         }
+        "debug/key" if data.get("keycode").is_some() => _debug_keycode(state, _u32(data, "keycode")?, _key_state(data)?).map(|_| json!({})),
         "debug/key" => _debug_key(state, _str(data, "key")?, _key_state(data)?).map(|_| json!({})),
         "debug/click" => _debug_click(state, _u32(data, "x")?, _u32(data, "y")?).map(|_| json!({})),
         "debug/pointer" => _debug_pointer(state, _f64(data, "x")?, _f64(data, "y")?).map(|_| json!({})),
@@ -176,8 +177,23 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         "debug/outputs" => _debug_outputs(state, data),
         "outputs/list" => state.outputs_list(),
         "outputs/apply" => Ok(json!({"errors": state.apply_layout(_layout(data)?, "outputs/apply")})),
+        "input/apply" => {
+            let applied = match _input_settings(data)? {
+                Some(settings) => state.apply_input_settings(settings, "input/apply"),
+                None => state.apply_saved_input_settings(&crate::input_config::input_path(), "input/apply"),
+            };
+            Ok(json!({"errors": applied.errors, "keyboard_applied": applied.keyboard_applied}))
+        }
         other => Err(format!("unknown method '{other}'")),
     }
+}
+
+/// The `"settings"` of an `input/apply` request: input settings as
+/// `input.json` stores them (missing fields take the defaults), or `None`
+/// without `"settings"` (the compositor reads `input.json` again).
+fn _input_settings(data: &Value) -> Result<Option<opusdm_input_config::InputSettings>, String> {
+    let Some(settings) = data.get("settings") else { return Ok(None) };
+    serde_json::from_value(settings.clone()).map(Some).map_err(|e| format!("'settings' is not input settings: {e}"))
 }
 
 /// The `"layout"` of an `outputs/apply` request: a layout as
@@ -323,6 +339,26 @@ fn _debug_key(state: &mut State, combo: &str, step: KeyStep) -> Result<(), Strin
         }
     }
     opusdm_ipc::debug_log!(LOG_TAG, "debug/key {combo} ({step:?}) sent");
+    Ok(())
+}
+
+/// `debug/key` with a `"keycode"`: presses and / or releases (`step`) the
+/// key of the xkb keycode `code` (evdev code + 8) with no modifier, through
+/// `State::keyboard_key`: what a key of the keymap gives, whatever the
+/// layout. Refused unless the compositor runs with test input
+/// (`--headless`).
+fn _debug_keycode(state: &mut State, code: u32, step: KeyStep) -> Result<(), String> {
+    if !state.test_input { return Err("debug/key is only available with --headless".to_string()); }
+    if code < KEYCODE_RANGE.0 || code > KEYCODE_RANGE.1 { return Err(format!("'keycode' {code} is out of range")); }
+    let key = Keycode::new(code);
+    let time = u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+    if step != KeyStep::Release {
+        state.keyboard_key(key, true, time);
+    }
+    if step != KeyStep::Press {
+        state.keyboard_key(key, false, time);
+    }
+    opusdm_ipc::debug_log!(LOG_TAG, "debug/key keycode {code} ({step:?}) sent");
     Ok(())
 }
 

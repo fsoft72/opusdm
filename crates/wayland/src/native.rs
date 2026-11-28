@@ -333,6 +333,45 @@ fn _apply_reply(reply: Value) -> Result<Vec<String>, String> {
     errors.iter().map(|e| e.as_str().map(str::to_string).ok_or_else(|| format!("outputs/apply: error entry is not a string: {e}"))).collect()
 }
 
+/// What the compositor did with an `input/apply`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputApplied {
+    /// The problems it found, each also logged by the compositor: a keymap
+    /// that does not compile, a setting a device refused.
+    pub errors: Vec<String>,
+    /// False when the keyboard part was not applied (the keymap did not
+    /// compile): the compositor kept its previous layouts and key repeat.
+    pub keyboard_applied: bool,
+}
+
+/// Apply input settings in the compositor (`input/apply`): `settings`, the
+/// whole settings as `input.json` stores them, applied without saving; with
+/// `None` the compositor reads `input.json` again. The keyboard settings go
+/// to the keyboard of the seat, the pointer settings to the mice and
+/// touchpads it has. A blocking request (up to `APPLY_TIMEOUT`): never call
+/// it on a GTK thread.
+pub fn input_apply(settings: Option<&Value>) -> Result<InputApplied, String> {
+    _input_apply_at(&_require_socket()?, settings)
+}
+
+/// `input_apply` on the compositor at `path`.
+fn _input_apply_at(path: &Path, settings: Option<&Value>) -> Result<InputApplied, String> {
+    let data = match settings {
+        Some(s) => json!({ "settings": s }),
+        None => json!({}),
+    };
+    _input_apply_reply(Client::_connect_at_with(path, APPLY_TIMEOUT)?.request("input/apply", data)?)
+}
+
+/// The reply of `input/apply`: `errors` (strings only) and
+/// `keyboard_applied`. Anything else is a contract error.
+fn _input_apply_reply(reply: Value) -> Result<InputApplied, String> {
+    let errors = reply.get("errors").and_then(Value::as_array).ok_or_else(|| format!("input/apply: no 'errors' array in {reply}"))?;
+    let errors = errors.iter().map(|e| e.as_str().map(str::to_string).ok_or_else(|| format!("input/apply: error entry is not a string: {e}"))).collect::<Result<Vec<_>, _>>()?;
+    let keyboard_applied = reply.get("keyboard_applied").and_then(Value::as_bool).ok_or_else(|| format!("input/apply: no boolean 'keyboard_applied' in {reply}"))?;
+    Ok(InputApplied { errors, keyboard_applied })
+}
+
 /// The built-in key bindings of the compositor as (name, key) pairs; an
 /// empty key is a disabled binding.
 pub fn builtin_bindings() -> Result<Vec<(String, String)>, String> {
@@ -851,6 +890,37 @@ mod tests {
         let dir = TempDir::new();
         let err = _outputs_list_at(&dir.socket()).unwrap_err();
         assert!(err.contains("cannot connect"), "{err}");
+    }
+
+    #[test]
+    fn input_apply_sends_the_settings_and_returns_what_was_applied() {
+        let dir = TempDir::new();
+        let server = serve_one(&dir, "input/apply", json!({ "ok": true, "errors": ["keymap 'zz' does not compile"], "keyboard_applied": false }));
+        let applied = _input_apply_at(&dir.socket(), Some(&json!({ "mouse": { "speed": 0.5 } }))).unwrap();
+        let data = server.join().unwrap();
+        assert_eq!(data, json!({ "settings": { "mouse": { "speed": 0.5 } } }));
+        assert_eq!(applied, InputApplied { errors: vec!["keymap 'zz' does not compile".to_string()], keyboard_applied: false });
+    }
+
+    #[test]
+    fn input_apply_without_settings_asks_to_read_the_file() {
+        let dir = TempDir::new();
+        let server = serve_one(&dir, "input/apply", json!({ "ok": true, "errors": [], "keyboard_applied": true }));
+        let applied = _input_apply_at(&dir.socket(), None).unwrap();
+        assert_eq!(server.join().unwrap(), json!({}));
+        assert_eq!(applied, InputApplied { errors: Vec::new(), keyboard_applied: true });
+    }
+
+    #[test]
+    fn a_broken_input_apply_reply_is_a_contract_error() {
+        assert!(_input_apply_reply(json!({ "ok": true, "keyboard_applied": true })).is_err(), "no errors");
+        assert!(_input_apply_reply(json!({ "ok": true, "errors": [] })).is_err(), "no keyboard_applied");
+        assert!(_input_apply_reply(json!({ "errors": [1], "keyboard_applied": true })).is_err(), "non-string error");
+        let dir = TempDir::new();
+        let server = serve_one(&dir, "input/apply", json!({ "error": "'settings' is not input settings" }));
+        let err = _input_apply_at(&dir.socket(), Some(&json!(3))).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("input/apply") && err.contains("not input settings"), "{err}");
     }
 
     #[test]

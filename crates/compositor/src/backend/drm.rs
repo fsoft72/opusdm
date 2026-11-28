@@ -26,8 +26,10 @@
 //! surface (its CRTC) and GBM allocator; the `DrmDevice` handle, one
 //! libinput clone, the scene cache) is in a `ReleaseFirst` slot whose
 //! clones are in the session, vblank and timer callbacks and in the
-//! `DrmScreens` of `State::screens` (calloop never runs two at once, a
-//! failed borrow is logged). A `DrmOutput` is dropped when its monitor is
+//! `DrmScreens` of `State::screens` and the `DrmInputDevices` of
+//! `State::input` (calloop never runs two at once, a failed borrow is
+//! logged). The `Gpu` also owns the libinput devices (each holds a clone of
+//! the libinput context), so releasing it first releases them too. A `DrmOutput` is dropped when its monitor is
 //! turned off or unplugged (`DrmScreens::disable`, after its output left
 //! the state): the drop of its surface clears its CRTC while the session is
 //! active (while paused the kernel state is left alone and the rescan of
@@ -103,7 +105,11 @@ use smithay::{
             LoopHandle, LoopSignal, RegistrationToken,
         },
         drm::control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeFlags, ModeTypeFlags, ResourceHandles},
-        input::Libinput,
+        input::{
+            self as libinput,
+            event::{DeviceEvent, EventTrait as LibinputEventTrait},
+            Event as LibinputEvent, Libinput,
+        },
         rustix::fs::OFlags,
     },
     utils::{DeviceFd, IsAlive, Logical, Point, Transform},
@@ -112,6 +118,7 @@ use smithay::{
 
 use super::capture::{fail_captures, service_captures};
 use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneCache, SceneElement, CLEAR_COLOR};
+use opusdm_input_config::InputSettings;
 use opusdm_screen::{Layout, Mode as ScreenMode, Monitor, MonitorConfig};
 
 use super::{announce, axis_frame, housekeeping, import_dmabufs, setup_common, stop_on_quit, LoopData};
@@ -119,6 +126,7 @@ use crate::args::Args;
 use crate::child::GroupTerminator;
 use crate::draw::{paint_buffer_with_alpha, DRAW_SCALE};
 use crate::geometry::Rect;
+use crate::input_config::{configure_all, device_added, device_removed, InputDevices};
 use crate::layout::{mode_size, monitor_from_connector, rate_mode, startup_config, OutputBackend};
 use crate::state::{State, VtSwitch, LOG_TAG};
 
@@ -231,6 +239,12 @@ struct Gpu {
     /// The libinput context (one clone; the other is in the libinput event
     /// source): suspended and resumed with the session.
     libinput: Libinput,
+    /// The libinput devices, from their device added event to their device
+    /// removed event (`input_config::device_added`): they get the pointer
+    /// settings of `input.json` (through `DrmInputDevices`). Each holds a
+    /// clone of the libinput context, so they are released with the `Gpu`,
+    /// at the first step of the exit.
+    input_devices: Vec<libinput::Device>,
 }
 
 /// What `_open_output` sets up on the GPU before the state exists.
@@ -273,8 +287,15 @@ pub fn run(args: &Args) -> Result<(), String> {
         .insert_source(session_notifier, move |event, _, data: &mut LoopData| _on_session(&session_gpu, data, event))
         .map_err(|e| format!("drm: session source: {e}"))?;
     exit.push(token, "session source removed: seat closed, VT given back");
+    state.input.devices = Some(Box::new(DrmInputDevices { gpu: exit.share() }));
+    state.apply_input_at_startup(&crate::input_config::input_path());
+    // The devices libinput opened at udev_assign_seat get input.json now, not at the first input event.
+    if let Some(mut gpu) = _borrow(&exit.share(), "startup input devices") {
+        _take_queued_devices(&mut gpu, state.input.settings.as_ref(), "startup");
+    }
+    let input_gpu = exit.share();
     let token = handle
-        .insert_source(LibinputInputBackend::new(libinput), |event, _, data: &mut LoopData| _on_input(&mut data.state, event))
+        .insert_source(LibinputInputBackend::new(libinput), move |event, _, data: &mut LoopData| _on_input(&input_gpu, &mut data.state, event))
         .map_err(|e| format!("drm: libinput source: {e}"))?;
     exit.push(token, "libinput source removed: input devices closed through the seat");
     let vblank_gpu = exit.share();
@@ -458,6 +479,7 @@ fn _open_output(session: &mut LibSeatSession, libinput: Libinput) -> Result<Open
         cursor,
         active: true,
         libinput,
+        input_devices: Vec::new(),
     };
     Ok(Opened { gpu, notifier, output })
 }
@@ -827,6 +849,8 @@ fn _on_session(gpu: &SharedGpu, data: &mut LoopData, event: SessionEvent) {
                 if gpu.libinput.resume().is_err() {
                     opusdm_ipc::err_log!(LOG_TAG, "drm: libinput did not resume: no input until the next VT switch (Ctrl+Alt+Fn needs input: switch with chvt from another VT)");
                 }
+                // The devices the resume added again get input.json now, not at the first input event.
+                _take_queued_devices(&mut gpu, data.state.input.settings.as_ref(), "session resume");
                 if let Err(e) = gpu.device.activate(false) {
                     opusdm_ipc::err_log!(LOG_TAG, "drm: DRM device not activated: {e}");
                 }
@@ -1073,10 +1097,81 @@ fn _drm_mode_for(info: &connector::Info, config: &MonitorConfig) -> Option<DrmMo
     candidates.into_iter().min_by(|a, b| (_rate_hz(*a) - target).abs().total_cmp(&(_rate_hz(*b) - target).abs()))
 }
 
+/// Takes the events libinput has queued but not signalled on its fd (the
+/// devices opened by `udev_assign_seat` at startup, or added again by a
+/// session resume): smithay's libinput source reads them only when the fd
+/// becomes readable, at the first input event, so the devices would keep
+/// the libinput defaults until then. Device added / removed events update
+/// the devices of `gpu` (a device added gets `settings`, the ones applied
+/// last); any other event is dropped, traced (the session has just started
+/// or resumed). `when` names the caller in the log.
+fn _take_queued_devices(gpu: &mut Gpu, settings: Option<&InputSettings>, when: &str) {
+    if let Err(e) = gpu.libinput.dispatch() {
+        opusdm_ipc::err_log!(LOG_TAG, "drm: {when}: libinput dispatch failed ({e}): the devices get input.json at their first event");
+        return;
+    }
+    let (mut added, mut dropped) = (0, 0);
+    let mut queued = Vec::new();
+    queued.extend(&mut gpu.libinput);
+    for event in queued {
+        match event {
+            LibinputEvent::Device(DeviceEvent::Added(e)) => {
+                added += 1;
+                device_added(&mut gpu.input_devices, LibinputEventTrait::device(&e), settings);
+            }
+            LibinputEvent::Device(DeviceEvent::Removed(e)) => device_removed(&mut gpu.input_devices, &LibinputEventTrait::device(&e)),
+            other => {
+                dropped += 1;
+                opusdm_ipc::debug_log!(LOG_TAG, "drm: {when}: queued libinput event dropped: {other:?}");
+            }
+        }
+    }
+    opusdm_ipc::debug_log!(LOG_TAG, "drm: {when}: {added} input devices added ({} kept), {dropped} other queued events dropped", gpu.input_devices.len());
+}
+
+/// The libinput devices of the DRM backend, as `State::input` reaches
+/// them: a handle to the shared `Gpu` that owns them (as `DrmScreens`).
+struct DrmInputDevices {
+    /// The shared GPU.
+    gpu: SharedGpu,
+}
+
+impl InputDevices for DrmInputDevices {
+    /// Gives `settings` to every device of the `Gpu`; a GPU that cannot be
+    /// borrowed (logged by `_borrow`) is reported.
+    fn configure_all(&mut self, settings: &InputSettings) -> Vec<String> {
+        let Some(mut gpu) = _borrow(&self.gpu, "input settings") else {
+            return vec!["the input devices are not available: pointer settings not applied".to_string()];
+        };
+        configure_all(&mut gpu.input_devices, settings)
+    }
+
+    /// The devices of the `Gpu` (0 when it cannot be borrowed).
+    fn count(&self) -> usize {
+        self.gpu.try_borrow().ok().and_then(|g| g.as_ref().map(|g| g.input_devices.len())).unwrap_or(0)
+    }
+}
+
 /// One libinput event, in output (= space) coordinates; dropped (logged)
 /// while the session is paused, so the releases libinput sends on suspend
 /// are not sent twice (`State::session_paused` already released them).
-fn _on_input(state: &mut State, event: InputEvent<LibinputInputBackend>) {
+fn _on_input(gpu: &SharedGpu, state: &mut State, event: InputEvent<LibinputInputBackend>) {
+    // Device bookkeeping is not input: it is done while the session is paused too (the suspend removes the devices).
+    let event = match event {
+        InputEvent::DeviceAdded { device } => {
+            if let Some(mut gpu) = _borrow(gpu, "input device added") {
+                device_added(&mut gpu.input_devices, device, state.input.settings.as_ref());
+            }
+            return;
+        }
+        InputEvent::DeviceRemoved { device } => {
+            if let Some(mut gpu) = _borrow(gpu, "input device removed") {
+                device_removed(&mut gpu.input_devices, &device);
+            }
+            return;
+        }
+        other => other,
+    };
     if !state.session_active {
         opusdm_ipc::debug_log!(LOG_TAG, "drm: input while the session is paused, dropped");
         return;
@@ -1106,8 +1201,6 @@ fn _on_input(state: &mut State, event: InputEvent<LibinputInputBackend>) {
             state.pointer_button(event.button_code(), event.state() == ButtonState::Pressed, event.time_msec());
         }
         InputEvent::PointerAxis { event } => state.pointer_axis(axis_frame(&event)),
-        InputEvent::DeviceAdded { device } => opusdm_ipc::debug_log!(LOG_TAG, "drm: input device added: {}", device.name()),
-        InputEvent::DeviceRemoved { device } => opusdm_ipc::debug_log!(LOG_TAG, "drm: input device removed: {}", device.name()),
         other => opusdm_ipc::debug_log!(LOG_TAG, "drm: libinput event ignored: {other:?}"),
     }
 }

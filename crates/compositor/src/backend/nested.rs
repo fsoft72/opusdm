@@ -112,6 +112,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     state.set_output_backend(Box::new(screens), layout);
     // Its problems are logged; the output stays at the origin then.
     state.reload_screens();
+    // The keyboard of input.json (no libinput devices here: the host has the pointer settings).
+    state.apply_input_at_startup(&crate::input_config::input_path());
     state.shm_state.update_formats(backend.renderer().shm_formats());
     let _dmabuf_global = _create_dmabuf_global(&mut backend, &mut state);
     let mut pressed_buttons: HashSet<u32> = HashSet::new();

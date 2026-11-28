@@ -617,3 +617,299 @@ fn outputs_apply_shifts_a_single_output_to_the_origin_and_answers_the_errors_of_
     assert_eq!(ipc_request(&comp, "outputs/list", json!({}))["layout"]["monitors"][0]["mode"], json!([1920, 1080]), "its own mode kept");
     assert!(ipc_request(&comp, "outputs/apply", json!({}))["error"].is_string(), "no layout");
 }
+
+/// A client that maps one toplevel and reads its key presses as keysyms,
+/// through the keymap the compositor sends (smithay-client-toolkit's
+/// keyboard, xkbcommon on the client side): what a real application sees.
+mod keysym_client {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    use smithay_client_toolkit::{
+        compositor::{CompositorHandler, CompositorState},
+        delegate_compositor, delegate_keyboard, delegate_output, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+        output::{OutputHandler, OutputState},
+        registry::{ProvidesRegistryState, RegistryState},
+        registry_handlers,
+        seat::{
+            keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+            Capability, SeatHandler, SeatState,
+        },
+        shell::{
+            xdg::{
+                window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+                XdgShell,
+            },
+            WaylandSurface,
+        },
+        shm::{slot::SlotPool, Shm, ShmHandler},
+    };
+    use wayland_client::{
+        globals::registry_queue_init,
+        protocol::{wl_keyboard, wl_output, wl_seat, wl_shm, wl_surface::WlSurface},
+        Connection, EventQueue, QueueHandle,
+    };
+
+    /// Size of the toplevel.
+    const SIZE: (u32, u32) = (200, 100);
+
+    /// What the client got from the compositor.
+    struct App {
+        registry: RegistryState,
+        outputs: OutputState,
+        seat: SeatState,
+        shm: Shm,
+        pool: SlotPool,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+        focused: bool,
+        configured: bool,
+        keymaps: u32,
+        /// (keycode, keysym) of every key press.
+        presses: Vec<(u32, Keysym)>,
+    }
+
+    /// The client: its connection, queue, state and window.
+    pub struct KeysymClient {
+        conn: Connection,
+        queue: EventQueue<App>,
+        app: App,
+        _window: Window,
+    }
+
+    impl KeysymClient {
+        /// Connects to `socket`, maps a toplevel and waits until it has the keyboard.
+        pub fn map(socket: &std::path::Path) -> KeysymClient {
+            let conn = super::common::connect_path(socket);
+            let (globals, queue) = registry_queue_init::<App>(&conn).expect("registry");
+            let qh = queue.handle();
+            let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
+            let xdg = XdgShell::bind(&globals, &qh).expect("xdg_wm_base");
+            let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+            let pool = SlotPool::new((SIZE.0 * SIZE.1 * 4) as usize, &shm).expect("shm pool");
+            let app = App {
+                registry: RegistryState::new(&globals),
+                outputs: OutputState::new(&globals, &qh),
+                seat: SeatState::new(&globals, &qh),
+                shm,
+                pool,
+                keyboard: None,
+                focused: false,
+                configured: false,
+                keymaps: 0,
+                presses: Vec::new(),
+            };
+            let window = xdg.create_window(compositor.create_surface(&qh), WindowDecorations::None, &qh);
+            window.set_title("keysym client");
+            window.commit();
+            let mut client = KeysymClient { conn, queue, app, _window: window };
+            assert!(client.dispatch_until(Duration::from_secs(3), |a| a.configured && a.focused && a.keymaps > 0), "the window got no keyboard focus or keymap");
+            client
+        }
+
+        /// Waits at most two seconds for the press of `keycode` (evdev code
+        /// as the client gets it) after the `after` presses already seen;
+        /// its keysym, or `None`.
+        pub fn wait_press(&mut self, keycode: u32, after: usize) -> Option<Keysym> {
+            let found = |a: &App| a.presses.iter().skip(after).find(|(code, _)| *code == keycode).map(|(_, sym)| *sym);
+            self.dispatch_until(Duration::from_secs(2), |a| found(a).is_some());
+            found(&self.app)
+        }
+
+        /// Key presses received so far.
+        pub fn press_count(&self) -> usize {
+            self.app.presses.len()
+        }
+
+        /// Dispatches events until `done` or `timeout`.
+        fn dispatch_until(&mut self, timeout: Duration, done: impl Fn(&App) -> bool) -> bool {
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+                if done(&self.app) { return true; }
+                self.conn.flush().expect("flush");
+                let now = Instant::now();
+                if now >= deadline { return false; }
+                let Some(guard) = self.queue.prepare_read() else { continue };
+                let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let ms = i32::try_from((deadline - now).as_millis()).unwrap_or(i32::MAX).max(1);
+                // SAFETY: one valid pollfd for the duration of the call.
+                if unsafe { libc::poll(&mut pfd, 1, ms) } > 0 {
+                    guard.read().expect("read events");
+                }
+            }
+        }
+    }
+
+    impl CompositorHandler for App {
+        /// Not used.
+        fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: i32) {}
+        /// Not used.
+        fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: wl_output::Transform) {}
+        /// Not used.
+        fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {}
+        /// Not used.
+        fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+        /// Not used.
+        fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+    }
+
+    impl WindowHandler for App {
+        /// Not used.
+        fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {}
+
+        /// Answers the configure with a buffer.
+        fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, _: WindowConfigure, _: u32) {
+            let (w, h) = (SIZE.0 as i32, SIZE.1 as i32);
+            let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).expect("shm buffer");
+            canvas.fill(0x80);
+            window.wl_surface().damage_buffer(0, 0, w, h);
+            buffer.attach_to(window.wl_surface()).expect("attach buffer");
+            window.commit();
+            self.configured = true;
+        }
+    }
+
+    impl SeatHandler for App {
+        /// The seat state.
+        fn seat_state(&mut self) -> &mut SeatState {
+            &mut self.seat
+        }
+        /// Not used.
+        fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+        /// Takes the keyboard of the seat.
+        fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+            if capability == Capability::Keyboard && self.keyboard.is_none() {
+                self.keyboard = Some(self.seat.get_keyboard(qh, &seat, None).expect("keyboard"));
+            }
+        }
+        /// Not used.
+        fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
+        /// Not used.
+        fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    }
+
+    impl KeyboardHandler for App {
+        /// The window has the keyboard.
+        fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+            self.focused = true;
+        }
+        /// The window lost the keyboard.
+        fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &WlSurface, _: u32) {
+            self.focused = false;
+        }
+        /// Records the press.
+        fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+            self.presses.push((event.raw_code, event.keysym));
+        }
+        /// Not used.
+        fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+        /// Not used.
+        fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+        /// Not used.
+        fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+        /// Counts the keymaps.
+        fn update_keymap(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: smithay_client_toolkit::seat::keyboard::Keymap<'_>) {
+            self.keymaps += 1;
+        }
+    }
+
+    impl ShmHandler for App {
+        /// The shm global.
+        fn shm_state(&mut self) -> &mut Shm {
+            &mut self.shm
+        }
+    }
+
+    impl ProvidesRegistryState for App {
+        /// The registry state.
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.registry
+        }
+        registry_handlers![OutputState, SeatState];
+    }
+
+    impl OutputHandler for App {
+        /// The output state.
+        fn output_state(&mut self) -> &mut OutputState {
+            &mut self.outputs
+        }
+        /// Not used.
+        fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        /// Not used.
+        fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        /// Not used.
+        fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    }
+
+    delegate_compositor!(App);
+    delegate_output!(App);
+    delegate_shm!(App);
+    delegate_seat!(App);
+    delegate_keyboard!(App);
+    delegate_xdg_shell!(App);
+    delegate_xdg_window!(App);
+    delegate_registry!(App);
+}
+
+/// Taps the key of the xkb keycode `keycode` through `debug/key`.
+fn tap_keycode(comp: &Compositor, keycode: u32) {
+    assert_eq!(ipc_request(comp, "debug/key", json!({"keycode": keycode}))["ok"], true, "debug/key keycode {keycode}");
+}
+
+/// xkb keycode of the key `<AC01>` (`a` in us and it).
+const KEY_AC01: u32 = 38;
+
+/// xkb keycode of the key `<AC10>`: `semicolon` in us, `ograve` in it.
+const KEY_AC10: u32 = 47;
+
+/// The client gets evdev codes: the xkb keycode minus 8.
+const XKB_TO_EVDEV: u32 = 8;
+
+#[test]
+fn input_apply_with_a_keymap_that_does_not_compile_keeps_the_previous_one() {
+    let comp = Compositor::start();
+    let mut c = keysym_client::KeysymClient::map(&comp.socket);
+    let mut settings = json!({"keyboard": {"layouts": [{"layout": "zz", "variant": ""}]}});
+    let reply = ipc_request(&comp, "input/apply", json!({"settings": settings.clone()}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["keyboard_applied"], false, "{reply}");
+    let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(errors[0].as_str().is_some_and(|e| e.contains("'zz'")), "{reply}");
+    tap_keycode(&comp, KEY_AC01);
+    let sym = c.wait_press(KEY_AC01 - XKB_TO_EVDEV, 0);
+    assert_eq!(sym.map(|s| s.raw()), Some(u32::from('a')), "the previous keymap still gives a: {sym:?}");
+    settings["keyboard"]["layouts"][0]["layout"] = json!("us");
+    assert_eq!(ipc_request(&comp, "input/apply", json!({"settings": settings})), json!({"ok": true, "errors": [], "keyboard_applied": true}));
+}
+
+#[test]
+fn input_apply_with_the_italian_layout_changes_the_keysym_the_client_gets() {
+    let comp = Compositor::start();
+    let mut c = keysym_client::KeysymClient::map(&comp.socket);
+    tap_keycode(&comp, KEY_AC10);
+    let before = c.wait_press(KEY_AC10 - XKB_TO_EVDEV, 0);
+    assert_eq!(before.map(|s| s.raw()), Some(u32::from(';')), "us at first: {before:?}");
+    let seen = c.press_count();
+    let settings = json!({"keyboard": {"layouts": [{"layout": "it", "variant": ""}], "repeat_rate": 40, "repeat_delay_ms": 250}});
+    let reply = ipc_request(&comp, "input/apply", json!({"settings": settings}));
+    assert_eq!(reply, json!({"ok": true, "errors": [], "keyboard_applied": true}));
+    tap_keycode(&comp, KEY_AC10);
+    let after = c.wait_press(KEY_AC10 - XKB_TO_EVDEV, seen);
+    assert_eq!(after.map(|s| s.raw()), Some(0xf2), "ograve (U+00F2) with the Italian layout: {after:?}");
+}
+
+#[test]
+fn input_apply_without_settings_reads_input_json_and_never_writes_it() {
+    let comp = Compositor::start();
+    let reply = ipc_request(&comp, "input/apply", json!({}));
+    assert_eq!(reply["keyboard_applied"], false, "no input.json: nothing applied: {reply}");
+    assert!(reply["errors"][0].as_str().is_some_and(|e| e.contains("input.json")), "{reply}");
+    comp.write_config("input.json", r#"{"keyboard": {"layouts": [{"layout": "it", "variant": ""}]}}"#);
+    assert_eq!(ipc_request(&comp, "input/apply", json!({})), json!({"ok": true, "errors": [], "keyboard_applied": true}));
+    comp.write_config("input.json", "{ not json");
+    let reply = ipc_request(&comp, "input/apply", json!({}));
+    assert!(reply["errors"][0].as_str().is_some_and(|e| e.contains("malformed")), "{reply}");
+    assert!(!comp.config_path("input.json.bak").exists(), "the compositor never writes the config directory");
+    assert!(ipc_request(&comp, "input/apply", json!({"settings": 3}))["error"].is_string(), "settings that are not settings");
+}

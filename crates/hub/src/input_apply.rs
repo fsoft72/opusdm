@@ -1,5 +1,6 @@
 //! Applies the saved input settings (`input.json`) when the hub starts and
-//! again whenever a pointer is plugged in or removed.
+//! again whenever a pointer is plugged in or removed. Under opusdm-compositor
+//! the compositor does both itself (at its start and on every device added).
 
 use std::path::Path;
 use std::time::Duration;
@@ -19,6 +20,10 @@ pub(crate) fn tick(backend: &impl Backend, last: &mut Option<String>, path: &Pat
 /// Start the thread that keeps the saved input settings applied. A failure
 /// is logged and never stops the hub.
 pub(crate) fn start() {
+    if opusdm_hub::global_keys_wl::under_native() {
+        opusdm_ipc::debug_log!("opusdm-hub", "the native compositor applies input.json itself");
+        return;
+    }
     // Wayland without labwc or Wayfire: the compositor owns the input settings.
     if session_problem().is_some() { return; }
     let spawned = std::thread::Builder::new().name("input-apply".to_string()).spawn(|| {

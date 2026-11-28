@@ -332,6 +332,9 @@ pub struct State {
     /// here for the whole run; the entry of a client that disconnected is
     /// dropped by the next `refresh`.
     pub last_input: HashMap<ClientId, Serial>,
+    /// The input settings applied last and the libinput devices of the DRM
+    /// backend (`input_config.rs`), owned here for the whole run.
+    pub input: crate::input_config::InputConfig,
 }
 
 impl State {
@@ -416,6 +419,7 @@ impl State {
             snap_preview: None,
             snap_output: std::cell::Cell::new(None),
             last_input: HashMap::new(),
+            input: crate::input_config::InputConfig::default(),
         }
     }
 
