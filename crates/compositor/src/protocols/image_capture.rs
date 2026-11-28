@@ -14,16 +14,26 @@
 //! A frame (one per session at a time, else the `duplicate_frame` protocol
 //! error) is answered only when its source has new content since the
 //! previous successful frame of its session (the first one always): the
-//! "content changed" test compares a hash of what is drawn on the output
-//! (`_output_signature`: the surfaces drawn there with their commit
-//! counters, places, opacity, title and activation, its layer surfaces, the
-//! window menu, switcher and snap preview, the output place and transform,
-//! and the pointer with its cursor when the session paints cursors and the
-//! pointer is over the output) with the hash of the previous ready. The
-//! hash is taken when the backend services the queue, so every change
-//! counts, whatever code path made it (commit, move, layout, desktop
-//! switch). A frame waiting for new content stays in the queue; nothing
-//! blocks the event loop.
+//! "content changed" test compares a hash of the inputs of the scene of
+//! the output (`_output_signature`) with the hash of the previous ready.
+//! Hashed, for the output: its place, size and transform, the current
+//! desktop; every window whose box (with popups) or frame reaches the
+//! output, in stacking order: place, box, frame, activation, id, fullscreen,
+//! opacity, title and app id, and each surface of its tree and popups (id,
+//! Smithay commit counter, surface view: viewport source / destination and
+//! size, subsurface offset); the frames drawn on it (`decor_views`: frame,
+//! insets, title, activation, hovered and pressed title bar buttons,
+//! alpha); the title bar layout, the opacity settings and the frame and
+//! menu themes; its layer surfaces (geometry and trees with popups); the
+//! window menu (window, selection, place, area), the switcher (rows,
+//! selection, output) and the snap preview; and, when the session paints
+//! cursors and the pointer is over the output, the pointer position, its
+//! cursor (named, hidden or a client surface tree) and the drag icon. The
+//! hash is taken when the backend services the queue, so a change of any of
+//! those counts whatever code path made it. Anything else the scene draws
+//! must be added here too (`backend::scene::scene_elements` and
+//! `SceneCache::parts` are the list). A frame waiting for new content stays
+//! in the queue; nothing blocks the event loop.
 //!
 //! The answer: `transform(normal)`, `damage` of the whole buffer,
 //! `presentation_time` (monotonic now) and `ready`. A buffer that is not shm
@@ -447,6 +457,15 @@ fn _output_signature(state: &State, output: &Output, cursor: bool) -> u64 {
             _hash_tree(&mut h, popup.wl_surface());
         }
     }
+    // The frames as the scene draws them (`_decor_draws`): frame, insets,
+    // title text, activation, hovered and pressed title bar buttons, alpha.
+    for view in state.decor_views().iter().filter(|v| _overlap(v.frame, area)) {
+        format!("{view:?}").hash(&mut h);
+    }
+    // What the compositor-drawn images are made from, read at draw time:
+    // the title bar layout and the opacity settings (replaced by `reload`)
+    // and the frame and menu themes (read once at startup).
+    format!("{:?} {:?} {:?} {:?}", state.title_layout, state.wm, state.decor_theme, state.menu_theme).hash(&mut h);
     let map = layer_map_for_output(output);
     for layer in map.layers() {
         if let Some(geo) = map.layer_geometry(layer) {
@@ -459,8 +478,8 @@ fn _output_signature(state: &State, output: &Output, cursor: bool) -> u64 {
         }
     }
     drop(map);
-    state.menu.as_ref().map(|m| (m.window, format!("{:?}", m.nav), m.origin)).hash(&mut h);
-    state.switcher.as_ref().map(|s| (s.entries.clone(), s.selected)).hash(&mut h);
+    state.menu.as_ref().map(|m| (m.window, format!("{:?}", m.nav), m.origin, (m.output.x, m.output.y, m.output.w, m.output.h))).hash(&mut h);
+    state.switcher.as_ref().map(|s| (format!("{:?}", state.switcher_rows()), s.selected, s.output.clone())).hash(&mut h);
     state.snap_preview.map(|r| (r.x, r.y, r.w, r.h)).hash(&mut h);
     if cursor {
         _hash_pointer(&mut h, state);
@@ -496,12 +515,12 @@ fn _hash_tree(h: &mut DefaultHasher, surface: &WlSurface) {
         |_, _, _| TraversalAction::DoChildren(()),
         |s, states, _| {
             s.id().protocol_id().hash(h);
-            let commit = states
-                .data_map
-                .get::<RendererSurfaceStateUserData>()
-                .and_then(|d| d.lock().ok().map(|d| d.current_commit()))
-                .and_then(|c| c.distance(Some(CommitCounter::from(0))));
+            // The commit counter (new content) and the surface view (viewport
+            // source / destination, buffer size: a change without new content).
+            let rendered = states.data_map.get::<RendererSurfaceStateUserData>().and_then(|d| d.lock().ok().map(|d| (d.current_commit(), d.view())));
+            let commit = rendered.and_then(|(c, _)| c.distance(Some(CommitCounter::from(0))));
             commit.hash(h);
+            rendered.map(|(_, view)| format!("{view:?}")).hash(h);
             let offset = states.cached_state.get::<SubsurfaceCachedState>().current().location;
             (offset.x, offset.y).hash(h);
         },

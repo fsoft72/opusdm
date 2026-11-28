@@ -5316,6 +5316,25 @@ mod image_capture_client {
             Session { session, _source: source }
         }
 
+        /// A session on the output `name` with the raw option bits `bits`
+        /// (unknown bits included), without waiting for any event.
+        pub fn session_with_bits(&mut self, name: &str, bits: u32) -> Session {
+            let output = self.output(name);
+            let source = self.sources.create_source(&output, &self.qh, ());
+            let options = ext_image_copy_capture_manager_v1::Options::from_bits_retain(bits);
+            let session = self.manager.create_session(&source, options, &self.qh, ());
+            self.app.sessions.insert(session.id(), SessionEvents::default());
+            self.conn.flush().expect("flush");
+            Session { session, _source: source }
+        }
+
+        /// True when the next roundtrip fails: the compositor ended the
+        /// client with a protocol error.
+        pub fn ended_by_protocol_error(&mut self) -> bool {
+            let _ = self.conn.flush();
+            self.queue.roundtrip(&mut self.app).is_err()
+        }
+
         /// What `session` told the client so far.
         pub fn session_events(&self, session: &Session) -> SessionEvents {
             self.app.sessions.get(&session.session.id()).cloned().expect("known session")
@@ -5763,4 +5782,124 @@ fn a_second_frame_of_one_session_is_a_protocol_error() {
     let _again = c.frame(&cast);
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.roundtrip()));
     assert!(failed.is_err(), "duplicate_frame must end the client");
+}
+
+
+#[test]
+fn capture_without_a_buffer_is_a_protocol_error() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let frame = c.frame(&cast);
+    frame.frame.capture();
+    assert!(c.ended_by_protocol_error(), "no_buffer must end the client");
+    assert!(comp.wait_log("without a buffer, protocol error", ANSWER_TIMEOUT));
+}
+
+#[test]
+fn a_second_capture_on_one_frame_is_a_protocol_error() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    frame.frame.capture();
+    assert!(c.ended_by_protocol_error(), "already_captured must end the client");
+    assert!(comp.wait_log("second capture on frame", ANSWER_TIMEOUT));
+}
+
+#[test]
+fn an_attach_after_capture_is_a_protocol_error() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    let other = c.buffer((1920, 1080), Format::Xrgb8888);
+    frame.frame.attach_buffer(&other.buffer);
+    assert!(c.ended_by_protocol_error(), "already_captured must end the client");
+    assert!(comp.wait_log("attach_buffer after capture on frame", ANSWER_TIMEOUT));
+}
+
+#[test]
+fn an_invalid_buffer_damage_is_a_protocol_error() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let frame = c.frame(&cast);
+    frame.frame.damage_buffer(-1, 0, 10, 10);
+    assert!(c.ended_by_protocol_error(), "invalid_buffer_damage must end the client");
+    assert!(comp.wait_log("invalid damage -1,0 10x10", ANSWER_TIMEOUT));
+}
+
+#[test]
+fn an_unknown_option_bit_is_a_protocol_error() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let _cast = c.session_with_bits("HEADLESS-1", 0b10);
+    assert!(c.ended_by_protocol_error(), "invalid_option must end the client");
+    assert!(comp.wait_log("with invalid options 0x2, protocol error", ANSWER_TIMEOUT));
+}
+
+#[test]
+fn an_output_size_change_announces_the_new_constraints_and_fails_an_old_buffer() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-2", false);
+    assert!(c.capture(&cast, (1280, 1024)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1280, 1024), Format::Xrgb8888);
+    let turned = edited_layout(&comp, "HEADLESS-2", |m| m["rotation"] = json!("left"));
+    assert_eq!(ipc_request(&comp, "outputs/apply", json!({"layout": turned}))["errors"], json!([]));
+    let id = cast.session.clone();
+    let announced = c.wait_until(ANSWER_TIMEOUT, |app| app.sessions.get(&wayland_client::Proxy::id(&id)).is_some_and(|s| s.done == 2));
+    let events = c.session_events(&cast);
+    assert!(announced, "a second done: {events:?}");
+    assert_eq!(events.sizes, vec![(1280, 1024), (1024, 1280)], "{events:?}");
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
+    assert_eq!(c.frame_events(&frame).failed, Some(FAILED_BUFFER_CONSTRAINTS), "the old size no longer fits");
+    c.destroy_frame(frame);
+    let (events, bytes) = c.capture(&cast, (1024, 1280));
+    assert!(events.ready, "{events:?}");
+    assert_eq!(bytes.map(|b| b.len()), Some(1024 * 1280 * 4));
+}
+
+#[test]
+fn hovering_a_title_bar_button_answers_a_waiting_frame_without_a_commit() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _win = decorated_focused(&mut w);
+    pointer_to(&comp, TITLE_AT.0, TITLE_AT.1);
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    assert!(c.capture(&cast, (1920, 1080)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    pointer_to(&comp, TITLE_AT.0 + 20, TITLE_AT.1);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "a move on the title changes nothing drawn");
+    pointer_to(&comp, CLOSE_AT.0, CLOSE_AT.1);
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "the close button is drawn hovered");
+    assert!(c.frame_events(&frame).ready);
+}
+
+#[test]
+fn a_reloaded_title_layout_answers_a_waiting_frame() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _win = decorated_focused(&mut w);
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    assert!(c.capture(&cast, (1920, 1080)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered with nothing new");
+    comp.write_config("compositor.json", r#"{"title_layout": ":close"}"#);
+    assert_eq!(ipc_request(&comp, "reload", json!({}))["errors"], json!([]));
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "the buttons moved: new content");
+    assert!(c.frame_events(&frame).ready);
 }
