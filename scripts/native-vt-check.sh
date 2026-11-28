@@ -21,9 +21,15 @@
 # 5. While it runs:
 #    - Ctrl+Alt+F1 / Ctrl+Alt+F2 go back to the X11 session, Ctrl+Alt+F3
 #      comes back here (the desktop must come back as it was).
-#    - The global hotkeys of the hub have Super added (as in run-native.sh:
-#      Ctrl+Shift+space is Ctrl+Shift+Super+space here); the window manager
+#    - Default mode only: the global hotkeys of the hub have Super added
+#      (Ctrl+Shift+space is Ctrl+Shift+Super+space here); the window manager
 #      keys are the Ctrl+Super ones printed at start.
+#      With --session (the stage 4 exit check) NOTHING is remapped: the
+#      real hotkeys and the real built-in keys (Alt+Tab, Alt+F4, Super+d...)
+#      are used, nothing else grabs keys on the VT. Start it with
+#          NATIVE_VT_TIMEOUT=2400 scripts/native-vt-check.sh --session
+#      (run scripts/build-release.sh first); it ends by itself after 40
+#      minutes.
 # 6. End it with Ctrl+Alt+BackSpace. The text login of VT3 comes back and
 #    the script prints the log folder again. Type `exit` to log out of VT3,
 #    then Ctrl+Alt+F1 or F2 back to the X11 session.
@@ -235,6 +241,26 @@ if [ "$SESSION_MODE" = 1 ]; then
     } | tee "$LOG_DIR/tables.txt"
     # The packaged session starts the hub WITHOUT --no-startup-apps: empty the
     # startup apps in the COPY so the owner's apps do not start on the VT.
+    # The portal config the session script may write (the first time) must
+    # land in a private directory, never through a symlink into the live one.
+    PORTAL_DIR="$PRIVATE_CONFIG_HOME/xdg-desktop-portal"
+    if [ -L "$PORTAL_DIR" ]; then
+        rm "$PORTAL_DIR"
+        if [ -d "$LIVE_CONFIG_HOME/xdg-desktop-portal" ]; then
+            cp -RL --preserve=mode,timestamps "$LIVE_CONFIG_HOME/xdg-desktop-portal" "$PORTAL_DIR" \
+                || _fail "native-vt-check: cannot copy $LIVE_CONFIG_HOME/xdg-desktop-portal"
+        else
+            mkdir "$PORTAL_DIR"
+        fi
+    elif [ ! -d "$PORTAL_DIR" ]; then
+        mkdir "$PORTAL_DIR"
+    fi
+    [ ! -L "$PORTAL_DIR" ] || _fail "native-vt-check: $PORTAL_DIR is still a symlink: the session script could write the live portal config"
+    echo "Portal config: private copy $PORTAL_DIR (not a symlink)"
+    # Every other entry of the copy is a symlink into the live config home (by
+    # design of _make_private_config, as in the default mode): the session
+    # script itself writes only the portal config above.
+    echo "Other entries of the private config: $(find "$PRIVATE_CONFIG_HOME" -maxdepth 1 -type l | wc -l) symlinks into the live config home (apps may write through them, as in the default mode)"
     DESKTOP_JSON="$PRIVATE_CONFIG_HOME/opusdm/desktop.json"
     if [ -f "$DESKTOP_JSON" ]; then
         jq '.startup_apps = []' "$DESKTOP_JSON" >"$DESKTOP_JSON.new" \
@@ -253,6 +279,11 @@ if [ "$SESSION_MODE" = 1 ]; then
         chmod +x "$STUB_DIR/$stub"
     done
     export PATH="$STUB_DIR${COMPOSITOR_FALLBACK_DIR:+:$COMPOSITOR_FALLBACK_DIR}:$PATH"
+    # The stubs must be what the session script finds, or the live user would be touched.
+    for stub in systemctl dbus-update-activation-environment pkill; do
+        [ "$(command -v "$stub")" = "$STUB_DIR/$stub" ] \
+            || _fail "native-vt-check: '$stub' resolves to '$(command -v "$stub")', not the stub $STUB_DIR/$stub: refusing to start"
+    done
     # The session script writes its log under XDG_STATE_HOME/opusdm.
     export XDG_STATE_HOME="$LOG_DIR"
     COMPOSITOR_LOG="$LOG_DIR/opusdm/compositor.log"
