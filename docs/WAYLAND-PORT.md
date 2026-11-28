@@ -358,8 +358,11 @@ closes the window. Load a keymap whose F-keys are `ONE_LEVEL` first
 ### Native session script and login entry
 
 `dist/opusdm-session-native` starts the session on a VT: it sets `PATH`, `XDG_SESSION_TYPE=wayland`
-and `XDG_CURRENT_DESKTOP=OpusDM`, unsets `GDK_BACKEND`, stops KDE's wallet
-daemons, makes the per-user portal config the first time, then runs
+and `XDG_CURRENT_DESKTOP=OpusDMNative:OpusDM` (the X11 and labwc / Wayfire
+sessions keep `OpusDM`), unsets `GDK_BACKEND`, stops KDE's wallet
+daemons, copies `config/opusdmnative-portals.conf` to
+`~/.config/xdg-desktop-portal/` the first time (never touching the user's
+`opusdm-portals.conf`), then runs
 `exec opusdm-compositor --drm --startup "<script> --hub"` with its output in
 `~/.local/state/opusdm/compositor.log` (the previous run's is kept as
 `compositor.log.1`). `OPUSDM_DEBUG=1`, or an empty file
@@ -368,8 +371,10 @@ the compositor's debug log.
 
 `--hub` is the startup command, run inside the compositor (so
 `WAYLAND_DISPLAY`, `DISPLAY` and `OPUSDM_COMPOSITOR_SOCKET` are set): it hands
-`WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE` to D-Bus and
-systemd, restarts the portals, then becomes `opusdm-hub`. `DISPLAY` is not
+`WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE OPUSDM_COMPOSITOR_SOCKET`
+to D-Bus and systemd, restarts the portals (`xdg-desktop-portal-gtk`,
+`xdg-desktop-portal-wlr`, `xdg-desktop-portal`; a unit that is not installed
+is only logged), then becomes `opusdm-hub`. `DISPLAY` is not
 set when Xwayland is missing: that is logged and the hub starts anyway.
 `dist/opusdm-native.desktop` is the login entry (`Name=OpusDM (native)`,
 `DesktopNames=OpusDM`, `Exec=@PREFIX@/opusdm-session-native`).
@@ -398,3 +403,39 @@ without the redirect: it never ends in a black screen before the `exec`.
 - Without a package: `dist/install.sh` installs the native session script and
   entry too, but only when `bin/opusdm-compositor` is in its dist (it always is
   with `build-release.sh`); the other sessions are installed as before.
+
+### Screen sharing in the native session (portal-wlr)
+
+Only the native session shares the screen. `XDG_CURRENT_DESKTOP` is
+`OpusDMNative:OpusDM`: `xdg-desktop-portal` tries the names in order, so it
+finds `~/.config/xdg-desktop-portal/opusdmnative-portals.conf` (the content of
+`opusdm-portals.conf` plus `org.freedesktop.impl.portal.ScreenCast=wlr`) before
+`opusdm-portals.conf`, and `xdg-desktop-portal-wlr` reads
+`/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`:
+
+    [screencast]
+    chooser_type=dmenu
+    chooser_cmd=<prefix>/bin/opusdm-share-chooser
+    max_fps=30
+
+portal-wlr runs the chooser at `SelectSources` and writes one line per source on
+its stdin (`Monitor: <name> <description>`, `Window: <title> (<identifier>)`);
+`opusdm-share-chooser` prints the chosen line and exits 0 (empty stdout means
+cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
+(no code, script or `.desktop` file compares `XDG_CURRENT_DESKTOP` with exactly
+`OpusDM`).
+
+- `dist/config/opusdmnative-portals.conf` and
+  `dist/config/xdg-desktop-portal-wlr-opusdm.conf` come from the repo root.
+  `dist/install.sh` writes the portal-wlr file (`@PREFIX@` replaced) only when
+  `bin/opusdm-compositor` is in the dist; the `opusdm-compositor` .deb ships it
+  in `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`, the portals file in
+  `/opt/opusdm/config/`, and `Recommends: xdg-desktop-portal-wlr`. The `opusdm`
+  package only gains `opusdm-share-chooser`.
+- `XDPW_PERSIST_MODE` is never set by OpusDM.
+- portal-wlr 0.8.4 needs the compositor's `zwp_linux_dmabuf_v1` global
+  (`wlr-screencopy` is only used together with it). The nested backend offers it
+  only on a hardware EGL device: inside a software-rendered host (Xvfb) it is
+  missing and portal-wlr stops with "Compositor supports neither
+  ext_image_copy_capture or wlr_screencopy". A sandbox for screen sharing needs
+  a host with a render node (for example a headless labwc).

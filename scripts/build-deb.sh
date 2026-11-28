@@ -14,8 +14,9 @@
 #   /usr/share/{themes,applications,icons}, the three session entries and a
 #   /usr/bin/opusdm-* link for every command.
 # A second package, opusdm-compositor, carries the native session: the
-# opusdm-compositor binary, opusdm-session-native and the "OpusDM (native)"
-# login entry. It depends on opusdm (same version); opusdm only recommends it.
+# opusdm-compositor binary, opusdm-session-native, the "OpusDM (native)"
+# login entry and the screen sharing portal files. It depends on opusdm (same
+# version); opusdm only recommends it.
 # Shared library dependencies are computed with dpkg-shlibdeps, so they match
 # the Ubuntu release the package is built on.
 #
@@ -71,6 +72,8 @@ for f in "$ROOT$PREFIX"/bin/opusdm-*; do
     if file -b "$f" 2>/dev/null | grep -q '^ELF'; then strip --strip-unneeded "$f"; fi
 done
 cp -r "$DIST/config" "$DIST/themes" "$ROOT$PREFIX/"
+# The native session's portal files ship in the opusdm-compositor package
+rm -f "$ROOT$PREFIX/config/opusdmnative-portals.conf" "$ROOT$PREFIX/config/xdg-desktop-portal-wlr-opusdm.conf"
 install -m 755 "$DIST/opusdm-session" "$DIST/opusdm-session-wayland" "$ROOT$PREFIX/"
 # Every command is linked into /usr/bin so it is on the PATH of any session
 # (the hub finds opusdm-lister through current_exe, which resolves the link)
@@ -156,11 +159,17 @@ CROOT="$OUT_DIR/$CNAME"
 
 echo "Staging $CNAME"
 rm -rf "$CROOT"
-mkdir -p "$CROOT/DEBIAN" "$CROOT$PREFIX/bin" "$CROOT/usr/share/wayland-sessions"
+mkdir -p "$CROOT/DEBIAN" "$CROOT$PREFIX/bin" "$CROOT$PREFIX/config" "$CROOT/usr/share/wayland-sessions" \
+    "$CROOT/etc/xdg/xdg-desktop-portal-wlr"
 install -m 755 "$DIST/bin/opusdm-compositor" "$CROOT$PREFIX/bin/opusdm-compositor"
 strip --strip-unneeded "$CROOT$PREFIX/bin/opusdm-compositor"
 install -m 755 "$DIST/opusdm-session-native" "$CROOT$PREFIX/opusdm-session-native"
 sed "s|@PREFIX@|$PREFIX|" "$DIST/opusdm-native.desktop" > "$CROOT/usr/share/wayland-sessions/opusdm-native.desktop"
+# Screen sharing: the native session's portals file (copied to the user's
+# config the first time, see opusdm-session-native) and the portal-wlr settings
+# named after XDG_CURRENT_DESKTOP (chooser_cmd points at the opusdm package)
+install -m 644 "$DIST/config/opusdmnative-portals.conf" "$CROOT$PREFIX/config/opusdmnative-portals.conf"
+sed "s|@PREFIX@|$PREFIX|" "$DIST/config/xdg-desktop-portal-wlr-opusdm.conf" > "$CROOT/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative"
 
 # Shared library dependencies of the compositor binary only (the scratch
 # debian/control of the opusdm package above is reused)
@@ -179,12 +188,13 @@ Architecture: $ARCH
 Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
 Installed-Size: $CINSTALLED_SIZE
 Depends: $CSHLIBS, opusdm (= $VERSION)
-Recommends: xwayland
+Recommends: xwayland, xdg-desktop-portal-wlr
 Homepage: https://github.com/fsoft72/opusdm
 Description: OpusDM native Wayland compositor and session
  The compositor of the OpusDM desktop (DRM/KMS, libinput, XWayland) and the
- session "OpusDM (native)" for the login manager. It needs the opusdm
- package, which provides the desktop itself.
+ session "OpusDM (native)" for the login manager, with the portal settings
+ for screen sharing (xdg-desktop-portal-wlr). It needs the opusdm package,
+ which provides the desktop itself.
 CONTROL
 
 dpkg-deb --root-owner-group --build "$CROOT" "$OUT_DIR/$CNAME.deb"

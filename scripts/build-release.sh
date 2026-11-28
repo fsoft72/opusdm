@@ -5,10 +5,12 @@
 #   bin/      opusdm-hub, opusdm-lister, opusdm-settings, opusdm-dock, opusdm-run,
 #             opusdm-shot, opusdm-terminal, opusdm-player, opusdm-viewer, opusdm-input-config, opusdm-screen, opusdm-apps-editor,
 #             opusdm-network-manager, opusdm-printer-manager, opusdm-bluetooth-manager, opusdm-polkit, opusdm-notify, opusdm-keyring-watch,
-#             opusdm-applets, opusdm-applet-browser, opusdm-compositor
+#             opusdm-applets, opusdm-applet-browser, opusdm-share-chooser,
+#             opusdm-compositor
 #             (the hub finds opusdm-lister next to itself, keep them together)
 #   config/   openbox-rc.xml, picom.conf, labwc-rc.xml, wayfire.ini,
-#             opusdm-portals.conf
+#             opusdm-portals.conf, opusdmnative-portals.conf,
+#             xdg-desktop-portal-wlr-opusdm.conf (native session screen sharing)
 #   themes/   <slug>.zip theme packages
 #   share/    themes/OpusDMTheme, the Openbox window theme (installed in /usr/share/themes)
 #   opusdm-session            X11 session script (Openbox + picom + opusdm-hub)
@@ -28,7 +30,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 DIST="$REPO_ROOT/dist"
-BINARIES="opusdm-hub opusdm-lister opusdm-settings opusdm-dock opusdm-run opusdm-shot opusdm-terminal opusdm-player opusdm-viewer opusdm-input-config opusdm-screen opusdm-apps-editor opusdm-network-manager opusdm-printer-manager opusdm-bluetooth-manager opusdm-polkit opusdm-notify opusdm-keyring-watch opusdm-applets opusdm-applet-browser"
+BINARIES="opusdm-hub opusdm-lister opusdm-settings opusdm-dock opusdm-run opusdm-shot opusdm-terminal opusdm-player opusdm-viewer opusdm-input-config opusdm-screen opusdm-apps-editor opusdm-network-manager opusdm-printer-manager opusdm-bluetooth-manager opusdm-polkit opusdm-notify opusdm-keyring-watch opusdm-applets opusdm-applet-browser opusdm-share-chooser"
 
 cd "$REPO_ROOT"
 
@@ -112,6 +114,10 @@ AppletBrowser|opusdm-applet-browser|OpusDM Applets|Browse and add panel applets|
 APPS
 
 cp "$REPO_ROOT/openbox-rc.xml" "$REPO_ROOT/picom.conf" "$REPO_ROOT/labwc-rc.xml" "$REPO_ROOT/wayfire.ini" "$REPO_ROOT/opusdm-portals.conf" "$DIST/config/"
+# Native session only: the portals file with the wlr screen sharing backend and
+# the portal-wlr settings template (install.sh and the opusdm-compositor package
+# put the template in /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative)
+cp "$REPO_ROOT/opusdmnative-portals.conf" "$REPO_ROOT/xdg-desktop-portal-wlr-opusdm.conf" "$DIST/config/"
 cp "$REPO_ROOT"/target/themes/*.zip "$DIST/themes/"
 # Openbox theme (OpusDMTheme): install.sh puts it in /usr/share/themes so root sees it too
 cp -r "$REPO_ROOT/assets/openbox-share/." "$DIST/share/"
@@ -277,13 +283,15 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # OPUSDM_COMPOSITOR_SOCKET are already in the environment. Hand the
 # environment over to D-Bus and systemd (the portal backends could not open a
 # display otherwise and every GTK app, the hub too, would wait 25 s for the
-# Settings portal), restart portals left from an earlier session so they pick
-# it up, then become the hub.
+# Settings portal; the screen sharing chooser needs the compositor socket),
+# restart portals left from an earlier session so they pick it up (the wlr one
+# too: it must see this session's WAYLAND_DISPLAY and XDG_CURRENT_DESKTOP),
+# then become the hub.
 if [ "${1:-}" = "--hub" ]; then
     [ -n "${DISPLAY:-}" ] || echo "opusdm-session-native: DISPLAY is not set (no XWayland): X11 apps will not start" >&2
-    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE OPUSDM_COMPOSITOR_SOCKET \
         || echo "opusdm-session-native: cannot update the D-Bus activation environment" >&2
-    systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service \
+    systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal-wlr.service xdg-desktop-portal.service \
         || echo "opusdm-session-native: cannot restart the portals" >&2
     exec "$HERE/bin/opusdm-hub"
 fi
@@ -301,16 +309,19 @@ pkill -u "$(id -u)" -x 'ksecretd|kwalletd5|kwalletd6' || true
 # Hotkeys such as exec:opusdm-run find the OpusDM binaries by name.
 export PATH="$HERE/bin:$PATH"
 export XDG_SESSION_TYPE=wayland
-export XDG_CURRENT_DESKTOP=OpusDM
+# OpusDMNative first: xdg-desktop-portal picks opusdmnative-portals.conf (wlr
+# screen sharing) and xdg-desktop-portal-wlr reads its OpusDMNative settings;
+# everything that matches OpusDM still matches.
+export XDG_CURRENT_DESKTOP=OpusDMNative:OpusDM
 # GTK must not be pushed onto XWayland by a leftover setting.
 unset GDK_BACKEND
 
-# The portal backends of the OpusDM desktop (GTK), made the first time and
-# then left to the user.
-PORTALS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/opusdm-portals.conf"
+# The portal backends of the native session (GTK, wlr for screen sharing), made
+# the first time and then left to the user. opusdm-portals.conf is not touched.
+PORTALS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/opusdmnative-portals.conf"
 if [ ! -f "$PORTALS_CONF" ]; then
     mkdir -p "$(dirname "$PORTALS_CONF")"
-    cp "$HERE/config/opusdm-portals.conf" "$PORTALS_CONF"
+    cp "$HERE/config/opusdmnative-portals.conf" "$PORTALS_CONF"
 fi
 
 # The compositor's output goes to its own log (the previous run's is kept as
@@ -455,6 +466,11 @@ if [ -x "$HERE/bin/opusdm-compositor" ] && [ -f "$HERE/opusdm-session-native" ];
     $SUDO mkdir -p /usr/share/wayland-sessions
     sed "s|@PREFIX@|$PREFIX|" "$HERE/opusdm-native.desktop" | $SUDO tee /usr/share/wayland-sessions/opusdm-native.desktop >/dev/null
     echo "Session \"OpusDM (native)\": /usr/share/wayland-sessions/opusdm-native.desktop"
+    # portal-wlr settings for the native session (screen sharing), named after
+    # XDG_CURRENT_DESKTOP
+    $SUDO mkdir -p /etc/xdg/xdg-desktop-portal-wlr
+    sed "s|@PREFIX@|$PREFIX|" "$HERE/config/xdg-desktop-portal-wlr-opusdm.conf" | $SUDO tee /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative >/dev/null
+    command -v xdg-desktop-portal-wlr >/dev/null 2>&1 || [ -x /usr/libexec/xdg-desktop-portal-wlr ] || echo "install: warning: xdg-desktop-portal-wlr is not installed, screen sharing in the native session needs it (package: xdg-desktop-portal-wlr)" >&2
 fi
 echo "Folders open in OpusDM by default: opusdm-hub sets opusdm-lister.desktop for inode/directory at every start"
 INSTALL
