@@ -172,32 +172,67 @@ fn set_headers(state: &Rc<State>) {
     });
 }
 
-/// Indexes of the offers that match the typed filter.
-fn visible(state: &State) -> Vec<usize> {
-    let text = state.input.text();
-    (0..state.offers.len()).filter(|&i| lines::matches(&state.offers[i], &text)).collect()
+/// Indexes of the `offers` that match the filter `text`.
+fn visible_indexes(offers: &[Offer], text: &str) -> Vec<usize> {
+    offers.iter().enumerate().filter(|(_, o)| lines::matches(o, text)).map(|(i, _)| i).collect()
 }
 
-/// Select the first offer that matches the filter.
+/// The offer to select after the filter changed: the first visible one, none
+/// when the filter matches nothing (nothing may stay selected then).
+fn first_choosable(shown: &[usize]) -> Option<usize> {
+    shown.first().copied()
+}
+
+/// The offer `step` places from `current` among the `shown` ones, staying
+/// inside; the first (or last) when `current` is not shown. `None` when
+/// nothing is shown.
+fn step_target(shown: &[usize], current: Option<usize>, step: i32) -> Option<usize> {
+    if shown.is_empty() { return None; }
+    let position = current.and_then(|c| shown.iter().position(|&i| i == c)).map(|p| p as i64);
+    let next = (position.unwrap_or(-1) + i64::from(step)).clamp(0, shown.len() as i64 - 1);
+    shown.get(usize::try_from(next).ok()?).copied()
+}
+
+/// Whether offer `index` may be chosen: it must be one of the `shown` ones.
+fn may_choose(shown: &[usize], index: usize) -> bool {
+    shown.contains(&index)
+}
+
+/// Indexes of the offers that match the typed filter.
+fn visible(state: &State) -> Vec<usize> {
+    visible_indexes(&state.offers, &state.input.text())
+}
+
+/// Select the first offer that matches the filter; with no match nothing
+/// stays selected (GtkListBox keeps a filtered-out row selected otherwise).
 fn select_first_match(state: &State) {
-    if let Some(row) = visible(state).first().and_then(|&i| state.list.row_at_index(i as i32)) {
-        state.list.select_row(Some(&row));
+    let Some(index) = first_choosable(&visible(state)) else {
+        state.list.unselect_all();
+        return;
+    };
+    match state.list.row_at_index(index as i32) {
+        Some(row) => state.list.select_row(Some(&row)),
+        None => opusdm_ipc::err_log!(crate::LOG_TAG, "no list row for offer {index}"),
     }
 }
 
 /// Move the selection by `step` among the visible rows, staying inside.
 fn move_selection(state: &State, step: i32) {
-    let shown = visible(state);
-    if shown.is_empty() { return; }
-    let current = state.list.selected_row().and_then(|r| shown.iter().position(|&i| i as i32 == r.index())).map(|p| p as i32).unwrap_or(-1);
-    let next = (current + step).clamp(0, shown.len() as i32 - 1) as usize;
-    if let Some(row) = state.list.row_at_index(shown[next] as i32) {
-        state.list.select_row(Some(&row));
+    let current = state.list.selected_row().and_then(|r| usize::try_from(r.index()).ok());
+    let Some(target) = step_target(&visible(state), current, step) else { return };
+    match state.list.row_at_index(target as i32) {
+        Some(row) => state.list.select_row(Some(&row)),
+        None => opusdm_ipc::err_log!(crate::LOG_TAG, "no list row for offer {target}"),
     }
 }
 
-/// Choose row `index`: store its line and close the window.
+/// Choose row `index`: store its line and close the window. A hidden or
+/// unknown row is refused (logged).
 fn choose(state: &State, index: usize) {
+    if !may_choose(&visible(state), index) {
+        opusdm_ipc::err_log!(crate::LOG_TAG, "offer {index} is not in the filtered list: choice refused");
+        return;
+    }
     let Some(offer) = state.offers.get(index) else {
         opusdm_ipc::err_log!(crate::LOG_TAG, "row {index} has no offer, ignored");
         return;
@@ -278,5 +313,41 @@ mod tests {
         let enrichment = Enrichment { outputs: None, windows: Some(Vec::new()) };
         let (_, name, detail) = describe(&offers[0], Some(&enrichment));
         assert_eq!((name.as_str(), detail.as_str()), ("foot", ""));
+    }
+
+    fn two_offers() -> Vec<Offer> {
+        lines::parse_offers("Monitor: M1 x\nWindow: foot (a)\n").0
+    }
+
+    #[test]
+    fn a_filter_that_matches_nothing_leaves_no_choosable_row() {
+        let shown = visible_indexes(&two_offers(), "zzz");
+        assert!(shown.is_empty());
+        assert_eq!(first_choosable(&shown), None);
+        assert_eq!(step_target(&shown, Some(0), 1), None);
+    }
+
+    #[test]
+    fn a_matching_filter_selects_the_first_visible_offer() {
+        let shown = visible_indexes(&two_offers(), "foot");
+        assert_eq!(shown, vec![1]);
+        assert_eq!(first_choosable(&shown), Some(1));
+    }
+
+    #[test]
+    fn a_hidden_offer_cannot_be_chosen() {
+        let shown = visible_indexes(&two_offers(), "foot");
+        assert!(may_choose(&shown, 1));
+        assert!(!may_choose(&shown, 0));
+        assert!(!may_choose(&shown, 9));
+    }
+
+    #[test]
+    fn stepping_stays_inside_the_visible_offers() {
+        let shown = [0, 2, 3];
+        assert_eq!(step_target(&shown, Some(0), 1), Some(2));
+        assert_eq!(step_target(&shown, Some(3), 1), Some(3));
+        assert_eq!(step_target(&shown, Some(0), -1), Some(0));
+        assert_eq!(step_target(&shown, Some(1), 1), Some(0));
     }
 }

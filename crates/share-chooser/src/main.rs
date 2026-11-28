@@ -11,7 +11,7 @@ mod ui;
 use gtk4 as gtk;
 use gtk::gio;
 use gtk::prelude::*;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::ExitCode;
 
 /// Tag of every log line of this program.
@@ -81,7 +81,12 @@ fn main() -> ExitCode {
     let line = chosen.borrow_mut().take();
     match line {
         Some(line) => {
-            println!("{line}");
+            // Not println!: it panics on a closed stdout.
+            let mut out = std::io::stdout().lock();
+            if let Err(e) = writeln!(out, "{line}").and_then(|_| out.flush()) {
+                opusdm_ipc::err_log!(LOG_TAG, "cannot write the chosen line to stdout: {e}");
+                return ExitCode::from(1);
+            }
             opusdm_ipc::debug_log!(LOG_TAG, "chosen: {line}");
             ExitCode::SUCCESS
         }
