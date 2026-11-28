@@ -25,7 +25,10 @@
 //! `ForeignToplevelList::open` keeps a weak copy of every handle given out,
 //! so a window that left the table (destroyed, unmapped in X, gone with
 //! Xwayland or dropped by `refresh`) has its handle closed by the sync that
-//! follows its removal, without a close call at every removal site. A client that destroys its handle object first
+//! follows its removal, without a close call at every removal site. Both
+//! closing paths stop the image capture sessions of the window
+//! (`stop_image_captures_of_window`): a capture names a window through its
+//! handle, so a closed handle ends it. A client that destroys its handle object first
 //! only drops its own resource (Smithay `destroyed`); the window keeps its
 //! handle for the other clients. A client that dies has its objects
 //! destroyed by wayland-server the same way.
@@ -85,8 +88,7 @@ impl State {
 
     /// The window whose open ext-foreign-toplevel handle has `identifier`;
     /// `None` when no listed window has it (closed, or never given out).
-    /// The image capture of a toplevel (stage 5 Task 6) finds its window here.
-    #[expect(dead_code, reason = "its caller, the toplevel image capture source, comes in stage 5 Task 6")]
+    /// The image capture of a toplevel finds its window here.
     pub fn window_of_foreign_id(&self, identifier: &str) -> Option<WindowId> {
         self.windows.values().find(|info| _open_identifier(info).as_deref() == Some(identifier)).map(|info| info.id)
     }
@@ -131,6 +133,8 @@ impl State {
             let Some(handle) = info.foreign.take() else { return };
             self.foreign_toplevel_list.state.remove_toplevel(&handle);
             opusdm_ipc::debug_log!(LOG_TAG, "foreign toplevel list: window {} not listed, handle {} closed", id.0, handle.identifier());
+            // The window a capture of this handle named is gone for its client.
+            self.stop_image_captures_of_window(id, &format!("window {} is no longer listed (handle {} closed)", id.0, handle.identifier()));
             return;
         }
         match info.foreign.as_ref().filter(|h| !h.is_closed()) {
@@ -157,6 +161,7 @@ impl State {
             // Drop (Smithay) closed it. Traced, never silent.
             let Some(handle) = weak.upgrade() else {
                 opusdm_ipc::debug_log!(LOG_TAG, "foreign toplevel list: handle of window {} dropped with its window, forgotten", id.0);
+                self._stop_captures_of_gone_window(id, "handle dropped");
                 continue;
             };
             // Closed by `_foreign_list_window` (the window is no longer listed): already traced there.
@@ -167,8 +172,19 @@ impl State {
             }
             opusdm_ipc::debug_log!(LOG_TAG, "foreign toplevel list: window {} left the table, handle {} closed", id.0, handle.identifier());
             self.foreign_toplevel_list.state.remove_toplevel(&handle);
+            self._stop_captures_of_gone_window(id, &format!("handle {} closed", handle.identifier()));
         }
         self.foreign_toplevel_list.open = kept;
+    }
+
+    /// Stops the image capture sessions of the window `id` when it is no
+    /// longer in the table (`what` happened to its handle). A window still
+    /// in the table keeps them: its sessions were made from the handle it
+    /// holds now (an xdg window mapped again keeps its id; the sessions of
+    /// its old handle stopped when that handle closed).
+    fn _stop_captures_of_gone_window(&mut self, id: WindowId, what: &str) {
+        if self.windows.values().any(|info| info.id == id) { return; }
+        self.stop_image_captures_of_window(id, &format!("window {} is gone ({what})", id.0));
     }
 }
 

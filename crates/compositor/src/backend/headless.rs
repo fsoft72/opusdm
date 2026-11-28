@@ -1,7 +1,7 @@
 //! Headless backend: no window and no rendering, used by the integration tests.
-//! Screen captures (wlr-screencopy, ext-image-copy-capture) get a fixed
-//! pixel, `HEADLESS_CAPTURE_PIXEL` (no pointer is drawn: `paint_cursors`
-//! changes only when a frame is answered).
+//! Screen captures (wlr-screencopy, ext-image-copy-capture of an output or
+//! a window, at its size) get a fixed pixel, `HEADLESS_CAPTURE_PIXEL` (no
+//! pointer is drawn: `paint_cursors` changes only when a frame is answered).
 //! It has one output of `--size` at the origin, or the outputs of
 //! `--outputs` (named `HEADLESS-1`, `HEADLESS-2`, ... in that order, the
 //! first one primary); `debug/outputs` adds and removes outputs at run time.
@@ -153,7 +153,8 @@ fn _tick(data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
 
 /// Answers every pending screen capture of a headless output with
 /// `HEADLESS_CAPTURE_PIXEL` (a capture of an output that is gone fails),
-/// then the ext-image-copy-capture frames the same way (whole output).
+/// then the ext-image-copy-capture frames the same way (whole output, or
+/// the frame size of a window).
 fn _service_captures(state: &mut State) {
     for capture in state.take_pending_captures() {
         let pixels = if state.outputs.contains(&capture.output) {
@@ -170,7 +171,7 @@ fn _service_captures(state: &mut State) {
                 _capture_pixels(Rect { x: 0, y: 0, w: area.w, h: area.h })
             }
             CaptureSource::Output(output) => Err(format!("output {} is not a headless output", output.name())),
-            CaptureSource::Toplevel(id) => Err(format!("window {}: toplevel captures are not drawn by this backend", id.0)),
+            CaptureSource::Toplevel(_) => state.image_capture_source_size(&capture.source).and_then(|(w, h)| _capture_pixels(Rect { x: 0, y: 0, w, h })),
         };
         state.complete_image_capture(capture, pixels);
     }

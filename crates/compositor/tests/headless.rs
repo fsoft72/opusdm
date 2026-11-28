@@ -5143,11 +5143,17 @@ mod image_capture_client {
 
     use wayland_client::{
         backend::ObjectId,
+        event_created_child,
         globals::{registry_queue_init, GlobalListContents},
         protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
         Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     };
+    use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+        ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+        ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+    };
     use wayland_protocols::ext::image_capture_source::v1::client::{
+        ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
         ext_image_capture_source_v1::ExtImageCaptureSourceV1,
         ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
     };
@@ -5219,6 +5225,9 @@ mod image_capture_client {
         pub sessions: HashMap<ObjectId, SessionEvents>,
         pub frames: HashMap<ObjectId, FrameEvents>,
         pub screencopies: HashMap<ObjectId, ScreencopyEvents>,
+        /// Every ext-foreign-toplevel handle received: the handle, its
+        /// identifier and whether `closed` came.
+        pub handles: Vec<(ExtForeignToplevelHandleV1, String, bool)>,
     }
 
     /// A shm buffer of the test: the file, the pool and the buffer.
@@ -5261,6 +5270,10 @@ mod image_capture_client {
         pub sources: ExtOutputImageCaptureSourceManagerV1,
         pub manager: ExtImageCopyCaptureManagerV1,
         screencopy: ZwlrScreencopyManagerV1,
+        /// The toplevel source manager (`None` when the compositor has none).
+        toplevel_sources: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+        /// The ext-foreign-toplevel list, for the handles of the toplevel sources.
+        _list: Option<ExtForeignToplevelListV1>,
         pub app: CaptureApp,
     }
 
@@ -5282,7 +5295,10 @@ mod image_capture_client {
             let sources = globals.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ()).expect("ext_output_image_capture_source_manager_v1");
             let manager = globals.bind::<ExtImageCopyCaptureManagerV1, _, _>(&qh, 1..=1, ()).expect("ext_image_copy_capture_manager_v1");
             let screencopy = globals.bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 3..=3, ()).expect("zwlr_screencopy_manager_v1");
-            let mut client = CaptureClient { conn, queue, qh, outputs, shm, sources, manager, screencopy, app: CaptureApp::default() };
+            let toplevel_sources = globals.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ()).ok();
+            let list = globals.bind::<ExtForeignToplevelListV1, _, _>(&qh, 1..=1, ()).ok();
+            let mut client =
+                CaptureClient { conn, queue, qh, outputs, shm, sources, manager, screencopy, toplevel_sources, _list: list, app: CaptureApp::default() };
             client.roundtrip();
             client
         }
@@ -5314,6 +5330,46 @@ mod image_capture_client {
             let ok = self.wait_until(Duration::from_secs(3), |app| app.sessions.get(&id).is_some_and(|s| s.done > 0 || s.stopped));
             assert!(ok, "the session got neither done nor stopped");
             Session { session, _source: source }
+        }
+
+        /// The version of the toplevel source manager the client bound (0: none).
+        pub fn toplevel_sources_version(&self) -> u32 {
+            self.toplevel_sources.as_ref().map_or(0, Proxy::version)
+        }
+
+        /// A session (no options) on the toplevel whose ext-foreign-toplevel
+        /// handle has `identifier` (waited for, closed or not); waits for its
+        /// first `done` or `stopped`.
+        pub fn toplevel_session(&mut self, identifier: &str) -> Session {
+            let wanted = identifier.to_string();
+            let known = self.wait_until(Duration::from_secs(3), |app| app.handles.iter().any(|(_, id, _)| *id == wanted));
+            assert!(known, "no ext-foreign-toplevel handle {identifier}");
+            let handle = self.app.handles.iter().find(|(_, id, _)| *id == wanted).map(|(h, _, _)| h.clone()).expect("handle");
+            let manager = self.toplevel_sources.as_ref().expect("ext_foreign_toplevel_image_capture_source_manager_v1");
+            let source = manager.create_source(&handle, &self.qh, ());
+            let session = self.manager.create_session(&source, ext_image_copy_capture_manager_v1::Options::empty(), &self.qh, ());
+            self.app.sessions.insert(session.id(), SessionEvents::default());
+            let id = session.id();
+            let ok = self.wait_until(Duration::from_secs(3), |app| app.sessions.get(&id).is_some_and(|s| s.done > 0 || s.stopped));
+            assert!(ok, "the toplevel session got neither done nor stopped");
+            Session { session, _source: source }
+        }
+
+        /// True once `closed` came on the handle with `identifier`.
+        pub fn handle_closed(&self, identifier: &str) -> bool {
+            self.app.handles.iter().any(|(_, id, closed)| id == identifier && *closed)
+        }
+
+        /// Waits at most `timeout` for `stopped` on `session`. True when it came.
+        pub fn wait_stopped(&mut self, session: &Session, timeout: Duration) -> bool {
+            let id = session.session.id();
+            self.wait_until(timeout, |app| app.sessions.get(&id).is_some_and(|s| s.stopped))
+        }
+
+        /// Waits at most `timeout` until `session` got `count` `done` events.
+        pub fn wait_done(&mut self, session: &Session, count: u32, timeout: Duration) -> bool {
+            let id = session.session.id();
+            self.wait_until(timeout, |app| app.sessions.get(&id).is_some_and(|s| s.done >= count))
         }
 
         /// A session on the output `name` with the raw option bits `bits`
@@ -5472,6 +5528,44 @@ mod image_capture_client {
     impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for CaptureApp {
         /// No events.
         fn event(_: &mut Self, _: &ExtOutputImageCaptureSourceManagerV1, _: <ExtOutputImageCaptureSourceManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for CaptureApp {
+        /// No events.
+        fn event(
+            _: &mut Self,
+            _: &ExtForeignToplevelImageCaptureSourceManagerV1,
+            _: <ExtForeignToplevelImageCaptureSourceManagerV1 as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ExtForeignToplevelListV1, ()> for CaptureApp {
+        /// Records every new handle; `finished` needs nothing.
+        fn event(app: &mut Self, _: &ExtForeignToplevelListV1, event: ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+                app.handles.push((toplevel, String::new(), false));
+            }
+        }
+
+        event_created_child!(CaptureApp, ExtForeignToplevelListV1, [
+            ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+        ]);
+    }
+
+    impl Dispatch<ExtForeignToplevelHandleV1, ()> for CaptureApp {
+        /// Records the identifier and the `closed` of a handle.
+        fn event(app: &mut Self, handle: &ExtForeignToplevelHandleV1, event: ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            let Some(entry) = app.handles.iter_mut().find(|(h, _, _)| h == handle) else { panic!("event for an unknown handle") };
+            match event {
+                ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => entry.1 = identifier,
+                ext_foreign_toplevel_handle_v1::Event::Closed => entry.2 = true,
+                _ => {}
+            }
+        }
     }
 
     impl Dispatch<ExtImageCaptureSourceV1, ()> for CaptureApp {
@@ -5902,4 +5996,235 @@ fn a_reloaded_title_layout_answers_a_waiting_frame() {
     assert_eq!(ipc_request(&comp, "reload", json!({}))["errors"], json!([]));
     assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "the buttons moved: new content");
     assert!(c.frame_events(&frame).ready);
+}
+
+// Window sharing (stage 5 Task 6): a toplevel source made from an
+// ext-foreign-toplevel handle captures that window at its frame size.
+
+/// The `foreign_id` of the window titled `title` (`windows/list`).
+fn foreign_id_titled(comp: &Compositor, title: &str) -> String {
+    let listed = wait_listed(comp, title);
+    let id = listed["foreign_id"].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty(), "no foreign_id: {listed}");
+    id
+}
+
+/// The IPC id of the window titled `title` (`windows/list`).
+fn window_id_titled(comp: &Compositor, title: &str) -> u64 {
+    let listed = wait_listed(comp, title);
+    listed["id"].as_u64().unwrap_or_else(|| panic!("no id: {listed}"))
+}
+
+#[test]
+fn a_toplevel_image_copy_session_announces_the_window_frame_size() {
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _plain = map_titled(&mut w, "plain");
+    let framed = map_decorated(&mut w);
+    framed.xdg().set_title("framed".into());
+    framed.wl_surface().commit();
+    w.roundtrip();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    assert_eq!(c.toplevel_sources_version(), 1, "ext_foreign_toplevel_image_capture_source_manager_v1 version 1");
+    let plain = c.toplevel_session(&foreign_id_titled(&comp, "plain"));
+    let events = c.session_events(&plain);
+    assert_eq!(events.sizes, vec![(400, 300)], "{events:?}");
+    let mut formats = events.shm_formats.clone();
+    formats.sort_unstable();
+    assert_eq!(formats, vec![ARGB8888, XRGB8888], "{events:?}");
+    assert_eq!((events.done, events.dmabuf, events.stopped), (1, 0, false), "{events:?}");
+    let framed = c.toplevel_session(&foreign_id_titled(&comp, "framed"));
+    assert_eq!(c.session_events(&framed).sizes, vec![(408, 332)], "the frame with its title bar and border");
+}
+
+#[test]
+fn a_toplevel_image_copy_frame_is_ready_with_the_headless_fill() {
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _win = map_titled(&mut w, "shared");
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "shared"));
+    let (events, bytes) = c.capture(&cast, (400, 300));
+    assert!(events.ready && events.failed.is_none(), "{events:?}");
+    assert_eq!(events.transform, Some(0), "{events:?}");
+    assert_eq!(events.damage, vec![(0, 0, 400, 300)], "{events:?}");
+    assert!(events.presented, "{events:?}");
+    let bytes = bytes.expect("bytes on ready");
+    assert_eq!(bytes.len(), 400 * 300 * 4);
+    assert_eq!(bytes[..4], HEADLESS_CAPTURE_PIXEL);
+    assert_eq!(bytes[bytes.len() - 4..], HEADLESS_CAPTURE_PIXEL);
+}
+
+#[test]
+fn a_window_resized_by_its_client_announces_new_constraints_and_fails_an_old_buffer() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let win = map_titled(&mut w, "resized");
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "resized"));
+    assert!(c.capture(&cast, (400, 300)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (400, 300), Format::Xrgb8888);
+    let reply = ipc_request(&comp, "window/set-geometry", json!({"id": 1, "x": 100, "y": 100, "width": 500, "height": 350}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(w.wait_configure(&win, (500, 350), Duration::from_secs(2)));
+    w.roundtrip();
+    let announced = c.wait_done(&cast, 2, ANSWER_TIMEOUT);
+    let events = c.session_events(&cast);
+    assert!(announced, "a second done: {events:?}");
+    assert_eq!(events.sizes, vec![(400, 300), (500, 350)], "{events:?}");
+    assert!(!events.stopped, "the stream goes on: {events:?}");
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
+    assert_eq!(c.frame_events(&frame).failed, Some(FAILED_BUFFER_CONSTRAINTS), "the old size no longer fits");
+    c.destroy_frame(frame);
+    let (events, bytes) = c.capture(&cast, (500, 350));
+    assert!(events.ready, "{events:?}");
+    assert_eq!(bytes.map(|b| b.len()), Some(500 * 350 * 4));
+    c.roundtrip(); // no protocol error
+}
+
+#[test]
+fn a_minimized_window_is_still_captured() {
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _win = map_titled(&mut w, "minimized");
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let foreign = foreign_id_titled(&comp, "minimized");
+    let before = c.toplevel_session(&foreign);
+    assert!(c.capture(&before, (400, 300)).0.ready);
+    let reply = ipc_request(&comp, "window/minimize", json!({"id": 1, "state": true}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    w.roundtrip();
+    let cast = c.toplevel_session(&foreign);
+    assert_eq!(c.session_events(&cast).sizes, vec![(400, 300)], "{:?}", c.session_events(&cast));
+    let (events, bytes) = c.capture(&cast, (400, 300));
+    assert!(events.ready && events.failed.is_none(), "a minimized window still has its last buffers: {events:?}");
+    assert_eq!(bytes.map(|b| b.len()), Some(400 * 300 * 4));
+    assert!(!c.session_events(&before).stopped, "a session made before the minimize goes on");
+}
+
+#[test]
+fn a_window_on_another_desktop_is_still_captured() {
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _win = map_titled(&mut w, "elsewhere");
+    let reply = ipc_request(&comp, "window/move-to-desktop", json!({"id": 1, "desktop": 1}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    w.roundtrip();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "elsewhere"));
+    assert_eq!(c.session_events(&cast).sizes, vec![(400, 300)]);
+    let (events, _) = c.capture(&cast, (400, 300));
+    assert!(events.ready && events.failed.is_none(), "a window on desktop 2 is captured: {events:?}");
+}
+
+#[test]
+fn closing_a_window_stops_its_toplevel_capture() {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let win = map_titled(&mut w, "closing");
+    let _kept = map_titled(&mut w, "kept");
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "closing"));
+    let other = c.toplevel_session(&foreign_id_titled(&comp, "kept"));
+    assert!(c.capture(&cast, (400, 300)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (400, 300), Format::Xrgb8888);
+    c.roundtrip();
+    drop(win);
+    w.roundtrip();
+    assert!(c.wait_stopped(&cast, ANSWER_TIMEOUT), "stopped expected: {:?}", c.session_events(&cast));
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
+    assert_eq!(c.frame_events(&frame).failed, Some(FAILED_STOPPED), "{:?}", c.frame_events(&frame));
+    assert_eq!(comp.log_count("image copy: session"), 1, "one log line for the stop");
+    c.destroy_frame(frame);
+    let (events, _) = c.capture(&cast, (400, 300));
+    assert_eq!(events.failed, Some(FAILED_STOPPED), "a frame of a stopped session: {events:?}");
+    assert!(!c.session_events(&other).stopped, "the session of the other window goes on");
+    assert!(c.capture(&other, (400, 300)).0.ready);
+    assert!(comp.is_running());
+}
+
+#[test]
+fn an_unmapped_xdg_window_stops_its_capture_and_its_old_handle_makes_stopped_sessions() {
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let win = map_titled(&mut w, "remapped");
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let old = foreign_id_titled(&comp, "remapped");
+    let cast = c.toplevel_session(&old);
+    assert!(c.capture(&cast, (400, 300)).0.ready);
+    w.unmap(&win);
+    assert!(c.wait_stopped(&cast, ANSWER_TIMEOUT), "the window the handle named is gone: stopped");
+    assert_eq!(comp.log_count("image copy: session"), 1, "one log line for the stop");
+    assert!(w.remap(&win), "the window maps again");
+    w.roundtrip();
+    let new = foreign_id_titled(&comp, "remapped");
+    assert_ne!(new, old, "a new handle for the mapped window");
+    assert!(c.wait_until(ANSWER_TIMEOUT, |_| true));
+    assert!(c.handle_closed(&old), "the old handle is closed");
+    let stale = c.toplevel_session(&old);
+    assert!(c.session_events(&stale).stopped, "a session of a closed handle stops at once");
+    let fresh = c.toplevel_session(&new);
+    assert_eq!(c.session_events(&fresh).sizes, vec![(400, 300)]);
+    assert!(c.capture(&fresh, (400, 300)).0.ready);
+}
+
+#[test]
+fn only_the_window_itself_answers_a_waiting_window_frame() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let shared = map_titled(&mut w, "shared");
+    let other = map_titled(&mut w, "other");
+    w.roundtrip();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "shared"));
+    assert!(c.capture(&cast, (400, 300)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (400, 300), Format::Xrgb8888);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered with nothing new: {:?}", c.frame_events(&frame));
+    other.xdg().set_title("other renamed".into());
+    other.wl_surface().commit();
+    w.roundtrip();
+    pointer_to(&comp, 100, 100);
+    pointer_to(&comp, 700, 500);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "another window and the pointer are not in a window capture");
+    let _menu = w.map_popup(&shared, Rect { x: 10, y: 10, w: 1, h: 1 }, (100, 80));
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "a popup of the window is its new content");
+    assert!(c.frame_events(&frame).ready, "{:?}", c.frame_events(&frame));
+}
+
+#[test]
+fn an_x11_window_is_captured_like_an_xdg_window() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("x11 shared"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "x11 shared"));
+    // An X11 window gets the server side frame: 400x300 + title bar and border.
+    assert_eq!(c.session_events(&cast).sizes, vec![(408, 332)], "{:?}", c.session_events(&cast));
+    assert!(c.capture(&cast, (408, 332)).0.ready);
+    let id = window_id_titled(&comp, "x11 shared");
+    let reply = ipc_request(&comp, "window/set-geometry", json!({"id": id, "x": 50, "y": 50, "width": 500, "height": 350}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let announced = c.wait_done(&cast, 2, X11_TIMEOUT);
+    let events = c.session_events(&cast);
+    assert!(announced, "a second done: {events:?}");
+    assert_eq!(events.sizes.last(), Some(&(500, 350)), "set-geometry gives the frame size: {events:?}");
+    assert!(c.capture(&cast, (500, 350)).0.ready);
+    let reply = ipc_request(&comp, "window/minimize", json!({"id": id, "state": true}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let hidden = c.toplevel_session(&foreign_id_titled(&comp, "x11 shared"));
+    let (events, _) = c.capture(&hidden, (500, 350));
+    assert!(events.ready, "a minimized X11 window is captured: {events:?}");
+    x.conn.unmap_window(win).expect("unmap");
+    x.conn.flush().expect("flush");
+    assert!(c.wait_stopped(&cast, X11_TIMEOUT), "unmapped in X: stopped");
+    assert!(c.wait_stopped(&hidden, X11_TIMEOUT), "unmapped in X: stopped");
 }

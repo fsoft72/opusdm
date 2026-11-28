@@ -3,7 +3,8 @@
 //! surfaces, the snap zone preview, the window menu and the window
 //! switcher (`scene_elements`), and what is drawn with the pointer
 //! (`cursor_elements`). The nested window, the screen captures and the
-//! DRM outputs all draw this one list, so they cannot drift.
+//! DRM outputs all draw this one list, so they cannot drift. A window
+//! capture draws one window alone (`window_capture_elements`).
 //!
 //! Ownership: a backend owns one `SceneCache` for the whole run, in the
 //! state of its frame timer (nested) or of its outputs (DRM). It keeps the
@@ -38,6 +39,7 @@ use crate::decor::render::WindowDecor;
 use crate::draw::DRAW_SCALE;
 use crate::geometry::Rect;
 use crate::menu::{render::MenuImages, MenuLayout};
+use crate::protocols::image_capture::WindowCapture;
 use crate::state::{State, LOG_TAG};
 use crate::switcher::render::{switcher_rect, switcher_size};
 use crate::wm::WindowId;
@@ -408,6 +410,77 @@ where
         elements.push(SceneElement::Solid(element));
     }
     elements
+}
+
+/// Render elements of a window capture (`State::window_capture`), front to
+/// back, in the coordinates of the picture (its origin at the frame
+/// origin): the xdg popups of the window, its surface tree, then its frame
+/// (title image and borders), all opaque, as `_window_elements` places
+/// them. The pointer, the other windows and the layer surfaces are not in
+/// it. The frame is the one `parts` drew this frame for a shown window; a
+/// hidden window (minimized, on another desktop) has none there, so its
+/// frame is drawn here for this capture only. A title that fails to draw or
+/// a texture upload failure is logged through `errors` (rate limited) and
+/// left out: the rest is still drawn.
+pub fn window_capture_elements<R>(
+    renderer: &mut R,
+    state: &State,
+    capture: &WindowCapture,
+    parts: &SceneParts,
+    errors: &mut ErrorThrottle,
+) -> Vec<SceneElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
+    let origin = Point::<i32, Logical>::from((capture.frame.x, capture.frame.y));
+    let window = &capture.window;
+    let surface = &capture.surface;
+    let client = Point::<i32, Logical>::from((capture.client.x, capture.client.y));
+    let render_loc = (client - window.geometry().loc - origin).to_physical(1);
+    let mut elements: Vec<SceneElement<R>> = Vec::new();
+    for (popup, popup_offset) in PopupManager::popups_for_surface(surface) {
+        let offset = (window.geometry().loc + popup_offset - popup.geometry().loc).to_physical(1);
+        let loc = render_loc + offset;
+        elements.extend(render_elements_from_surface_tree(renderer, popup.wl_surface(), loc, Scale::from(1.0), 1.0, Kind::Unspecified));
+    }
+    elements.extend(render_elements_from_surface_tree(renderer, surface, render_loc, Scale::from(1.0), 1.0, Kind::Unspecified));
+    let Some(view) = &capture.decor else { return elements };
+    let drawn;
+    let frame = match parts.frames.get(&capture.id) {
+        Some(frame) => frame,
+        None => {
+            drawn = _capture_decor_draw(state, view, errors);
+            &drawn
+        }
+    };
+    if let Some((image, rect)) = &frame.title {
+        elements.extend(_image_element(renderer, image, *rect, origin, None, "window capture title bar texture", errors));
+    }
+    for (buffer, rect) in &frame.borders {
+        let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical(1);
+        elements.push(SceneElement::Solid(SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(1.0), 1.0, Kind::Unspecified)));
+    }
+    elements
+}
+
+/// The frame of `view` drawn for one window capture (a fresh title image
+/// and borders, not cached: the window is not on the screen). A title that
+/// fails to draw is logged (rate limited) and left out.
+fn _capture_decor_draw(state: &State, view: &crate::decor::DecorView, errors: &mut ErrorThrottle) -> DecorDraw {
+    let theme = state.decor_theme;
+    let mut cache = WindowDecor::default();
+    let (w, h) = crate::decor::render::title_image_size(view.frame.w, &theme);
+    let title = match cache.title_image(view.title.clone(), &state.title_layout, &theme, DRAW_SCALE) {
+        Ok(image) => Some((image, Rect { x: view.frame.x, y: view.frame.y, w, h })),
+        Err(e) => {
+            errors.log("window capture title bar render", &e);
+            None
+        }
+    };
+    let colour = if view.title.active { theme.active_border } else { theme.inactive_border };
+    let borders = cache.borders(view.frame, view.insets, colour);
+    DecorDraw { title, borders, alpha: 1.0 }
 }
 
 /// Elements of the layer surface `layer` with its popups; the surface

@@ -1,15 +1,32 @@
 //! ext-image-copy-capture-v1 (`ext_image_copy_capture_manager_v1`,
-//! version 1) with the output sources of ext-image-capture-source-v1
-//! (`ext_output_image_capture_source_manager_v1`, version 1): the screen
-//! cast of xdg-desktop-portal-wlr. Hand-written like `screencopy`: Smithay
-//! 0.7.0 has no helper for it. The toplevel source manager comes later;
-//! `CaptureSource::Toplevel` is already one kind of source.
+//! version 1) with the output and the toplevel sources of
+//! ext-image-capture-source-v1 (`ext_output_image_capture_source_manager_v1`
+//! and `ext_foreign_toplevel_image_capture_source_manager_v1`, version 1):
+//! the screen and window casts of xdg-desktop-portal-wlr. Hand-written like
+//! `screencopy`: Smithay 0.7.0 has no helper for it.
 //!
 //! A source names an output (`create_source` on a `wl_output` of an output
-//! of the compositor; any other gives a source whose sessions stop at
-//! once). A session announces its buffer constraints on creation and on
-//! every size change of its source: `buffer_size` (the output size),
+//! of the compositor) or a window (`create_source` on an open
+//! ext-foreign-toplevel handle, `foreign_toplevel_list`: the window whose
+//! handle it is, xdg or X11); any other (an unknown output, a closed
+//! handle) gives a source whose sessions stop at once (logged). A session
+//! announces its buffer constraints on creation and on every size change of
+//! its source: `buffer_size` (the output size; for a window its frame size:
+//! the window with its server side title bar and border when it has them),
 //! `shm_format` `Xrgb8888` and `Argb8888`, `done`. shm only: no dmabuf.
+//!
+//! A window capture (`State::window_capture`, drawn by
+//! `backend::scene::window_capture_elements`) is the window alone: its
+//! surface tree (subsurfaces), its xdg popups and its frame, opaque, at the
+//! origin of its frame; never the pointer (`paint_cursors` is ignored), no
+//! other window, no layer surface. A window that is minimized, on another
+//! desktop or covered is drawn the same way, from the last buffers its
+//! surfaces committed (Smithay keeps them in `RendererSurfaceState` while
+//! the window is out of the space). The window stops being a source when
+//! its handle closes (it is unmapped, destroyed, or an X11 window unmapped
+//! in X: a window mapped again has a new handle, a new source is needed):
+//! `stop_image_captures_of_window` from `foreign_toplevel_list`, and the
+//! check of every session on each servicing.
 //!
 //! A frame (one per session at a time, else the `duplicate_frame` protocol
 //! error) is answered only when its source has new content since the
@@ -32,8 +49,14 @@
 //! hash is taken when the backend services the queue, so a change of any of
 //! those counts whatever code path made it. Anything else the scene draws
 //! must be added here too (`backend::scene::scene_elements` and
-//! `SceneCache::parts` are the list). A frame waiting for new content stays
-//! in the queue; nothing blocks the event loop.
+//! `SceneCache::parts` are the list). For a window source the hash is that
+//! window's only (`_window_signature`): its frame size and the place of the
+//! client in it, its frame as drawn (title, activation, hovered and pressed
+//! buttons, insets), the title bar layout and frame theme, its surface tree
+//! and its popups (as above). A change elsewhere on the screen, a move of
+//! the window or the pointer does not wake a window capture
+//! (`window_capture_elements` is its list). A frame waiting for new content
+//! stays in the queue; nothing blocks the event loop.
 //!
 //! The answer: `transform(normal)`, `damage` of the whole buffer,
 //! `presentation_time` (monotonic now) and `ready`. A buffer that is not shm
@@ -44,21 +67,25 @@
 //! xdg-desktop-portal-wlr ends the whole cast on it.
 //!
 //! The source goes (output removed: `stop_image_captures_of_output` from
-//! `remove_output`, and the check of every session on each servicing) ->
-//! `stopped`, its waiting frame `failed(stopped)`, one log line per session.
+//! `remove_output`; window handle closed: `stop_image_captures_of_window`;
+//! and the check of every session on each servicing) -> `stopped`, its
+//! waiting frame `failed(stopped)`, one log line per session.
 //! `create_pointer_cursor_session` is not supported: its capture session is
 //! stopped at once (logged).
 //!
 //! The backend services the queue once per frame tick
 //! (`take_pending_image_captures`, then `complete_image_capture` with the
-//! whole output picture, `Xrgb8888` top-down) with the same render as
-//! screencopy (`backend::capture`); the headless backend fills a fixed
+//! whole output or window picture, `Xrgb8888` top-down) with the same render
+//! as screencopy (`backend::capture`); the headless backend fills a fixed
 //! pixel. While the captures are paused (`State::set_captures_paused`) the
 //! queue is not serviced: the frames wait, answered after the resume.
 //!
 //! Ownership: `ImageCapture` lives in `State` (owned by `LoopData`, owned by
 //! the backend `run` for the whole run). The client owns the source,
-//! session and frame objects; `ImageCapture` keeps a handle of each live
+//! session and frame objects; a window source holds only the `WindowId` of
+//! its window (never the window or its handle: the window table and
+//! `WindowInfo::foreign` own those), so a window that goes is never kept
+//! alive by a capture. `ImageCapture` keeps a handle of each live
 //! session (`sessions`: its source, options, size, frame and last hash)
 //! and of each frame waiting for the backend (`pending`), only to answer
 //! them. A session leaves `sessions` when its object is destroyed (by the
@@ -66,8 +93,8 @@
 //! stopped session stays there, stopped, until then. A frame leaves
 //! `pending` when it is answered, when it is destroyed (`destroyed`), when
 //! its session stops, or, dead, at the next servicing (debug line). An
-//! output removed only stops its sessions; a client that goes takes its
-//! sessions and frames with it.
+//! output removed or a window gone only stops its sessions; a client that
+//! goes takes its sessions and frames with it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -76,12 +103,13 @@ use std::time::Duration;
 
 use smithay::{
     backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData},
-    desktop::{layer_map_for_output, PopupManager},
+    desktop::{layer_map_for_output, PopupManager, Window},
     input::pointer::CursorImageStatus,
     output::Output,
     reexports::{
         wayland_protocols::ext::{
             image_capture_source::v1::server::{
+                ext_foreign_toplevel_image_capture_source_manager_v1::{self, ExtForeignToplevelImageCaptureSourceManagerV1},
                 ext_image_capture_source_v1::{self, ExtImageCaptureSourceV1},
                 ext_output_image_capture_source_manager_v1::{self, ExtOutputImageCaptureSourceManagerV1},
             },
@@ -101,10 +129,14 @@ use smithay::{
     utils::{Clock, Monotonic},
     wayland::{
         compositor::{with_surface_tree_downward, SubsurfaceCachedState, TraversalAction},
+        foreign_toplevel_list::ForeignToplevelHandle,
         shm::{with_buffer_contents, with_buffer_contents_mut, BufferData},
     },
 };
 
+use crate::decor::geometry::Insets;
+use crate::decor::render::TitleState;
+use crate::decor::DecorView;
 use crate::geometry::Rect;
 use crate::state::{State, LOG_TAG};
 use crate::wm::WindowId;
@@ -112,6 +144,9 @@ use crate::xwayland::{window_activated, window_names, window_wl};
 
 /// Version of the `ext_output_image_capture_source_manager_v1` global.
 pub const OUTPUT_SOURCE_VERSION: u32 = 1;
+
+/// Version of the `ext_foreign_toplevel_image_capture_source_manager_v1` global.
+pub const TOPLEVEL_SOURCE_VERSION: u32 = 1;
 
 /// Version of the `ext_image_copy_capture_manager_v1` global.
 pub const COPY_CAPTURE_VERSION: u32 = 1;
@@ -128,9 +163,30 @@ const SHM_FORMATS: [wl_shm::Format; 2] = [wl_shm::Format::Xrgb8888, wl_shm::Form
 pub enum CaptureSource {
     /// An output of the compositor.
     Output(Output),
-    /// A window (the toplevel source manager, a later task).
-    #[expect(dead_code, reason = "its maker, the toplevel image capture source manager, comes in stage 5 Task 6")]
+    /// A window (the toplevel source manager: the window of an open
+    /// ext-foreign-toplevel handle).
     Toplevel(WindowId),
+}
+
+/// What a window capture draws (`State::window_capture`): the window, its
+/// toplevel surface, its frame and client rectangles (in the space, or
+/// where a hidden window shows again; only their difference and sizes are
+/// used) and its frame as drawn, opaque (`None` without one: client side,
+/// fullscreen).
+#[derive(Debug, Clone)]
+pub struct WindowCapture {
+    /// The window id.
+    pub id: WindowId,
+    /// The Smithay window.
+    pub window: Window,
+    /// Its toplevel surface.
+    pub surface: WlSurface,
+    /// The frame rectangle: the picture is this size, its origin at the frame origin.
+    pub frame: Rect,
+    /// The client rectangle (the window geometry) inside `frame`.
+    pub client: Rect,
+    /// The frame drawn around the client, alpha 1.
+    pub decor: Option<DecorView>,
 }
 
 /// A `capture` waiting for the backend: the frame, the client buffer to
@@ -191,6 +247,8 @@ struct SessionEntry {
 pub struct ImageCapture {
     /// The output source manager global, kept for the whole run.
     _output_sources: GlobalId,
+    /// The toplevel source manager global, kept for the whole run.
+    _toplevel_sources: GlobalId,
     /// The copy capture manager global, kept for the whole run.
     _manager: GlobalId,
     /// Every live session.
@@ -200,12 +258,14 @@ pub struct ImageCapture {
 }
 
 impl ImageCapture {
-    /// Creates the `ext_output_image_capture_source_manager_v1` and
+    /// Creates the `ext_output_image_capture_source_manager_v1`,
+    /// `ext_foreign_toplevel_image_capture_source_manager_v1` and
     /// `ext_image_copy_capture_manager_v1` globals on `display`.
     pub fn new(display: &DisplayHandle) -> ImageCapture {
         let sources = display.create_global::<State, ExtOutputImageCaptureSourceManagerV1, ()>(OUTPUT_SOURCE_VERSION, ());
+        let toplevels = display.create_global::<State, ExtForeignToplevelImageCaptureSourceManagerV1, ()>(TOPLEVEL_SOURCE_VERSION, ());
         let manager = display.create_global::<State, ExtImageCopyCaptureManagerV1, ()>(COPY_CAPTURE_VERSION, ());
-        ImageCapture { _output_sources: sources, _manager: manager, sessions: Vec::new(), pending: Vec::new() }
+        ImageCapture { _output_sources: sources, _toplevel_sources: toplevels, _manager: manager, sessions: Vec::new(), pending: Vec::new() }
     }
 
     /// Number of frames waiting for the backend (the pause / resume log).
@@ -258,6 +318,7 @@ impl State {
         if self.captures_paused() || self.image_capture.pending.is_empty() { return Vec::new(); }
         let pending = std::mem::take(&mut self.image_capture.pending);
         let mut hashes: Vec<((Output, bool), u64)> = Vec::new();
+        let mut window_hashes: Vec<(WindowId, Option<u64>)> = Vec::new();
         let mut taken = Vec::new();
         for c in pending {
             // Answered or dropped (logged) by `_ready_index`.
@@ -274,7 +335,14 @@ impl State {
                         }
                     }
                 }
-                CaptureSource::Toplevel(_) => None,
+                CaptureSource::Toplevel(id) => match window_hashes.iter().find(|(k, _)| k == id) {
+                    Some((_, h)) => *h,
+                    None => {
+                        let h = _window_signature(self, *id);
+                        window_hashes.push((*id, h));
+                        h
+                    }
+                },
             };
             if hash.is_some() && last == hash {
                 self.image_capture.pending.push(c);
@@ -343,6 +411,54 @@ impl State {
         }
     }
 
+    /// Stops every session of the window `id` (`stopped`, one log line each
+    /// with `why`); their waiting frames get `failed(stopped)`. Called when
+    /// the ext-foreign-toplevel handle of the window closes
+    /// (`foreign_toplevel_list`: unmapped, destroyed, gone from the table).
+    pub fn stop_image_captures_of_window(&mut self, id: WindowId, why: &str) {
+        let of_window = |e: &SessionEntry| matches!(&e.source, Some(CaptureSource::Toplevel(w)) if *w == id);
+        let indexes: Vec<usize> = self.image_capture.sessions.iter().enumerate().filter(|(_, e)| of_window(e)).map(|(i, _)| i).collect();
+        for index in indexes {
+            self.image_capture._stop(index, why);
+        }
+    }
+
+    /// The size of the pictures of `source` (see `_source_size`): what the
+    /// backend fills for it (the headless backend); an error when it is gone.
+    pub fn image_capture_source_size(&self, source: &CaptureSource) -> Result<(i32, i32), String> {
+        self._source_size(source)
+    }
+
+    /// What a capture of the window `id` draws: the window with its frame
+    /// rectangle (from its place in the space, or the place a hidden window
+    /// shows again, or the origin for one never placed), its client
+    /// rectangle and its frame as the screen draws it (`decor_views`; for a
+    /// hidden window built the same way, with no hovered button), opaque.
+    /// An error when the window is not in the table, has no size or is no
+    /// longer listed (its ext-foreign-toplevel handle closed).
+    pub fn window_capture(&self, id: WindowId) -> Result<WindowCapture, String> {
+        let (wl, info) = self.window_by_id(id).ok_or_else(|| format!("window {} is gone", id.0))?;
+        if self.foreign_id_of(id).is_none() { return Err(format!("window {} is no longer listed (its handle is closed)", id.0)); }
+        let size = info.window.geometry().size;
+        if size.w <= 0 || size.h <= 0 { return Err(format!("window {} has no size", id.0)); }
+        let client = self.window_rect_of(wl).unwrap_or(Rect { x: 0, y: 0, w: size.w, h: size.h });
+        let frame = self.frame_rect_of(wl, client);
+        let insets = self.insets_of(wl);
+        let decor = if insets == Insets::default() {
+            None
+        } else {
+            let shown = self.decor_views().into_iter().find(|v| v.id == id);
+            let mut view = shown.unwrap_or_else(|| {
+                let (_, text) = window_names(&info.window, wl);
+                let title = TitleState { title: text, active: window_activated(&info.window), width: frame.w, hovered: None, pressed: None };
+                DecorView { id, frame, insets, title, alpha: 1.0 }
+            });
+            view.alpha = 1.0;
+            Some(view)
+        };
+        Ok(WindowCapture { id, window: info.window.clone(), surface: wl.clone(), frame, client, decor })
+    }
+
     /// Checks every live session: a source that is gone stops it, a source
     /// whose size changed gets its constraints sent again.
     fn _check_image_sessions(&mut self) {
@@ -376,10 +492,9 @@ impl State {
                 Ok((rect.w, rect.h))
             }
             CaptureSource::Toplevel(id) => {
-                let info = self.windows.values().find(|i| i.id == *id).ok_or_else(|| format!("window {} is gone", id.0))?;
-                let size = info.window.geometry().size;
-                if size.w <= 0 || size.h <= 0 { return Err(format!("window {} has no size", id.0)); }
-                Ok((size.w, size.h))
+                let frame = self.window_capture(*id)?.frame;
+                if frame.w <= 0 || frame.h <= 0 { return Err(format!("window {} has no frame size", id.0)); }
+                Ok((frame.w, frame.h))
             }
         }
     }
@@ -485,6 +600,28 @@ fn _output_signature(state: &State, output: &Output, cursor: bool) -> u64 {
         _hash_pointer(&mut h, state);
     }
     h.finish()
+}
+
+/// The content hash of the window `id` (see the module comment): only what
+/// its capture draws, never its place on the screen; `None` when it is gone
+/// (its session is stopped by the check, the frame is answered then).
+fn _window_signature(state: &State, id: WindowId) -> Option<u64> {
+    let capture = state.window_capture(id).ok()?;
+    let mut h = DefaultHasher::new();
+    let (frame, client) = (capture.frame, capture.client);
+    (frame.w, frame.h, client.x - frame.x, client.y - frame.y, client.w, client.h).hash(&mut h);
+    let geo = capture.window.geometry().loc;
+    (geo.x, geo.y).hash(&mut h);
+    if let Some(view) = &capture.decor {
+        (format!("{:?} {:?}", view.title, view.insets), view.frame.w, view.frame.h).hash(&mut h);
+        format!("{:?} {:?}", state.title_layout, state.decor_theme).hash(&mut h);
+    }
+    _hash_tree(&mut h, &capture.surface);
+    for (popup, offset) in PopupManager::popups_for_surface(&capture.surface) {
+        (offset.x, offset.y).hash(&mut h);
+        _hash_tree(&mut h, popup.wl_surface());
+    }
+    Some(h.finish())
 }
 
 /// Hashes the pointer position, its cursor (named, hidden or a client
@@ -604,7 +741,7 @@ fn _new_session(state: &mut State, session: ExtImageCopyCaptureSessionV1, source
             return;
         }
         _ => {
-            _stopped_at_creation(&session, "its source is not an output of the compositor");
+            _stopped_at_creation(&session, "its source is not an output of the compositor nor an open window handle");
             return;
         }
     };
@@ -710,6 +847,55 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for State {
             }
             Request::Destroy => {}
             other => opusdm_ipc::err_log!(LOG_TAG, "image copy: unknown output source manager request {other:?} ignored"),
+        }
+    }
+}
+
+impl GlobalDispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for State {
+    /// A client bound the toplevel source manager.
+    fn bind(
+        _state: &mut State,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtForeignToplevelImageCaptureSourceManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        let manager = data_init.init(resource, ());
+        opusdm_ipc::debug_log!(LOG_TAG, "image copy: toplevel source manager {} bound", manager.id());
+    }
+}
+
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for State {
+    /// `create_source` on an ext-foreign-toplevel handle: a source of the
+    /// window of that open handle, or of nothing (logged) when the handle is
+    /// closed or names no window.
+    fn request(
+        state: &mut State,
+        _client: &Client,
+        _resource: &ExtForeignToplevelImageCaptureSourceManagerV1,
+        request: ext_foreign_toplevel_image_capture_source_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, State>,
+    ) {
+        use ext_foreign_toplevel_image_capture_source_manager_v1::Request;
+        match request {
+            Request::CreateSource { source, toplevel_handle } => {
+                let handle = ForeignToplevelHandle::from_resource(&toplevel_handle);
+                let identifier = handle.as_ref().filter(|h| !h.is_closed()).map(ForeignToplevelHandle::identifier);
+                let window = identifier.as_deref().and_then(|i| state.window_of_foreign_id(i));
+                match (&identifier, window) {
+                    (Some(i), Some(id)) => opusdm_ipc::debug_log!(LOG_TAG, "image copy: source of handle {i}: window {}", id.0),
+                    (Some(i), None) => opusdm_ipc::err_log!(LOG_TAG, "image copy: source of handle {i} which names no window: its sessions stop"),
+                    (None, _) => {
+                        opusdm_ipc::err_log!(LOG_TAG, "image copy: source of the closed or unknown handle {}: its sessions stop", toplevel_handle.id());
+                    }
+                }
+                data_init.init(source, window.map(CaptureSource::Toplevel));
+            }
+            Request::Destroy => {}
+            other => opusdm_ipc::err_log!(LOG_TAG, "image copy: unknown toplevel source manager request {other:?} ignored"),
         }
     }
 }

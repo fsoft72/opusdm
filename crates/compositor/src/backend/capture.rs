@@ -11,13 +11,17 @@
 //! icon): that picture is a second render of the output, made only when
 //! such a frame waits, and shared by every such frame of that output.
 //! Every other capture of an output in one call (screencopy copies and
-//! ext-image-copy-capture frames) shares one render.
+//! ext-image-copy-capture frames) shares one render. An
+//! ext-image-copy-capture frame of a window is one offscreen render of that
+//! window alone at its frame size (`scene::window_capture_elements`, never
+//! the pointer), made once per window per call and shared by its frames;
+//! a hidden window is drawn from its last committed buffers.
 //!
 //! Ownership: nothing is kept here. The offscreen texture, its damage
 //! tracker and the pictures read back live only for one call of
-//! `service_captures` (one per captured output and pointer choice, dropped
-//! at its end); the renderer, the frame parts and the arrow image are the
-//! caller's.
+//! `service_captures` (one per captured output and pointer choice, and one
+//! per captured window, dropped at its end); the renderer, the frame parts
+//! and the arrow image are the caller's.
 
 use smithay::{
     backend::{
@@ -35,12 +39,13 @@ use smithay::{
 };
 
 use super::drm::CURSOR_HOTSPOT;
-use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneElement, SceneParts, CLEAR_COLOR};
+use super::scene::{cursor_elements, scene_elements, window_capture_elements, ErrorThrottle, SceneElement, SceneParts, CLEAR_COLOR};
 use crate::draw::DRAW_SCALE;
 use crate::geometry::Rect;
 use crate::protocols::image_capture::CaptureSource;
 use crate::protocols::screencopy::{crop_xrgb, rgba_to_xrgb};
 use crate::state::State;
+use crate::wm::WindowId;
 
 /// Pixel format of the offscreen capture texture and of its read back
 /// (RGBA bytes, readable on every GLES 2 implementation).
@@ -50,6 +55,10 @@ const CAPTURE_FOURCC: Fourcc = Fourcc::Abgr8888;
 /// whether the pointer is in it, its size and the picture (or why it could
 /// not be drawn).
 type Picture = (Output, bool, (i32, i32), Result<Vec<u8>, String>);
+
+/// A window picture read back for the frames of one call: the window and
+/// its picture (or why it could not be drawn).
+type WindowPicture = (WindowId, Result<Vec<u8>, String>);
 
 /// Answers the screen captures queued in `state`: one offscreen render of
 /// the scene per captured output (made once for all the captures of that
@@ -70,6 +79,7 @@ pub fn service_captures(
     let images = state.take_pending_image_captures();
     if captures.is_empty() && images.is_empty() { return; }
     let mut pictures: Vec<Picture> = Vec::new();
+    let mut windows: Vec<WindowPicture> = Vec::new();
     for capture in captures {
         if !state.outputs.contains(&capture.output) {
             let why = format!("output {} is not an output of the compositor any more", capture.output.name());
@@ -92,8 +102,16 @@ pub fn service_captures(
                 continue;
             }
             CaptureSource::Toplevel(id) => {
-                let why = format!("window {}: toplevel captures are not drawn yet", id.0);
-                state.complete_image_capture(image, Err(why));
+                let id = *id;
+                let pixels = match windows.iter().find(|(w, _)| *w == id) {
+                    Some((_, picture)) => picture.clone(),
+                    None => {
+                        let picture = _capture_window(renderer, state, id, parts, errors);
+                        windows.push((id, picture.clone()));
+                        picture
+                    }
+                };
+                state.complete_image_capture(image, pixels);
                 continue;
             }
         };
@@ -168,6 +186,37 @@ fn _capture_output(
         .copy_framebuffer(&target, Rectangle::from_size(size), CAPTURE_FOURCC)
         .map_err(|e| format!("capture read back: {e}"))?;
     let rgba = renderer.map_texture(&mapping).map_err(|e| format!("capture map: {e}"))?;
+    Ok(rgba_to_xrgb(rgba))
+}
+
+/// The window `id` alone as a top-down `Xrgb8888` picture of its frame
+/// size (`State::window_capture`, `scene::window_capture_elements`):
+/// rendered into an offscreen texture and read back. An error when the
+/// window is gone (its session was stopped by the check just before, so not
+/// expected) or the render fails.
+fn _capture_window(
+    renderer: &mut GlesRenderer,
+    state: &State,
+    id: WindowId,
+    parts: &SceneParts,
+    errors: &mut ErrorThrottle,
+) -> Result<Vec<u8>, String> {
+    let capture = state.window_capture(id)?;
+    let (w, h) = (capture.frame.w, capture.frame.h);
+    if w <= 0 || h <= 0 { return Err(format!("window {} has no size ({w}x{h})", id.0)); }
+    let size = Size::<i32, BufferCoord>::from((w, h));
+    let mut texture: GlesTexture = Offscreen::<GlesTexture>::create_buffer(renderer, CAPTURE_FOURCC, size)
+        .map_err(|e| format!("window capture texture: {e}"))?;
+    let elements = window_capture_elements(renderer, state, &capture, parts, errors);
+    let mut damage = OutputDamageTracker::new((w, h), f64::from(DRAW_SCALE), Transform::Normal);
+    let mut target = renderer.bind(&mut texture).map_err(|e| format!("window capture bind: {e}"))?;
+    damage
+        .render_output(renderer, &mut target, 0, &elements, CLEAR_COLOR)
+        .map_err(|e| format!("window capture render: {e:?}"))?;
+    let mapping = renderer
+        .copy_framebuffer(&target, Rectangle::from_size(size), CAPTURE_FOURCC)
+        .map_err(|e| format!("window capture read back: {e}"))?;
+    let rgba = renderer.map_texture(&mapping).map_err(|e| format!("window capture map: {e}"))?;
     Ok(rgba_to_xrgb(rgba))
 }
 
