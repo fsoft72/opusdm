@@ -211,6 +211,12 @@ impl Client {
         Client::_connect_at(&_require_socket()?)
     }
 
+    /// Connect to the compositor whose socket is at `path` (for a program
+    /// that does not inherit `ENV_SOCKET` and finds the socket itself).
+    pub fn connect_at(path: &Path) -> Result<Client, String> {
+        Client::_connect_at(path)
+    }
+
     /// Connect to the compositor at `path`.
     fn _connect_at(path: &Path) -> Result<Client, String> {
         Client::_connect_at_with(path, REQUEST_TIMEOUT)

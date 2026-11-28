@@ -4073,6 +4073,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "opusdm-share-chooser"
+version = "0.20.1"
+dependencies = [
+ "gtk4",
+ "opusdm-ipc",
+ "opusdm-ui",
+ "opusdm-wayland",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "opusdm-shot"
 version = "0.20.1"
 dependencies = [
