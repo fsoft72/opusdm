@@ -14,9 +14,13 @@
 #   opusdm-session            X11 session script (Openbox + picom + opusdm-hub)
 #   opusdm-session-wayland    Wayland session script (labwc|wayfire as its
 #                             argument, + opusdm-hub)
+#   opusdm-session-native     native session script (opusdm-compositor --drm, started
+#                             on a VT, + opusdm-hub as its startup command)
 #   opusdm.desktop            "OpusDM (X11)" xsession entry template
 #   opusdm-wayland.desktop    "OpusDM (<compositor>)" wayland-session entry
 #                             template (prefix and compositor set by install.sh)
+#   opusdm-native.desktop     "OpusDM (native)" wayland-session entry template
+#                             (not installed yet: install.sh does not know it)
 #   install.sh                copies dist to a prefix and registers the
 #                             session(s): install.sh --x11 | --wayland labwc|wayfire [prefix]
 set -eu
@@ -245,6 +249,81 @@ Comment=OpusDM desktop on @COMPOSITOR@
 Exec=@PREFIX@/opusdm-session-wayland @COMPOSITOR@
 Type=Application
 DesktopNames=OpusDM;wlroots
+DESKTOP
+
+cat > "$DIST/opusdm-session-native" <<'SESSION'
+#!/bin/sh
+# OpusDM native session: opusdm-compositor on the DRM backend (the login
+# manager starts this script on a VT), with opusdm-hub started by the
+# compositor as its startup command.
+# Usage: opusdm-session-native            start the session
+#        opusdm-session-native --hub      internal: the startup command
+# OPUSDM_DEBUG=1, or the file native-debug next to the OpusDM config (a login
+# manager sets no variables), turns on the compositor's debug log.
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# "--hub": run by the compositor as its startup command, so WAYLAND_DISPLAY,
+# DISPLAY (XWayland, absent when Xwayland is missing) and
+# OPUSDM_COMPOSITOR_SOCKET are already in the environment. Hand the
+# environment over to D-Bus and systemd (the portal backends could not open a
+# display otherwise and every GTK app, the hub too, would wait 25 s for the
+# Settings portal), restart portals left from an earlier session so they pick
+# it up, then become the hub.
+if [ "${1:-}" = "--hub" ]; then
+    [ -n "${DISPLAY:-}" ] || echo "opusdm-session-native: DISPLAY is not set (no XWayland): X11 apps will not start" >&2
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+        || echo "opusdm-session-native: cannot update the D-Bus activation environment" >&2
+    systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service \
+        || echo "opusdm-session-native: cannot restart the portals" >&2
+    exec "$HERE/bin/opusdm-hub"
+fi
+
+if [ -n "${1:-}" ]; then
+    echo "opusdm-session-native: unknown argument $1 (only --hub)" >&2
+    exit 2
+fi
+
+# The login also starts KDE's wallet daemons (pam_kwallet5), which compete with
+# gnome-keyring for org.freedesktop.secrets. OpusDM keeps its secrets in
+# gnome-keyring: stop them so only one Secret Service answers.
+pkill -u "$(id -u)" -x 'ksecretd|kwalletd5|kwalletd6' || true
+
+# Hotkeys such as exec:opusdm-run find the OpusDM binaries by name.
+export PATH="$HERE/bin:$PATH"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=OpusDM
+# GTK must not be pushed onto XWayland by a leftover setting.
+unset GDK_BACKEND
+
+# The portal backends of the OpusDM desktop (GTK), made the first time and
+# then left to the user.
+PORTALS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/opusdm-portals.conf"
+if [ ! -f "$PORTALS_CONF" ]; then
+    mkdir -p "$(dirname "$PORTALS_CONF")"
+    cp "$HERE/config/opusdm-portals.conf" "$PORTALS_CONF"
+fi
+
+# The compositor's output goes to its own log (the previous run's is kept as
+# compositor.log.1): a login manager shows no terminal.
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opusdm"
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/opusdm"
+mkdir -p "$LOG_DIR"
+[ -f "$LOG_DIR/compositor.log" ] && mv -f "$LOG_DIR/compositor.log" "$LOG_DIR/compositor.log.1"
+if [ -f "$CONFIG_DIR/native-debug" ]; then
+    export OPUSDM_DEBUG=1
+fi
+
+exec opusdm-compositor --drm --startup "$HERE/opusdm-session-native --hub" >"$LOG_DIR/compositor.log" 2>&1
+SESSION
+chmod +x "$DIST/opusdm-session-native"
+
+cat > "$DIST/opusdm-native.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=OpusDM (native)
+Comment=OpusDM desktop on its own Wayland compositor
+Exec=@PREFIX@/opusdm-session-native
+Type=Application
+DesktopNames=OpusDM
 DESKTOP
 
 cat > "$DIST/install.sh" <<'INSTALL'
