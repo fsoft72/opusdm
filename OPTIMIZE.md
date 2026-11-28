@@ -10,3 +10,10 @@ and why it was kept.
 ## Input settings
 
 - `crates/input-config/src/backend.rs` `NativeBackend`: with no `input.json` the Input window shows the model default keyboard (`us`, repeat 500 / 33), not the one the compositor has. Since the stage 4 final fix a pointer change no longer sends it, but a repeat-only change sends the shown layout too, and Save writes the shown keyboard to `input.json`. A read-back (an `input/current` IPC request answering the seat keyboard's XKB names and repeat) would fix both; kept for later (2026-11-28): it adds a request to the compositor contract and changes what the window shows on the daily desktop (CLAUDE.md rule 1).
+
+## Compositor
+
+- `crates/compositor/src/backend/drm.rs`: the DRM event loop wakes every 16 ms (`TICK`) for the whole run and builds the scene and calls `render_frame` even when nothing changed (laptop battery). Kept (2026-11-28, stage 4 final review): the frame path is what every owner VT run exercised; changing when it runs is a risk to the daily desktop.
+- `crates/compositor/src/idle.rs`: idle notify and idle inhibit are driven by that same tick (`State::idle_tick` from `refresh`). A future "stop the tick when idle" change must give idle its own timer (a calloop `Timer` at the next deadline) and re-evaluate the inhibitors on surface / desktop / minimize changes, else `idled` never comes and a gone inhibitor keeps inhibiting.
+- `crates/compositor/src/idle.rs`: compositor-made pointer moves (the pointer moved when its output is removed, a layout change, the releases of a session pause) go through `pointer_motion` / `pointer_button` and count as idle activity. Harmless today; a future DPMS (monitors off on `idled`) could loop: monitor off -> output removed -> pointer moved -> `resumed` -> monitor on. Such a change must report only real input as activity.
+- `crates/compositor/src/xwayland.rs` / `outputs.rs` (limit, no code): override-redirect X11 windows (menus, tooltips, popups of X clients) are not moved when their output is removed; they stay at their old coordinates until the client moves or closes them.

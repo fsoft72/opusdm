@@ -329,6 +329,13 @@ if [ "$LOG_OK" -eq 1 ] && [ -f "$LOG_DIR/compositor.log" ]; then
     mv -f "$LOG_DIR/compositor.log" "$LOG_DIR/compositor.log.1" \
         || echo "opusdm-session-native: cannot rotate $LOG_DIR/compositor.log, it will be overwritten" >&2
 fi
+# A redirect that fails on "exec" ends a non-interactive sh before the
+# fallback below: probe the log file first (in a subshell, so a failure
+# here only returns non-zero).
+if [ "$LOG_OK" -eq 1 ] && ! ( : >>"$LOG_DIR/compositor.log" ) 2>/dev/null; then
+    echo "opusdm-session-native: cannot write $LOG_DIR/compositor.log, starting without a log file" >&2
+    LOG_OK=0
+fi
 if [ "$LOG_OK" -eq 1 ]; then
     exec opusdm-compositor --drm --startup "$HERE/opusdm-session-native --hub" >"$LOG_DIR/compositor.log" 2>&1
 fi

@@ -282,12 +282,18 @@ impl IdleInhibitHandler for State {
         self.idle_tick();
     }
 
-    /// An inhibitor of `surface` was destroyed: one entry of the surface goes.
+    /// An inhibitor of `surface` was destroyed: one entry of the surface
+    /// goes. A dead surface missing from the table is the legal order
+    /// "surface destroyed, tick dropped its entry, inhibitor destroyed"
+    /// (debug line); a live one missing is a bookkeeping error (logged).
     fn uninhibit(&mut self, surface: WlSurface) {
         match self.idle.inhibitors.iter().position(|s| s == &surface) {
             Some(i) => {
                 self.idle.inhibitors.remove(i);
                 opusdm_ipc::debug_log!(LOG_TAG, "idle: inhibitor on {} destroyed", surface.id());
+            }
+            None if !surface.alive() => {
+                opusdm_ipc::debug_log!(LOG_TAG, "idle: inhibitor on {} destroyed after its surface (already dropped by the tick)", surface.id())
             }
             None => opusdm_ipc::err_log!(LOG_TAG, "idle: inhibitor on {} destroyed but not in the table", surface.id()),
         }

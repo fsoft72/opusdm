@@ -611,7 +611,8 @@ impl State {
     /// The keyboard focus moved to `focused` (`SeatHandler::focus_changed`):
     /// an X11 window gets the X input focus (`XFocus::focus`); when the
     /// keyboard leaves the X11 windows the X focus goes to `None`.
-    /// Failures are logged.
+    /// Failures are logged; a window whose focus failed is not recorded as
+    /// focused, so the next focus change to it tries again.
     pub fn x11_focus_changed(&mut self, focused: Option<&WlSurface>) {
         let target = focused.and_then(|wl| self.windows.get(wl)).and_then(|i| i.window.x11_surface().cloned());
         let Some(focus) = self.xwayland.focus.as_ref() else { return };
@@ -621,7 +622,10 @@ impl State {
                 match focus.focus(&x11) {
                     Ok(true) => opusdm_ipc::debug_log!(LOG_TAG, "xwayland: X input focus on {:#x}", x11.window_id()),
                     Ok(false) => opusdm_ipc::debug_log!(LOG_TAG, "xwayland: {:#x} takes no input focus (input hint false, no WM_TAKE_FOCUS)", x11.window_id()),
-                    Err(e) => opusdm_ipc::err_log!(LOG_TAG, "xwayland: focus of {:#x}: {e}", x11.window_id()),
+                    Err(e) => {
+                        opusdm_ipc::err_log!(LOG_TAG, "xwayland: focus of {:#x}: {e}", x11.window_id());
+                        return;
+                    }
                 }
                 self.xwayland.focused = Some(x11.window_id());
             }

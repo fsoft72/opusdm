@@ -4438,7 +4438,7 @@ mod idle_client {
     use wayland_client::{
         delegate_noop,
         globals::{registry_queue_init, GlobalListContents},
-        protocol::{wl_registry, wl_seat::WlSeat, wl_surface::WlSurface},
+        protocol::{wl_compositor::WlCompositor, wl_registry, wl_seat::WlSeat, wl_surface::WlSurface},
         Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     };
     use wayland_protocols::ext::idle_notify::v1::client::{
@@ -4476,6 +4476,8 @@ mod idle_client {
     }
 
     delegate_noop!(IdleApp: ignore WlSeat);
+    delegate_noop!(IdleApp: ignore WlSurface);
+    delegate_noop!(IdleApp: WlCompositor);
     delegate_noop!(IdleApp: ExtIdleNotifierV1);
     delegate_noop!(IdleApp: ZwpIdleInhibitManagerV1);
     delegate_noop!(IdleApp: ZwpIdleInhibitorV1);
@@ -4489,6 +4491,7 @@ mod idle_client {
         seat: WlSeat,
         notifier: ExtIdleNotifierV1,
         inhibit: ZwpIdleInhibitManagerV1,
+        compositor: WlCompositor,
     }
 
     impl IdleClient {
@@ -4502,7 +4505,8 @@ mod idle_client {
             let seat = globals.bind::<WlSeat, _, _>(&qh, 1..=1, ()).expect("wl_seat");
             let notifier = globals.bind::<ExtIdleNotifierV1, _, _>(&qh, 1..=2, ()).expect("ext_idle_notifier_v1");
             let inhibit = globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()).expect("zwp_idle_inhibit_manager_v1");
-            IdleClient { conn, queue, qh, app: IdleApp::default(), seat, notifier, inhibit }
+            let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=4, ()).expect("wl_compositor");
+            IdleClient { conn, queue, qh, app: IdleApp::default(), seat, notifier, inhibit, compositor }
         }
 
         /// Asks an idle notification of `timeout_ms` (inhibitors count).
@@ -4517,6 +4521,19 @@ mod idle_client {
             let i = self.inhibit.create_inhibitor(surface, &self.qh, ());
             self.queue.roundtrip(&mut self.app).expect("roundtrip");
             i
+        }
+
+        /// A new surface with no role and no buffer.
+        pub fn bare_surface(&mut self) -> WlSurface {
+            let surface = self.compositor.create_surface(&self.qh, ());
+            self.queue.roundtrip(&mut self.app).expect("roundtrip");
+            surface
+        }
+
+        /// Destroys `surface`.
+        pub fn destroy_surface(&mut self, surface: WlSurface) {
+            surface.destroy();
+            self.queue.roundtrip(&mut self.app).expect("roundtrip");
         }
 
         /// Destroys `inhibitor`.
@@ -4631,6 +4648,22 @@ fn a_destroyed_inhibitor_stops_counting() {
     assert!(idle.app.events.is_empty(), "inhibited: no event expected");
     idle.uninhibit(inhibitor);
     assert!(idle.wait_event("idled", 0, Duration::from_secs(5)).is_some(), "no idled once the inhibitor is destroyed");
+}
+
+#[test]
+fn an_inhibitor_destroyed_after_its_surface_is_no_error() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let surface = idle.bare_surface();
+    let inhibitor = idle.inhibit(&surface);
+    idle.destroy_surface(surface);
+    // One frame tick (16 ms) drops the entry of the dead surface
+    idle.pump(Duration::from_millis(200));
+    idle.uninhibit(inhibitor);
+    assert!(comp.wait_log("destroyed after its surface (already dropped by the tick)", Duration::from_secs(2)), "no debug line for the legal order");
+    assert_eq!(comp.log_count("destroyed but not in the table"), 0, "a legal destroy order must not be logged as an error");
 }
 
 #[test]

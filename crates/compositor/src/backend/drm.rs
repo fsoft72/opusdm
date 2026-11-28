@@ -66,6 +66,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use smithay::{
@@ -1203,7 +1204,67 @@ fn _on_input(gpu: &SharedGpu, state: &mut State, event: InputEvent<LibinputInput
             state.pointer_button(event.button_code(), event.state() == ButtonState::Pressed, event.time_msec());
         }
         InputEvent::PointerAxis { event } => state.pointer_axis(axis_frame(&event)),
-        other => opusdm_ipc::debug_log!(LOG_TAG, "drm: libinput event ignored: {other:?}"),
+        other => _log_ignored_input(&other),
+    }
+}
+
+/// The kinds of libinput events the DRM backend drops, for the log.
+const IGNORED_KINDS: [&str; 5] = ["touch", "tablet", "gesture", "switch", "other"];
+
+/// How many events of each of `IGNORED_KINDS` were dropped in this run.
+/// Only the DRM event loop thread touches them (relaxed counters).
+static IGNORED_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The index in `IGNORED_KINDS` of a dropped event.
+fn _ignored_kind(event: &InputEvent<LibinputInputBackend>) -> usize {
+    match event {
+        InputEvent::TouchDown { .. }
+        | InputEvent::TouchMotion { .. }
+        | InputEvent::TouchUp { .. }
+        | InputEvent::TouchCancel { .. }
+        | InputEvent::TouchFrame { .. } => 0,
+        InputEvent::TabletToolAxis { .. }
+        | InputEvent::TabletToolProximity { .. }
+        | InputEvent::TabletToolTip { .. }
+        | InputEvent::TabletToolButton { .. } => 1,
+        InputEvent::GestureSwipeBegin { .. }
+        | InputEvent::GestureSwipeUpdate { .. }
+        | InputEvent::GestureSwipeEnd { .. }
+        | InputEvent::GesturePinchBegin { .. }
+        | InputEvent::GesturePinchUpdate { .. }
+        | InputEvent::GesturePinchEnd { .. }
+        | InputEvent::GestureHoldBegin { .. }
+        | InputEvent::GestureHoldEnd { .. } => 2,
+        InputEvent::SwitchToggle { .. } => 3,
+        _ => 4,
+    }
+}
+
+/// True for the counts that are logged: the first event of a kind, then
+/// 10, 100, 1000 ... (a few lines per run instead of one per event).
+fn _log_ignored_at(count: u64) -> bool {
+    let mut n = count;
+    while n >= 10 && n.is_multiple_of(10) {
+        n /= 10;
+    }
+    n == 1
+}
+
+/// Counts a libinput event the DRM backend does not handle and logs it
+/// (debug) only at the counts `_log_ignored_at` picks.
+fn _log_ignored_input(event: &InputEvent<LibinputInputBackend>) {
+    let kind = _ignored_kind(event);
+    let Some(counter) = IGNORED_COUNTS.get(kind) else {
+        opusdm_ipc::err_log!(LOG_TAG, "drm: libinput event ignored, kind {kind} has no counter: {event:?}");
+        return;
+    };
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if !_log_ignored_at(count) { return; }
+    let name = IGNORED_KINDS.get(kind).copied().unwrap_or("other");
+    if count == 1 {
+        opusdm_ipc::debug_log!(LOG_TAG, "drm: libinput {name} events are ignored (first one: {event:?}); only counts are logged from now on");
+    } else {
+        opusdm_ipc::debug_log!(LOG_TAG, "drm: {count} libinput {name} events ignored so far");
     }
 }
 
@@ -1214,6 +1275,14 @@ mod tests {
     /// A mode of `width` x `height` at `hz` Hz.
     fn mode(width: i32, height: i32, hz: i32) -> ModeInfo {
         ModeInfo { width, height, refresh: hz * 1000 }
+    }
+
+    #[test]
+    fn ignored_input_is_logged_at_the_first_event_and_powers_of_ten() {
+        let logged = (1..=10_000).filter(|c| _log_ignored_at(*c)).collect::<Vec<u64>>();
+        assert_eq!(logged, vec![1, 10, 100, 1000, 10_000]);
+        assert!(!_log_ignored_at(0) && !_log_ignored_at(20) && !_log_ignored_at(110));
+        assert_eq!(IGNORED_KINDS.len(), IGNORED_COUNTS.len());
     }
 
     #[test]
