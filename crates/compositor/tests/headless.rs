@@ -3734,3 +3734,45 @@ fn a_double_click_on_the_title_maximizes_an_x11_window() {
     let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g.2 > 1800 && g.3 > 1000);
     assert!(ok, "the X11 window is {geo:?}, not maximized");
 }
+
+#[test]
+fn minimizing_the_last_x11_window_clears_the_x_input_focus() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("minimizable"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "minimizable");
+    let reply = ipc_request(&comp, "window/minimize", json!({"id": listed["id"], "state": true}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while x.input_focus() != x11rb::NONE {
+        assert!(Instant::now() < deadline, "the X focus stayed on {:#x} after the minimize", x.input_focus());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_maximized_x11_window_follows_a_new_exclusive_zone() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("refilled"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "refilled");
+    let (fx, fy, _, _) = geometry_of(&listed);
+    let (_, cy, _, _) = x.root_geometry(win);
+    let title = (fx + 60, (fy + i64::from(cy)) / 2);
+    for _ in 0..2 {
+        let reply = ipc_request(&comp, "debug/click", json!({"x": title.0, "y": title.1}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g.2 > 1800 && g.3 > 1000);
+    assert!(ok, "not maximized: {geo:?}");
+    let (_, top_before, _, h_before) = geo;
+    let mut c = TestClient::new(&comp);
+    c.map_layer(Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30, KeyboardInteractivity::None);
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g.1 == top_before + 30 && g.3 == h_before - 30);
+    assert!(ok, "the maximized X11 window did not leave room for the zone: {geo:?} (before y {top_before}, h {h_before})");
+    let w = wait_listed(&comp, "refilled");
+    assert_eq!(geometry_of(&w), (0, 30, 1920, 1050), "{w}");
+    assert_eq!(comp.log_count("not found, not reconfigured"), 0, "refill logged an error");
+}

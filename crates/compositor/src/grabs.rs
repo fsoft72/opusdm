@@ -27,7 +27,7 @@ use smithay::{
 use crate::decor::geometry::frame_rect;
 use crate::geometry::{resize_rect, Edges, Rect, MIN_WINDOW_SIZE};
 use crate::state::{State, LOG_TAG};
-use crate::xwayland::{configure_x11, is_override_redirect, window_wl};
+use crate::xwayland::{configure_x11, is_override_redirect, window_wl, x11_size_in_hints};
 
 /// Where a window is in an interactive resize; kept in `WindowInfo` so the
 /// commits of the client can move the window when it is resized by its top
@@ -350,6 +350,11 @@ impl PointerGrab<State> for ResizeGrab {
             }
             let delta = (event.location - self.start_data.location).to_i32_round();
             let r = resize_rect(self.initial, self.edges, delta.x, delta.y, MIN_WINDOW_SIZE);
+            // WM_NORMAL_HINTS min / max; the edges opposite to a dragged top / left edge stay.
+            let hint = |s: Option<smithay::utils::Size<i32, Logical>>| s.map(|s| (s.w, s.h));
+            let (w, h) = x11_size_in_hints((r.w, r.h), hint(x11.min_size()), hint(x11.max_size()));
+            let (x, y) = resized_origin(self.initial, self.edges, (w, h));
+            let r = Rect { x, y, w, h };
             self.last_size = (r.w, r.h);
             configure_x11(&x11, r);
             if data.space.element_location(&self.window).map(|p| (p.x, p.y)) != Some((r.x, r.y)) {

@@ -524,7 +524,12 @@ impl State {
     /// `area` (the area minus the frame insets of a decorated window) and
     /// moves it there when it is mapped; `what` names the fill (or snap)
     /// state in the logs.
+    /// An X11 window goes through `x11_refill` (configured in X).
     pub(crate) fn refill_window(&mut self, wl: &WlSurface, area: Rect, what: &str) {
+        if self.windows.get(wl).is_some_and(|info| info.window.is_x11()) {
+            self.x11_refill(wl, area, what);
+            return;
+        }
         let area = self.client_rect_in(wl, area);
         let window = self.mapped_window(wl);
         // The table has every toplevel: mapped, unmapped or hidden.

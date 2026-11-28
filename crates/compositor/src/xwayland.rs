@@ -210,14 +210,47 @@ impl XFocus {
 /// Highest X display number tried (Smithay's own search stops there too).
 const LAST_DISPLAY: u32 = 32;
 
-/// True when the display `number` looks taken: its lock file or its
-/// socket file exists. Smithay, asked to choose, removes the socket file of
-/// a display whose lock it could take (a server without a lock file, or
-/// one in another `/tmp` namespace): the compositor chooses itself and
-/// never hands Smithay a display whose socket exists, so a live X server's
-/// socket is never removed.
+/// Where the X lock files and the `.X11-unix` socket folder are.
+const X11_TMP: &str = "/tmp";
+
+/// True when the display `number` looks taken (`_display_taken_in` under
+/// `X11_TMP`). Smithay, asked to choose, removes the socket file of a
+/// display whose lock it could take (a server without a lock file, or one
+/// in another `/tmp` namespace): the compositor chooses itself and never
+/// hands Smithay a display whose socket exists, so a live X server's socket
+/// is never removed.
 fn _display_taken(number: u32) -> bool {
-    std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists() || std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+    _display_taken_in(std::path::Path::new(X11_TMP), number)
+}
+
+/// True when the display `number` looks taken under `root`: its lock file
+/// `.X{N}-lock` or its socket `.X11-unix/X{N}` is there (a dangling symlink
+/// counts), or either cannot be checked (any error but "not found").
+fn _display_taken_in(root: &std::path::Path, number: u32) -> bool {
+    let present = |path: std::path::PathBuf| match std::fs::symlink_metadata(&path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            opusdm_ipc::debug_log!(LOG_TAG, "xwayland: {} cannot be checked ({e}): display :{number} skipped", path.display());
+            true
+        }
+    };
+    present(root.join(format!(".X{number}-lock"))) || present(root.join(".X11-unix").join(format!("X{number}")))
+}
+
+/// `size` kept inside the X11 size hints `min` / `max` (`WM_NORMAL_HINTS`;
+/// a missing or non-positive bound is no bound).
+pub fn x11_size_in_hints(size: (i32, i32), min: Option<(i32, i32)>, max: Option<(i32, i32)>) -> (i32, i32) {
+    let (mut w, mut h) = size;
+    if let Some((mw, mh)) = max {
+        if mw > 0 { w = w.min(mw); }
+        if mh > 0 { h = h.min(mh); }
+    }
+    if let Some((mw, mh)) = min {
+        if mw > 0 { w = w.max(mw); }
+        if mh > 0 { h = h.max(mh); }
+    }
+    (w, h)
 }
 
 /// Spawns Xwayland on the first free display (`_display_taken`; one whose
@@ -478,6 +511,30 @@ impl State {
         focus.kill(id)?;
         opusdm_ipc::debug_log!(LOG_TAG, "xwayland: {id:#x} has no WM_DELETE_WINDOW, its client was killed");
         Ok(())
+    }
+
+    /// `refill_window` for the X11 window with the surface `wl`: it is
+    /// configured to the client rectangle of `area` (`client_rect_in`) and
+    /// moved there when it is shown (a hidden one shows there); `what`
+    /// names the fill (or snap, rehome) state in the logs.
+    pub fn x11_refill(&mut self, wl: &WlSurface, area: Rect, what: &str) {
+        let target = self.client_rect_in(wl, area);
+        let Some(info) = self.windows.get_mut(wl) else {
+            opusdm_ipc::err_log!(LOG_TAG, "xwayland: {what} refill of {}: not in the window table", wl.id());
+            return;
+        };
+        let window = info.window.clone();
+        let Some(x11) = window.x11_surface() else {
+            opusdm_ipc::err_log!(LOG_TAG, "xwayland: {what} refill of {}: not an X11 window", wl.id());
+            return;
+        };
+        configure_x11(x11, target);
+        if self.space.element_location(&window).is_some() {
+            self.move_window(&window, (target.x, target.y));
+        } else {
+            info.last_position = Some((target.x, target.y));
+        }
+        opusdm_ipc::debug_log!(LOG_TAG, "xwayland: {what} X11 window {:#x} refilled to {target:?}", x11.window_id());
     }
 
     /// Puts the X11 window with the surface `wl` in (`on`) or out of the
@@ -1038,6 +1095,29 @@ mod tests {
         assert_eq!(clamp_frame(Rect { x: -50, y: 0, w: 400, h: 300 }, AREA), Rect { x: 0, y: 40, w: 400, h: 300 });
         assert_eq!(clamp_frame(Rect { x: 1800, y: 1000, w: 400, h: 300 }, AREA), Rect { x: 1520, y: 780, w: 400, h: 300 });
         assert_eq!(clamp_frame(Rect { x: 10, y: 10, w: 4000, h: 3000 }, AREA), Rect { x: 0, y: 40, w: 1920, h: 1040 });
+    }
+
+    #[test]
+    fn a_display_is_free_only_when_neither_its_lock_nor_its_socket_is_there() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".X11-unix")).unwrap();
+        assert!(!_display_taken_in(root.path(), 3));
+        std::fs::write(root.path().join(".X3-lock"), "").unwrap();
+        assert!(_display_taken_in(root.path(), 3));
+        std::fs::write(root.path().join(".X11-unix").join("X4"), "").unwrap();
+        assert!(_display_taken_in(root.path(), 4));
+        std::os::unix::fs::symlink(root.path().join("nowhere"), root.path().join(".X11-unix").join("X5")).unwrap();
+        assert!(_display_taken_in(root.path(), 5), "a dangling symlink counts as taken");
+        std::os::unix::fs::symlink(root.path().join("nowhere"), root.path().join(".X6-lock")).unwrap();
+        assert!(_display_taken_in(root.path(), 6));
+    }
+
+    #[test]
+    fn a_size_is_kept_inside_the_x11_size_hints() {
+        assert_eq!(x11_size_in_hints((500, 400), None, None), (500, 400));
+        assert_eq!(x11_size_in_hints((100, 50), Some((200, 120)), None), (200, 120));
+        assert_eq!(x11_size_in_hints((900, 900), None, Some((640, 480))), (640, 480));
+        assert_eq!(x11_size_in_hints((900, 10), Some((0, 20)), Some((0, 0))), (900, 20), "zero bounds are no bounds");
     }
 
     #[test]

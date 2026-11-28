@@ -668,9 +668,13 @@ impl State {
         if let Some(target) = &target {
             self._end_foreign_popup_grab(&keyboard, target);
         }
+        let to_nothing = target.is_none();
         keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         // Smithay's `focus_changed` does not run when the keyboard goes to nothing.
         self.update_selection_focus();
+        if to_nothing {
+            self.x11_focus_changed(None);
+        }
         for toplevel in self.space.elements().filter_map(|w| w.toplevel()) {
             toplevel.send_pending_configure();
         }
