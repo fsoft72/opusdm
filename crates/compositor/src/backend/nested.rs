@@ -7,9 +7,12 @@
 //! signal sets `State::quit`; the next frame tick stops the loop, `run`
 //! returns, and dropping `LoopData` disconnects every client.
 //!
-//! Screen captures (wlr-screencopy): every frame tick, after the window is
-//! drawn, the captures queued in `State` are answered by
-//! `capture::service_captures` from the same scene as the window.
+//! Screen captures (wlr-screencopy, ext-image-copy-capture): every frame
+//! tick, after the window is drawn, the captures queued in `State` are
+//! answered by `capture::service_captures` from the same scene as the
+//! window. The host window shows a named cursor itself, so the captures
+//! that paint cursors get the software arrow of the DRM backend
+//! (`Frame::capture_arrow`, drawn once at startup).
 //!
 //! Layouts (`screens.json`, `outputs/apply`): one monitor, `NESTED-1`, the
 //! size of the host window (`NestedScreens`); only its position is applied,
@@ -23,7 +26,7 @@ use smithay::{
     backend::{
         egl::EGLDevice,
         input::{AbsolutePositionEvent, ButtonState, Event, InputEvent, KeyState, KeyboardKeyEvent, PointerButtonEvent},
-        renderer::{damage::OutputDamageTracker, gles::GlesRenderer, ImportDma, ImportMemWl},
+        renderer::{damage::OutputDamageTracker, element::memory::MemoryRenderBuffer, gles::GlesRenderer, ImportDma, ImportMemWl},
         winit::{self, WinitEvent, WinitGraphicsBackend, WinitInput},
     },
     desktop::{layer_map_for_output, utils::send_frames_surface_tree},
@@ -91,6 +94,10 @@ struct Frame {
     presented: bool,
     /// What the scene keeps between frames (snap preview, title bars).
     scene: SceneCache,
+    /// The arrow drawn for a named cursor into the captures that paint
+    /// cursors (`None` when drawing it failed, logged: then only client
+    /// cursor surfaces are painted).
+    capture_arrow: Option<MemoryRenderBuffer>,
 }
 
 /// Runs the compositor in a window of the host session until the window is
@@ -129,6 +136,7 @@ pub fn run(args: &Args, xwayland: bool) -> Result<(), String> {
         errors: ErrorThrottle::default(),
         presented: false,
         scene: SceneCache::default(),
+        capture_arrow: _capture_arrow(),
     };
     let signal = event_loop.get_signal();
     event_loop
@@ -357,10 +365,22 @@ fn _render(frame: &mut Frame, state: &mut State) {
         frame.damage = OutputDamageTracker::new(size, f64::from(DRAW_SCALE), RENDER_TRANSFORM);
         frame.damage_size = size;
     }
-    let Frame { backend, damage, errors, presented, scene, .. } = frame;
+    let Frame { backend, damage, errors, presented, scene, capture_arrow, .. } = frame;
     let parts = scene.parts(state, errors);
     _render_window(backend, damage, presented, state, &parts, errors);
-    service_captures(backend.renderer(), state, &parts, errors);
+    service_captures(backend.renderer(), state, &parts, errors, capture_arrow.as_ref());
+}
+
+/// The arrow of the captures that paint cursors (the DRM software cursor);
+/// `None` (logged) when it cannot be drawn.
+fn _capture_arrow() -> Option<MemoryRenderBuffer> {
+    match super::drm::cursor_image() {
+        Ok(image) => Some(image),
+        Err(e) => {
+            opusdm_ipc::err_log!(LOG_TAG, "capture cursor arrow not drawn ({e}): captures that paint cursors get only client cursor surfaces");
+            None
+        }
+    }
 }
 
 /// Draws the scene `parts` and the client surfaces into the host window:

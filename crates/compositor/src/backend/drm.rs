@@ -147,8 +147,9 @@ const COLOR_FORMATS: [Fourcc; 2] = [Fourcc::Abgr8888, Fourcc::Argb8888];
 /// Size of the software cursor image, in logical pixels.
 const CURSOR_SIZE: (i32, i32) = (16, 24);
 
-/// The pixel of the cursor image that is at the pointer position.
-const CURSOR_HOTSPOT: (f64, f64) = (1.0, 1.0);
+/// The pixel of the cursor image that is at the pointer position (also
+/// used by `capture` for the pointer of the captures that paint cursors).
+pub(super) const CURSOR_HOTSPOT: (f64, f64) = (1.0, 1.0);
 
 /// Make and model given to the output (no EDID parsing in this stage).
 const UNKNOWN: &str = "Unknown";
@@ -463,7 +464,7 @@ fn _open_output(session: &mut LibSeatSession, libinput: Libinput) -> Result<Open
     opusdm_ipc::debug_log!(LOG_TAG, "drm: output {} at {}x{}@{}", output.name(), mode.size().0, mode.size().1, mode.vrefresh());
     let compositor = _new_compositor(&mut device, &gbm, &renderer, &output, &connector, crtc, mode)?;
     let first = DrmOutput { output: output.clone(), crtc, compositor, pending_since: None };
-    let cursor = match _cursor_image() {
+    let cursor = match cursor_image() {
         Ok(image) => Some(image),
         Err(e) => {
             opusdm_ipc::err_log!(LOG_TAG, "drm: software cursor not drawn ({e}): only client cursors are shown");
@@ -629,8 +630,9 @@ fn _create_dmabuf_global(gpu: &Gpu, state: &mut State) -> Option<DmabufGlobal> {
 }
 
 /// The software cursor: a black arrow with a white border, its tip at
-/// `CURSOR_HOTSPOT`.
-fn _cursor_image() -> Result<MemoryRenderBuffer, String> {
+/// `CURSOR_HOTSPOT` (also drawn by the nested backend into the captures
+/// that paint cursors).
+pub(super) fn cursor_image() -> Result<MemoryRenderBuffer, String> {
     paint_buffer_with_alpha("cursor", CURSOR_SIZE, DRAW_SCALE, |cr| {
         let points = [(1.0, 1.0), (1.0, 18.0), (5.0, 14.0), (8.0, 21.0), (11.0, 20.0), (8.0, 13.5), (13.5, 13.5)];
         for (index, (x, y)) in points.iter().enumerate() {
@@ -752,7 +754,7 @@ fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
         primary_drawn |= out.output == primary;
     }
     if primary_drawn || !has_primary {
-        service_captures(renderer, &mut data.state, &parts, errors);
+        service_captures(renderer, &mut data.state, &parts, errors, cursor.as_ref());
         data.state.send_frames();
         _send_cursor_frame(&data.state);
     }
@@ -1408,7 +1410,7 @@ mod tests {
 
     #[test]
     fn the_cursor_arrow_has_its_tip_at_the_hotspot_and_a_transparent_corner() {
-        let mut image = _cursor_image().expect("the arrow is drawn");
+        let mut image = cursor_image().expect("the arrow is drawn");
         let bytes = crate::draw::buffer_bytes(&mut image);
         let width = usize::try_from(CURSOR_SIZE.0).unwrap();
         assert_eq!(bytes.len(), width * usize::try_from(CURSOR_SIZE.1).unwrap() * 4);

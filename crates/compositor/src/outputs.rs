@@ -337,7 +337,8 @@ impl State {
     /// its area again there; every other window that reached into the
     /// removed area is moved fully inside the usable area of its own output;
     /// an open switcher shown there moves to the primary output; the pointer
-    /// moves onto that output when it was on the removed one. The active
+    /// moves onto that output when it was on the removed one; its
+    /// ext-image-copy-capture sessions stop (`stop_image_captures_of_output`). The active
     /// window stays as it is (no window is unmapped). Its global is disabled
     /// now and destroyed later (`refresh`).
     pub fn remove_output(&mut self, name: &str) -> Result<(), String> {
@@ -370,6 +371,7 @@ impl State {
         self.end_grabs(time, "output removed");
         let (output, global) = self.outputs.remove(name, Instant::now())?;
         self.display_handle.disable_global::<State>(global);
+        self.stop_image_captures_of_output(&output, &format!("output {name} removed"));
         crate::shell::layer::close_layers_of_output(self, &output);
         self.space.unmap_output(&output);
         let target = self.outputs.primary().clone();

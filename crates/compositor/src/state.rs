@@ -54,6 +54,7 @@ use crate::menu::WindowMenu;
 use crate::outputs::OutputSet;
 use crate::protocols::foreign_toplevel::ForeignToplevels;
 use crate::protocols::foreign_toplevel_list::ForeignToplevelList;
+use crate::protocols::image_capture::ImageCapture;
 use crate::protocols::screencopy::Screencopy;
 use crate::protocols::workspace::Workspaces;
 use crate::selection::Drag;
@@ -286,6 +287,10 @@ pub struct State {
     /// The `zwlr_screencopy_manager_v1` global and the copies waiting for
     /// the backend (serviced once per loop iteration, see `screencopy`).
     pub screencopy: Screencopy,
+    /// The ext-image-copy-capture globals (copy capture manager, output
+    /// source manager), the live sessions and the frames waiting for the
+    /// backend (serviced once per frame tick, see `image_capture`).
+    pub image_capture: ImageCapture,
     /// `compositor.json` as last read (startup or IPC `reload`).
     pub config: CompositorConfig,
     /// The window manager part of `desktop.json` as last read (startup or
@@ -390,6 +395,7 @@ impl State {
         let foreign_toplevel_list = ForeignToplevelList::new(display);
         let workspaces = Workspaces::new(display);
         let screencopy = Screencopy::new(display);
+        let image_capture = ImageCapture::new(display);
         let xwayland_shell_state = XWaylandShellState::new::<State>(display);
         let idle = crate::idle::Idle::new(display);
         let mut space = Space::default();
@@ -439,6 +445,7 @@ impl State {
             foreign_toplevel_list,
             workspaces,
             screencopy,
+            image_capture,
             config: CompositorConfig::default(),
             wm: WmSettings::default(),
             hotkeys: HotkeyTable::new(&CompositorConfig::default()),
@@ -562,9 +569,10 @@ impl State {
     /// answers them on its next frame, with a fresh render. Set by the DRM
     /// backend on a session pause / resume and by `debug/session` on
     /// headless; independent of the `debug/screencopy` hold. One debug line
-    /// per change, with the number of captures held.
+    /// per change, with the number of captures held (screencopy copies and
+    /// ext-image-copy-capture frames).
     pub fn set_captures_paused(&mut self, paused: bool) {
-        let held = self.screencopy.pending_count();
+        let held = self.screencopy.pending_count() + self.image_capture.pending_count();
         if self.captures_paused == paused {
             opusdm_ipc::debug_log!(LOG_TAG, "captures paused {paused}: no change ({held} held)");
             return;

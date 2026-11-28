@@ -5127,3 +5127,640 @@ fn an_x11_window_has_an_ext_handle_that_closes_on_unmap_and_is_new_when_it_maps_
     assert_ne!(again, foreign_id, "a new WindowId, a new handle");
     assert_eq!(wait_listed(&comp, "x11 renamed")["foreign_id"], again.as_str());
 }
+
+/// A raw ext-image-copy-capture client (and a wlr-screencopy one for the
+/// pause carry test): binds every `wl_output` (by name), the output source
+/// manager and the copy capture manager, and records every session and
+/// frame event. Buffers are shm files of the test (read back with
+/// `read_at`, no mapping).
+mod image_capture_client {
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::FileExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use wayland_client::{
+        backend::ObjectId,
+        globals::{registry_queue_init, GlobalListContents},
+        protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
+        Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    };
+    use wayland_protocols::ext::image_capture_source::v1::client::{
+        ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+    };
+    use wayland_protocols::ext::image_copy_capture::v1::client::{
+        ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+        ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+        ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+    };
+    use wayland_protocols_wlr::screencopy::v1::client::{
+        zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
+        zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    };
+
+    /// Poll step while waiting for an event.
+    const POLL_STEP_MS: i32 = 10;
+
+    /// Byte a buffer is filled with before the capture, so a pixel the
+    /// compositor did not write is visible.
+    const FILL: u8 = 0x55;
+
+    /// What a session told the client so far.
+    #[derive(Debug, Clone, Default)]
+    pub struct SessionEvents {
+        /// Every `buffer_size`, in order.
+        pub sizes: Vec<(u32, u32)>,
+        /// Every `shm_format` code, in order.
+        pub shm_formats: Vec<u32>,
+        /// Number of `dmabuf_device` / `dmabuf_format` events.
+        pub dmabuf: u32,
+        /// Number of `done` events.
+        pub done: u32,
+        /// True once `stopped` came.
+        pub stopped: bool,
+    }
+
+    /// What a frame told the client so far.
+    #[derive(Debug, Clone, Default)]
+    pub struct FrameEvents {
+        /// The `transform` code.
+        pub transform: Option<u32>,
+        /// Every `damage` box.
+        pub damage: Vec<(i32, i32, i32, i32)>,
+        /// A `presentation_time` came.
+        pub presented: bool,
+        /// A `ready` came.
+        pub ready: bool,
+        /// The `failed` reason code.
+        pub failed: Option<u32>,
+    }
+
+    /// What a wlr-screencopy frame told the client so far.
+    #[derive(Debug, Clone, Default)]
+    pub struct ScreencopyEvents {
+        /// The `buffer` event: width and height.
+        pub buffer: Option<(u32, u32)>,
+        /// `buffer_done` came.
+        pub buffer_done: bool,
+        /// `ready` came.
+        pub ready: bool,
+        /// `failed` came.
+        pub failed: bool,
+    }
+
+    /// Every event received, by object id.
+    #[derive(Default)]
+    pub struct CaptureApp {
+        /// Output name by `wl_output` id (v4 `name` event).
+        names: HashMap<ObjectId, String>,
+        pub sessions: HashMap<ObjectId, SessionEvents>,
+        pub frames: HashMap<ObjectId, FrameEvents>,
+        pub screencopies: HashMap<ObjectId, ScreencopyEvents>,
+    }
+
+    /// A shm buffer of the test: the file, the pool and the buffer.
+    pub struct ShmBuffer {
+        file: File,
+        _pool: wl_shm_pool::WlShmPool,
+        pub buffer: wl_buffer::WlBuffer,
+        stride: i32,
+        height: i32,
+    }
+
+    impl ShmBuffer {
+        /// The bytes of the buffer now (rows of `stride` bytes).
+        pub fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; usize::try_from(self.stride * self.height).expect("size")];
+            self.file.read_exact_at(&mut out, 0).expect("read the shm file");
+            out
+        }
+    }
+
+    /// A capture session and its last frame.
+    pub struct Session {
+        pub session: ExtImageCopyCaptureSessionV1,
+        _source: ExtImageCaptureSourceV1,
+    }
+
+    /// A frame with the buffer it was given.
+    pub struct Frame {
+        pub frame: ExtImageCopyCaptureFrameV1,
+        pub buffer: Option<ShmBuffer>,
+    }
+
+    /// The capture client.
+    pub struct CaptureClient {
+        conn: Connection,
+        queue: EventQueue<CaptureApp>,
+        qh: QueueHandle<CaptureApp>,
+        outputs: Vec<wl_output::WlOutput>,
+        shm: wl_shm::WlShm,
+        pub sources: ExtOutputImageCaptureSourceManagerV1,
+        pub manager: ExtImageCopyCaptureManagerV1,
+        screencopy: ZwlrScreencopyManagerV1,
+        pub app: CaptureApp,
+    }
+
+    impl CaptureClient {
+        /// Connects to `socket` and binds the outputs, `wl_shm`, both
+        /// capture globals (version 1) and the screencopy manager.
+        pub fn new(socket: &Path) -> CaptureClient {
+            let conn = crate::common::connect_path(socket);
+            let (globals, queue) = registry_queue_init::<CaptureApp>(&conn).expect("registry");
+            let qh = queue.handle();
+            let outputs: Vec<wl_output::WlOutput> = globals
+                .contents()
+                .clone_list()
+                .iter()
+                .filter(|g| g.interface == "wl_output")
+                .map(|g| globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, g.version.min(4), &qh, ()))
+                .collect();
+            let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ()).expect("wl_shm");
+            let sources = globals.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ()).expect("ext_output_image_capture_source_manager_v1");
+            let manager = globals.bind::<ExtImageCopyCaptureManagerV1, _, _>(&qh, 1..=1, ()).expect("ext_image_copy_capture_manager_v1");
+            let screencopy = globals.bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 3..=3, ()).expect("zwlr_screencopy_manager_v1");
+            let mut client = CaptureClient { conn, queue, qh, outputs, shm, sources, manager, screencopy, app: CaptureApp::default() };
+            client.roundtrip();
+            client
+        }
+
+        /// Sends a sync and handles every event up to its answer.
+        pub fn roundtrip(&mut self) {
+            self.queue.roundtrip(&mut self.app).expect("roundtrip");
+        }
+
+        /// The bound `wl_output` named `name`.
+        pub fn output(&self, name: &str) -> wl_output::WlOutput {
+            let found = self.outputs.iter().find(|o| self.app.names.get(&o.id()).is_some_and(|n| n == name));
+            found.cloned().unwrap_or_else(|| panic!("no wl_output named {name}: {:?}", self.app.names))
+        }
+
+        /// A session on the output `name` (`paint_cursors` or not); waits
+        /// for its first `done` or `stopped`.
+        pub fn session(&mut self, name: &str, paint_cursors: bool) -> Session {
+            let output = self.output(name);
+            let source = self.sources.create_source(&output, &self.qh, ());
+            let options = if paint_cursors {
+                ext_image_copy_capture_manager_v1::Options::PaintCursors
+            } else {
+                ext_image_copy_capture_manager_v1::Options::empty()
+            };
+            let session = self.manager.create_session(&source, options, &self.qh, ());
+            self.app.sessions.insert(session.id(), SessionEvents::default());
+            let id = session.id();
+            let ok = self.wait_until(Duration::from_secs(3), |app| app.sessions.get(&id).is_some_and(|s| s.done > 0 || s.stopped));
+            assert!(ok, "the session got neither done nor stopped");
+            Session { session, _source: source }
+        }
+
+        /// What `session` told the client so far.
+        pub fn session_events(&self, session: &Session) -> SessionEvents {
+            self.app.sessions.get(&session.session.id()).cloned().expect("known session")
+        }
+
+        /// A new frame of `session`.
+        pub fn frame(&mut self, session: &Session) -> Frame {
+            let frame = session.session.create_frame(&self.qh, ());
+            self.app.frames.insert(frame.id(), FrameEvents::default());
+            Frame { frame, buffer: None }
+        }
+
+        /// A new shm buffer of `size` and `format` (stride `width * 4`),
+        /// filled with `FILL`.
+        pub fn buffer(&mut self, size: (i32, i32), format: wl_shm::Format) -> ShmBuffer {
+            let stride = size.0 * 4;
+            let len = usize::try_from(stride * size.1).expect("size");
+            let file = tempfile::tempfile().expect("shm file");
+            file.write_all_at(&vec![FILL; len], 0).expect("fill the shm file");
+            let pool = self.shm.create_pool(file.as_fd(), stride * size.1, &self.qh, ());
+            let buffer = pool.create_buffer(0, size.0, size.1, stride, format, &self.qh, ());
+            ShmBuffer { file, _pool: pool, buffer, stride, height: size.1 }
+        }
+
+        /// Attaches a new buffer of `size` and `format`, damages it whole
+        /// and sends `capture`, without waiting.
+        pub fn send_capture(&mut self, frame: &mut Frame, size: (i32, i32), format: wl_shm::Format) {
+            let buffer = self.buffer(size, format);
+            frame.frame.attach_buffer(&buffer.buffer);
+            frame.frame.damage_buffer(0, 0, size.0, size.1);
+            frame.frame.capture();
+            frame.buffer = Some(buffer);
+            self.conn.flush().expect("flush");
+        }
+
+        /// What `frame` told the client so far.
+        pub fn frame_events(&self, frame: &Frame) -> FrameEvents {
+            self.app.frames.get(&frame.frame.id()).cloned().expect("known frame")
+        }
+
+        /// Waits at most `timeout` for `ready` or `failed` on `frame`. True when one came.
+        pub fn wait_answer(&mut self, frame: &Frame, timeout: Duration) -> bool {
+            let id = frame.frame.id();
+            self.wait_until(timeout, |app| app.frames.get(&id).is_some_and(|f| f.ready || f.failed.is_some()))
+        }
+
+        /// Destroys `frame` (its buffer goes with it).
+        pub fn destroy_frame(&mut self, frame: Frame) {
+            frame.frame.destroy();
+            drop(frame.buffer);
+            self.conn.flush().expect("flush");
+        }
+
+        /// A whole frame of `session` into a buffer of `size` (Xrgb8888):
+        /// the events and, on `ready`, the bytes. The frame is destroyed.
+        pub fn capture(&mut self, session: &Session, size: (i32, i32)) -> (FrameEvents, Option<Vec<u8>>) {
+            let mut frame = self.frame(session);
+            self.send_capture(&mut frame, size, wl_shm::Format::Xrgb8888);
+            assert!(self.wait_answer(&frame, Duration::from_secs(3)), "the frame got neither ready nor failed");
+            let events = self.frame_events(&frame);
+            let bytes = events.ready.then(|| frame.buffer.as_ref().expect("buffer").bytes());
+            self.destroy_frame(frame);
+            (events, bytes)
+        }
+
+        /// A wlr-screencopy frame of the output `name` with `copy` sent
+        /// into a buffer of the announced size, without waiting for the answer.
+        pub fn screencopy_send(&mut self, name: &str) -> (ZwlrScreencopyFrameV1, ShmBuffer) {
+            let output = self.output(name);
+            let frame = self.screencopy.capture_output(0, &output, &self.qh, ());
+            self.app.screencopies.insert(frame.id(), ScreencopyEvents::default());
+            let id = frame.id();
+            assert!(self.wait_until(Duration::from_secs(3), |app| app.screencopies.get(&id).is_some_and(|e| e.buffer_done || e.failed)));
+            let (w, h) = self.app.screencopies.get(&id).and_then(|e| e.buffer).expect("buffer event");
+            let buffer = self.buffer((w as i32, h as i32), wl_shm::Format::Xrgb8888);
+            frame.copy(&buffer.buffer);
+            self.conn.flush().expect("flush");
+            (frame, buffer)
+        }
+
+        /// Waits at most `timeout` until `done` is true for what was received.
+        pub fn wait_until(&mut self, timeout: Duration, done: impl Fn(&CaptureApp) -> bool) -> bool {
+            let end = Instant::now() + timeout;
+            loop {
+                self._read_once();
+                if done(&self.app) { return true; }
+                if Instant::now() >= end { return false; }
+            }
+        }
+
+        /// Dispatches what is queued, then reads the socket for at most one poll step.
+        fn _read_once(&mut self) {
+            self.queue.flush().expect("flush");
+            self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+            let Some(guard) = self.queue.prepare_read() else { return };
+            let mut fd = libc::pollfd { fd: self.conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut fd, 1, POLL_STEP_MS) };
+            if ready > 0 {
+                let _ = guard.read();
+            }
+            self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+        }
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for CaptureApp {
+        /// Globals are bound once at startup: later ones are ignored.
+        fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<wl_output::WlOutput, ()> for CaptureApp {
+        /// Records the output name.
+        fn event(app: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let wl_output::Event::Name { name } = event {
+                app.names.insert(output.id(), name);
+            }
+        }
+    }
+
+    impl Dispatch<wl_shm::WlShm, ()> for CaptureApp {
+        /// The format list is not used.
+        fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for CaptureApp {
+        /// No events.
+        fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, ()> for CaptureApp {
+        /// `release` is unused by the capture protocols.
+        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for CaptureApp {
+        /// No events.
+        fn event(_: &mut Self, _: &ExtOutputImageCaptureSourceManagerV1, _: <ExtOutputImageCaptureSourceManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtImageCaptureSourceV1, ()> for CaptureApp {
+        /// No events.
+        fn event(_: &mut Self, _: &ExtImageCaptureSourceV1, _: <ExtImageCaptureSourceV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for CaptureApp {
+        /// No events.
+        fn event(_: &mut Self, _: &ExtImageCopyCaptureManagerV1, _: ext_image_copy_capture_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureApp {
+        /// Records the session events.
+        fn event(app: &mut Self, session: &ExtImageCopyCaptureSessionV1, event: ext_image_copy_capture_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            use ext_image_copy_capture_session_v1::Event;
+            let entry = app.sessions.entry(session.id()).or_default();
+            match event {
+                Event::BufferSize { width, height } => entry.sizes.push((width, height)),
+                Event::ShmFormat { format } => entry.shm_formats.push(match format {
+                    WEnum::Value(f) => f as u32,
+                    WEnum::Unknown(f) => f,
+                }),
+                Event::DmabufDevice { .. } | Event::DmabufFormat { .. } => entry.dmabuf += 1,
+                Event::Done => entry.done += 1,
+                Event::Stopped => entry.stopped = true,
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for CaptureApp {
+        /// Records the frame events; nothing may follow `ready` or `failed`.
+        fn event(app: &mut Self, frame: &ExtImageCopyCaptureFrameV1, event: ext_image_copy_capture_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            use ext_image_copy_capture_frame_v1::Event;
+            let entry = app.frames.entry(frame.id()).or_default();
+            assert!(!entry.ready && entry.failed.is_none(), "event {event:?} after the answer");
+            match event {
+                Event::Transform { transform } => entry.transform = Some(match transform {
+                    WEnum::Value(t) => t as u32,
+                    WEnum::Unknown(t) => t,
+                }),
+                Event::Damage { x, y, width, height } => entry.damage.push((x, y, width, height)),
+                Event::PresentationTime { .. } => entry.presented = true,
+                Event::Ready => entry.ready = true,
+                Event::Failed { reason } => entry.failed = Some(match reason {
+                    WEnum::Value(r) => r as u32,
+                    WEnum::Unknown(r) => r,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZwlrScreencopyManagerV1, ()> for CaptureApp {
+        /// No events.
+        fn event(_: &mut Self, _: &ZwlrScreencopyManagerV1, _: <ZwlrScreencopyManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ZwlrScreencopyFrameV1, ()> for CaptureApp {
+        /// Records the screencopy frame events.
+        fn event(app: &mut Self, frame: &ZwlrScreencopyFrameV1, event: zwlr_screencopy_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            use zwlr_screencopy_frame_v1::Event;
+            let entry = app.screencopies.entry(frame.id()).or_default();
+            match event {
+                Event::Buffer { width, height, .. } => entry.buffer = Some((width, height)),
+                Event::BufferDone => entry.buffer_done = true,
+                Event::Ready { .. } => entry.ready = true,
+                Event::Failed => entry.failed = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `wl_shm` format code of Argb8888.
+const ARGB8888: u32 = 0;
+
+/// `failed` reason `buffer_constraints` of ext_image_copy_capture_frame_v1.
+const FAILED_BUFFER_CONSTRAINTS: u32 = 1;
+
+/// `failed` reason `stopped` of ext_image_copy_capture_frame_v1.
+const FAILED_STOPPED: u32 = 2;
+
+/// How long a capture that must not be answered is watched.
+const NO_ANSWER_WINDOW: Duration = Duration::from_millis(500);
+
+/// How long a capture that must be answered may take.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[test]
+fn an_image_copy_session_announces_the_output_size_and_the_shm_formats() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    assert_eq!(wayland_client::Proxy::version(&c.sources), 1);
+    assert_eq!(wayland_client::Proxy::version(&c.manager), 1);
+    for paint_cursors in [false, true] {
+        let cast = c.session("HEADLESS-1", paint_cursors);
+        let events = c.session_events(&cast);
+        assert_eq!(events.sizes, vec![(1920, 1080)], "{events:?}");
+        let mut formats = events.shm_formats.clone();
+        formats.sort_unstable();
+        assert_eq!(formats, vec![ARGB8888, XRGB8888], "{events:?}");
+        assert_eq!((events.done, events.dmabuf, events.stopped), (1, 0, false), "{events:?}");
+    }
+}
+
+#[test]
+fn an_image_copy_frame_is_ready_with_the_headless_fill() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    for paint_cursors in [false, true] {
+        let cast = c.session("HEADLESS-1", paint_cursors);
+        let (events, bytes) = c.capture(&cast, (1920, 1080));
+        assert!(events.ready && events.failed.is_none(), "{events:?}");
+        assert_eq!(events.transform, Some(0), "transform normal: {events:?}");
+        assert_eq!(events.damage, vec![(0, 0, 1920, 1080)], "{events:?}");
+        assert!(events.presented, "{events:?}");
+        let bytes = bytes.expect("bytes on ready");
+        assert_eq!(bytes.len(), 1920 * 1080 * 4);
+        assert_eq!(bytes[..4], HEADLESS_CAPTURE_PIXEL);
+        assert_eq!(bytes[bytes.len() - 4..], HEADLESS_CAPTURE_PIXEL, "the last pixel is written too");
+    }
+}
+
+#[test]
+fn an_argb_buffer_is_accepted_too() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Argb8888);
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
+    assert!(c.frame_events(&frame).ready, "{:?}", c.frame_events(&frame));
+}
+
+#[test]
+fn a_second_image_copy_frame_waits_for_new_content_on_the_output() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let mut w = TestClient::new(&comp);
+    let _first = w.map_toplevel((400, 300));
+    let cast = c.session("HEADLESS-1", false);
+    assert!(c.capture(&cast, (1920, 1080)).0.ready, "the first frame is always answered");
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered with nothing new: {:?}", c.frame_events(&frame));
+    let _second = w.map_toplevel((300, 200)); // a client commits a new buffer on the output
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "no answer after new content");
+    let events = c.frame_events(&frame);
+    assert!(events.ready, "{events:?}");
+    assert_eq!(events.damage, vec![(0, 0, 1920, 1080)], "{events:?}");
+}
+
+#[test]
+fn new_content_on_another_output_does_not_answer_a_waiting_frame() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    assert_eq!(c.session_events(&cast).sizes, vec![(1920, 1080)]);
+    assert!(c.capture(&cast, (1920, 1080)).0.ready);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    let mut w = TestClient::new(&comp);
+    let _on_second = window_on_second(&mut w, &comp);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "a window on HEADLESS-2 answered a HEADLESS-1 frame");
+    let other = c.session("HEADLESS-2", false);
+    assert_eq!(c.session_events(&other).sizes, vec![(1280, 1024)]);
+    assert!(c.capture(&other, (1280, 1024)).0.ready);
+}
+
+#[test]
+fn the_pointer_wakes_only_a_session_that_paints_cursors() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let plain = c.session("HEADLESS-1", false);
+    let cursors = c.session("HEADLESS-1", true);
+    assert!(c.capture(&plain, (1920, 1080)).0.ready);
+    assert!(c.capture(&cursors, (1920, 1080)).0.ready);
+    let mut plain_frame = c.frame(&plain);
+    c.send_capture(&mut plain_frame, (1920, 1080), Format::Xrgb8888);
+    let mut cursor_frame = c.frame(&cursors);
+    c.send_capture(&mut cursor_frame, (1920, 1080), Format::Xrgb8888);
+    assert!(!c.wait_answer(&cursor_frame, NO_ANSWER_WINDOW), "answered with nothing new");
+    pointer_to(&comp, 700, 500);
+    assert!(c.wait_answer(&cursor_frame, ANSWER_TIMEOUT), "the pointer moved: the paint_cursors frame is answered");
+    assert!(c.frame_events(&cursor_frame).ready);
+    assert!(!c.wait_answer(&plain_frame, NO_ANSWER_WINDOW), "the pointer is not in a frame without paint_cursors");
+}
+
+#[test]
+fn an_image_copy_into_a_wrong_buffer_fails_with_buffer_constraints() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let (events, bytes) = c.capture(&cast, (100, 100));
+    assert_eq!(events.failed, Some(FAILED_BUFFER_CONSTRAINTS), "{events:?}");
+    assert!(!events.ready && bytes.is_none());
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1079), Format::Xrgb8888);
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
+    assert_eq!(c.frame_events(&frame).failed, Some(FAILED_BUFFER_CONSTRAINTS), "one row short");
+    c.destroy_frame(frame);
+    let (events, _) = c.capture(&cast, (1920, 1080));
+    assert!(events.ready, "a failed frame is not a successful one: the next is answered at once: {events:?}");
+    c.roundtrip(); // still connected: no protocol error
+}
+
+#[test]
+fn an_image_copy_frame_during_a_paused_session_is_answered_after_the_resume() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_debug();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    session(&comp, false);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered while paused: {:?}", c.frame_events(&frame));
+    session(&comp, true);
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "no answer after the resume");
+    assert!(c.frame_events(&frame).ready, "{:?}", c.frame_events(&frame));
+    assert!(comp.wait_log("captures paused: 0 held", ANSWER_TIMEOUT), "pause log line expected");
+    assert!(comp.wait_log("captures resumed: 1 held", ANSWER_TIMEOUT), "the resume line counts the image copy frame");
+}
+
+#[test]
+fn removing_the_output_stops_its_image_copy_sessions() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let kept = c.session("HEADLESS-1", false);
+    let cast = c.session("HEADLESS-2", true);
+    assert!(c.capture(&cast, (1280, 1024)).0.ready);
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    let id = cast.session.clone();
+    assert!(c.wait_until(ANSWER_TIMEOUT, |app| app.sessions.get(&wayland_client::Proxy::id(&id)).is_some_and(|s| s.stopped)), "stopped expected");
+    assert_eq!(comp.log_count("image copy: session"), 1, "one log line for the stop");
+    let (events, _) = c.capture(&cast, (1280, 1024));
+    assert_eq!(events.failed, Some(FAILED_STOPPED), "a frame of a stopped session: {events:?}");
+    assert!(!c.session_events(&kept).stopped, "the session of the other output goes on");
+    assert!(c.capture(&kept, (1920, 1080)).0.ready);
+}
+
+#[test]
+fn an_output_removed_during_a_pause_fails_the_screencopy_and_stops_the_image_copy_session() {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-2", false);
+    session(&comp, false);
+    let (copy, _copy_buffer) = c.screencopy_send("HEADLESS-2");
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1280, 1024), Format::Xrgb8888);
+    c.roundtrip();
+    assert!(comp.wait_log("captures paused: 0 held", ANSWER_TIMEOUT));
+    assert_eq!(debug_outputs(&comp, json!({"remove": "HEADLESS-2"}))["ok"], true);
+    let id = cast.session.clone();
+    assert!(c.wait_until(ANSWER_TIMEOUT, |app| app.sessions.get(&wayland_client::Proxy::id(&id)).is_some_and(|s| s.stopped)), "stopped while paused");
+    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
+    assert_eq!(c.frame_events(&frame).failed, Some(FAILED_STOPPED), "{:?}", c.frame_events(&frame));
+    let copy_id = wayland_client::Proxy::id(&copy);
+    assert!(!c.wait_until(NO_ANSWER_WINDOW, |app| app.screencopies.get(&copy_id).is_some_and(|e| e.ready || e.failed)), "the screencopy waits for the resume");
+    session(&comp, true);
+    assert!(c.wait_until(ANSWER_TIMEOUT, |app| app.screencopies.get(&copy_id).is_some_and(|e| e.failed)), "the screencopy of the removed output fails");
+    assert_eq!(comp.log_count("image copy: session"), 1, "one log line for the stop");
+    assert!(comp.wait_log("captures resumed: 1 held", ANSWER_TIMEOUT), "only the screencopy was still held");
+    assert!(comp.is_running());
+}
+
+#[test]
+fn an_image_copy_frame_destroyed_before_servicing_leaves_the_compositor_running() {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut comp = Compositor::start_debug();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    session(&comp, false);
+    let mut frame = c.frame(&cast);
+    c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
+    c.roundtrip();
+    c.destroy_frame(frame);
+    c.roundtrip();
+    // A client that dies with a frame queued.
+    let mut dying = image_capture_client::CaptureClient::new(&comp.socket);
+    let other = dying.session("HEADLESS-1", true);
+    let mut queued = dying.frame(&other);
+    dying.send_capture(&mut queued, (1920, 1080), Format::Xrgb8888);
+    dying.roundtrip();
+    drop(queued);
+    drop(other);
+    drop(dying);
+    session(&comp, true);
+    assert!(comp.wait_log("captures resumed: ", ANSWER_TIMEOUT));
+    let (events, _) = c.capture(&cast, (1920, 1080));
+    assert!(events.ready, "a new frame after a destroyed one is answered: {events:?}");
+    assert!(comp.is_running());
+}
+
+#[test]
+fn a_second_frame_of_one_session_is_a_protocol_error() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let _frame = c.frame(&cast);
+    let _again = c.frame(&cast);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.roundtrip()));
+    assert!(failed.is_err(), "duplicate_frame must end the client");
+}

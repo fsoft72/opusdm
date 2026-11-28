@@ -1,5 +1,7 @@
 //! Headless backend: no window and no rendering, used by the integration tests.
-//! Screen captures (wlr-screencopy) get a fixed pixel, `HEADLESS_CAPTURE_PIXEL`.
+//! Screen captures (wlr-screencopy, ext-image-copy-capture) get a fixed
+//! pixel, `HEADLESS_CAPTURE_PIXEL` (no pointer is drawn: `paint_cursors`
+//! changes only when a frame is answered).
 //! It has one output of `--size` at the origin, or the outputs of
 //! `--outputs` (named `HEADLESS-1`, `HEADLESS-2`, ... in that order, the
 //! first one primary); `debug/outputs` adds and removes outputs at run time.
@@ -23,6 +25,7 @@ use super::{announce, housekeeping, new_output, setup_common, stop_on_quit, Loop
 use crate::args::{Args, OutputSpec};
 use crate::geometry::Rect;
 use crate::layout::{monitor_from_connector, startup_config, OutputBackend};
+use crate::protocols::image_capture::CaptureSource;
 use crate::state::{State, LOG_TAG};
 
 /// Prefix of the names of the headless outputs (`HEADLESS-1`, ...).
@@ -149,7 +152,8 @@ fn _tick(data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
 }
 
 /// Answers every pending screen capture of a headless output with
-/// `HEADLESS_CAPTURE_PIXEL` (a capture of an output that is gone fails).
+/// `HEADLESS_CAPTURE_PIXEL` (a capture of an output that is gone fails),
+/// then the ext-image-copy-capture frames the same way (whole output).
 fn _service_captures(state: &mut State) {
     for capture in state.take_pending_captures() {
         let pixels = if state.outputs.contains(&capture.output) {
@@ -158,6 +162,17 @@ fn _service_captures(state: &mut State) {
             Err(format!("output {} is not a headless output", capture.output.name()))
         };
         state.complete_capture(capture, pixels);
+    }
+    for capture in state.take_pending_image_captures() {
+        let pixels = match &capture.source {
+            CaptureSource::Output(output) if state.outputs.contains(output) => {
+                let area = state.output_rect(output);
+                _capture_pixels(Rect { x: 0, y: 0, w: area.w, h: area.h })
+            }
+            CaptureSource::Output(output) => Err(format!("output {} is not a headless output", output.name())),
+            CaptureSource::Toplevel(id) => Err(format!("window {}: toplevel captures are not drawn by this backend", id.0)),
+        };
+        state.complete_image_capture(capture, pixels);
     }
 }
 
