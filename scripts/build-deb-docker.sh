@@ -63,10 +63,11 @@ for release in "$@"; do
             rm -rf /cargo-target/deb
             /work/scripts/build-deb.sh
             cp /cargo-target/deb/opusdm_*"~ubuntu$RELEASE"_*.deb /out/
+            cp /cargo-target/deb/opusdm-compositor_*"~ubuntu$RELEASE"_*.deb /out/
         ' || { echo "build-deb-docker: build failed for $release" >&2; exit 1; }
 done
 
 echo "==> Done:"
 for release in "$@"; do
-    ls -l "$OUT_DIR"/opusdm_*"~ubuntu$release"_*.deb
+    ls -l "$OUT_DIR"/opusdm_*"~ubuntu$release"_*.deb "$OUT_DIR"/opusdm-compositor_*"~ubuntu$release"_*.deb
 done
