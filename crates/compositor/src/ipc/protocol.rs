@@ -179,7 +179,7 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         "outputs/apply" => Ok(json!({"errors": state.apply_layout(_layout(data)?, "outputs/apply")})),
         "input/apply" => {
             let applied = match _input_settings(data)? {
-                Some(settings) => state.apply_input_settings(settings, "input/apply"),
+                Some((settings, with_keyboard)) => state.apply_input_settings_with(settings, with_keyboard, "input/apply"),
                 None => state.apply_saved_input_settings(&crate::input_config::input_path(), "input/apply"),
             };
             Ok(json!({"errors": applied.errors, "keyboard_applied": applied.keyboard_applied}))
@@ -189,11 +189,15 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
 }
 
 /// The `"settings"` of an `input/apply` request: input settings as
-/// `input.json` stores them (missing fields take the defaults), or `None`
-/// without `"settings"` (the compositor reads `input.json` again).
-fn _input_settings(data: &Value) -> Result<Option<opusdm_input_config::InputSettings>, String> {
+/// `input.json` stores them (missing fields take the defaults) and whether
+/// they have a `"keyboard"` section (without one the keyboard is left as it
+/// is), or `None` without `"settings"` (the compositor reads `input.json`
+/// again).
+fn _input_settings(data: &Value) -> Result<Option<(opusdm_input_config::InputSettings, bool)>, String> {
     let Some(settings) = data.get("settings") else { return Ok(None) };
-    serde_json::from_value(settings.clone()).map(Some).map_err(|e| format!("'settings' is not input settings: {e}"))
+    let with_keyboard = settings.get("keyboard").is_some();
+    let parsed = serde_json::from_value(settings.clone()).map_err(|e| format!("'settings' is not input settings: {e}"))?;
+    Ok(Some((parsed, with_keyboard)))
 }
 
 /// The `"layout"` of an `outputs/apply` request: a layout as

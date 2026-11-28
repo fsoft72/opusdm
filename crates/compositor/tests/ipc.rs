@@ -900,6 +900,27 @@ fn input_apply_with_the_italian_layout_changes_the_keysym_the_client_gets() {
 }
 
 #[test]
+fn input_apply_with_settings_without_a_keyboard_keeps_the_keymap() {
+    let comp = Compositor::start_debug();
+    let mut c = keysym_client::KeysymClient::map(&comp.socket);
+    let italian = json!({"keyboard": {"layouts": [{"layout": "it", "variant": ""}]}});
+    assert_eq!(ipc_request(&comp, "input/apply", json!({"settings": italian})), json!({"ok": true, "errors": [], "keyboard_applied": true}));
+    tap_keycode(&comp, KEY_AC10);
+    let before = c.wait_press(KEY_AC10 - XKB_TO_EVDEV, 0);
+    assert_eq!(before.map(|s| s.raw()), Some(0xf2), "ograve with the Italian layout: {before:?}");
+    let seen = c.press_count();
+    // What the Input window sends for a touchpad change when no input.json had a keyboard
+    let touchpad = json!({"mouse": {"speed": 0.0}, "touchpad": {"tap_to_click": true}});
+    let reply = ipc_request(&comp, "input/apply", json!({"settings": touchpad}));
+    assert_eq!(reply, json!({"ok": true, "errors": [], "keyboard_applied": false}), "the keyboard was not touched");
+    tap_keycode(&comp, KEY_AC10);
+    let after = c.wait_press(KEY_AC10 - XKB_TO_EVDEV, seen);
+    assert_eq!(after.map(|s| s.raw()), Some(0xf2), "still the Italian layout, not the default us: {after:?}");
+    assert!(comp.wait_log("input/apply: no keyboard in the settings: the keyboard is left as it is", Duration::from_secs(2)));
+    assert_eq!(comp.log_count("keyboard: layout"), 1, "set_xkb_config ran once, for the Italian layout only");
+}
+
+#[test]
 fn input_apply_without_settings_reads_input_json_and_never_writes_it() {
     let comp = Compositor::start();
     let reply = ipc_request(&comp, "input/apply", json!({}));

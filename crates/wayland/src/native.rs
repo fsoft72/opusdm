@@ -340,13 +340,16 @@ pub struct InputApplied {
     /// that does not compile, a setting a device refused.
     pub errors: Vec<String>,
     /// False when the keyboard part was not applied (the keymap did not
-    /// compile): the compositor kept its previous layouts and key repeat.
+    /// compile, or the settings had no `keyboard` section): the compositor
+    /// kept its previous layouts and key repeat.
     pub keyboard_applied: bool,
 }
 
 /// Apply input settings in the compositor (`input/apply`): `settings`, the
 /// whole settings as `input.json` stores them, applied without saving; with
-/// `None` the compositor reads `input.json` again. The keyboard settings go
+/// `None` the compositor reads `input.json` again. Settings without a
+/// `keyboard` section leave the compositor's keyboard as it is (missing
+/// mouse or touchpad fields still take the defaults). The keyboard settings go
 /// to the keyboard of the seat, the pointer settings to the mice and
 /// touchpads it has. A blocking request (up to `APPLY_TIMEOUT`): never call
 /// it on a GTK thread.
@@ -900,6 +903,16 @@ mod tests {
         let data = server.join().unwrap();
         assert_eq!(data, json!({ "settings": { "mouse": { "speed": 0.5 } } }));
         assert_eq!(applied, InputApplied { errors: vec!["keymap 'zz' does not compile".to_string()], keyboard_applied: false });
+    }
+
+    #[test]
+    fn input_apply_without_a_keyboard_sends_none_and_a_kept_keyboard_is_no_error() {
+        let dir = TempDir::new();
+        let server = serve_one(&dir, "input/apply", json!({ "ok": true, "errors": [], "keyboard_applied": false }));
+        let applied = _input_apply_at(&dir.socket(), Some(&json!({ "touchpad": { "tap_to_click": true } }))).unwrap();
+        let data = server.join().unwrap();
+        assert!(data["settings"].get("keyboard").is_none(), "no keyboard section is added: {data}");
+        assert_eq!(applied, InputApplied { errors: Vec::new(), keyboard_applied: false });
     }
 
     #[test]

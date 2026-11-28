@@ -7,7 +7,10 @@
 //! (`KeyboardHandle::set_xkb_config`) and its key repeat
 //! (`change_repeat_info`). A keymap that does not compile leaves the
 //! keyboard as it was: the previous keymap and the previous key repeat
-//! (`keyboard_applied` false), logged and reported. The pointer settings go
+//! (`keyboard_applied` false), logged and reported. Settings given by
+//! `input/apply` without a `keyboard` section leave the keyboard as it is
+//! (the Input window sends none until the keyboard was changed or read
+//! from `input.json`, so a pointer change never resets the layout). The pointer settings go
 //! to the libinput devices the DRM backend keeps (`InputDevices`; the
 //! nested and headless backends have none): mice get speed, flat / adaptive profile,
 //! left-handed and natural scroll; touchpads get speed, tap to click,
@@ -249,13 +252,30 @@ impl State {
     /// that does not compile keeps the previous keymap and key repeat; the
     /// pointer settings are applied anyway.
     pub fn apply_input_settings(&mut self, settings: InputSettings, why: &str) -> Applied {
-        let settings = settings.normalized();
+        self.apply_input_settings_with(settings, true, why)
+    }
+
+    /// Like `apply_input_settings`, but with `with_keyboard` false the
+    /// keyboard of the seat is left as it is (keymap and key repeat, no
+    /// `set_xkb_config`): only the pointer settings are applied and
+    /// `keyboard_applied` is false. The keyboard part kept in
+    /// `InputConfig::settings` is then the previous one (or the defaults
+    /// before any apply; only the pointer part is used later).
+    pub fn apply_input_settings_with(&mut self, settings: InputSettings, with_keyboard: bool, why: &str) -> Applied {
+        let mut settings = settings.normalized();
         let mut applied = Applied::default();
-        match self._apply_keyboard(&settings.keyboard) {
-            Ok(()) => applied.keyboard_applied = true,
-            Err(e) => {
-                opusdm_ipc::err_log!(LOG_TAG, "{why}: {e}");
-                applied.errors.push(e);
+        if with_keyboard {
+            match self._apply_keyboard(&settings.keyboard) {
+                Ok(()) => applied.keyboard_applied = true,
+                Err(e) => {
+                    opusdm_ipc::err_log!(LOG_TAG, "{why}: {e}");
+                    applied.errors.push(e);
+                }
+            }
+        } else {
+            opusdm_ipc::debug_log!(LOG_TAG, "{why}: no keyboard in the settings: the keyboard is left as it is");
+            if let Some(previous) = &self.input.settings {
+                settings.keyboard = previous.keyboard.clone();
             }
         }
         let mut count = 0;

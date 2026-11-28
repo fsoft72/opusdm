@@ -192,9 +192,11 @@ impl Backend for SessionBackend {
     }
 }
 
-/// Hands the whole settings to the compositor and says what it applied.
+/// Hands the settings to the compositor and says what it applied; with the
+/// flag false the keyboard section is left out (the compositor then leaves
+/// its keyboard as it is).
 #[cfg(feature = "native")]
-type SendSettings = Box<dyn Fn(&InputSettings) -> Result<opusdm_wayland::native::InputApplied, String>>;
+type SendSettings = Box<dyn Fn(&InputSettings, bool) -> Result<opusdm_wayland::native::InputApplied, String>>;
 
 /// The input backend under opusdm-compositor: it keeps the settings with
 /// every change folded in (`labwc::fold`) and hands the whole settings to
@@ -204,9 +206,16 @@ type SendSettings = Box<dyn Fn(&InputSettings) -> Result<opusdm_wayland::native:
 /// (layouts and key repeat, the compositor kept both), and the error is
 /// returned. Pointer settings a device refused stay folded in (the other
 /// devices took them) and the error is returned.
+///
+/// The keyboard section is sent only once the keyboard is known: read from
+/// `input.json` at the start, or changed in this window and applied by the
+/// compositor. With no `input.json` the keyboard shown is the model default
+/// (`us`), not what the compositor has, so a mouse or touchpad change must
+/// not send it (it would switch the keyboard to `us`).
 #[cfg(feature = "native")]
 pub struct NativeBackend {
     settings: RefCell<InputSettings>,
+    keyboard_known: std::cell::Cell<bool>,
     send: SendSettings,
 }
 
@@ -215,14 +224,17 @@ impl NativeBackend {
     /// A backend starting from the saved settings (what the compositor
     /// applied at its start), or the defaults when there are none.
     pub fn new() -> Self {
-        let initial = crate::store::load_from(&crate::store::input_path()).unwrap_or_default();
-        Self::_with_sender(initial, Box::new(_send_to_compositor))
+        let saved = crate::store::load_from(&crate::store::input_path());
+        let keyboard_known = saved.is_some();
+        Self::_with_sender(saved.unwrap_or_default(), keyboard_known, Box::new(_send_to_compositor))
     }
 
     /// A backend starting from `initial` that hands the settings to `send`
-    /// (the tests give a recorder).
-    fn _with_sender(initial: InputSettings, send: SendSettings) -> Self {
-        Self { settings: RefCell::new(initial), send }
+    /// (the tests give a recorder); `keyboard_known` says whether the
+    /// keyboard of `initial` is what the compositor has (read from
+    /// `input.json`).
+    fn _with_sender(initial: InputSettings, keyboard_known: bool, send: SendSettings) -> Self {
+        Self { settings: RefCell::new(initial), keyboard_known: std::cell::Cell::new(keyboard_known), send }
     }
 }
 
@@ -234,11 +246,22 @@ impl Default for NativeBackend {
     }
 }
 
-/// Send `settings` to the running compositor (`input/apply`).
+/// Send `settings` to the running compositor (`input/apply`), without the
+/// keyboard section when `with_keyboard` is false.
 #[cfg(feature = "native")]
-fn _send_to_compositor(settings: &InputSettings) -> Result<opusdm_wayland::native::InputApplied, String> {
-    let value = serde_json::to_value(settings).map_err(|e| format!("the input settings cannot be written as JSON: {e}"))?;
-    opusdm_wayland::native::input_apply(Some(&value))
+fn _send_to_compositor(settings: &InputSettings, with_keyboard: bool) -> Result<opusdm_wayland::native::InputApplied, String> {
+    opusdm_wayland::native::input_apply(Some(&_settings_json(settings, with_keyboard)?))
+}
+
+/// `settings` as the JSON of `input/apply`, without the `keyboard` key when
+/// `with_keyboard` is false.
+#[cfg(feature = "native")]
+fn _settings_json(settings: &InputSettings, with_keyboard: bool) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(settings).map_err(|e| format!("the input settings cannot be written as JSON: {e}"))?;
+    if with_keyboard { return Ok(value); }
+    let Some(object) = value.as_object_mut() else { return Err(format!("the input settings are not a JSON object: {value}")) };
+    object.remove("keyboard");
+    Ok(value)
 }
 
 #[cfg(feature = "native")]
@@ -255,15 +278,19 @@ impl Backend for NativeBackend {
         self.settings.borrow().clone()
     }
 
-    /// Fold the change in and hand the whole settings to the compositor.
-    /// A lost compositor changes nothing; a keyboard the compositor could
-    /// not apply keeps the previous keyboard settings; any problem the
-    /// compositor reports is returned as the error.
+    /// Fold the change in and hand the settings to the compositor (the
+    /// keyboard section only when the keyboard is known or this is a
+    /// keyboard change). A lost compositor changes nothing; a keyboard the
+    /// compositor could not apply keeps the previous keyboard settings; any
+    /// problem the compositor reports is returned as the error.
     fn apply(&self, change: &Change) -> Result<(), InputError> {
+        let with_keyboard = self.keyboard_known.get() || !is_pointer_change(change);
         let mut next = self.settings.borrow().clone();
         crate::labwc::fold(&mut next, change);
-        let applied = (self.send)(&next).map_err(InputError::Session)?;
-        if !applied.keyboard_applied {
+        let applied = (self.send)(&next, with_keyboard).map_err(InputError::Session)?;
+        if with_keyboard && applied.keyboard_applied {
+            self.keyboard_known.set(true);
+        } else {
             next.keyboard = self.settings.borrow().keyboard.clone();
         }
         *self.settings.borrow_mut() = next;
@@ -483,17 +510,29 @@ mod tests {
         assert_eq!(_kind(false, true, true), Kind::Wayfire);
     }
 
-    /// A native backend starting from the defaults whose compositor answers
-    /// `answer` and records every settings it gets.
+    /// What a test compositor got: the settings and whether the keyboard
+    /// section was sent.
     #[cfg(feature = "native")]
-    fn native_with(answer: opusdm_wayland::native::InputApplied) -> (NativeBackend, std::rc::Rc<RefCell<Vec<InputSettings>>>) {
-        let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+    type Sent = std::rc::Rc<RefCell<Vec<(InputSettings, bool)>>>;
+
+    /// A native backend starting from the defaults (`keyboard_known` as
+    /// given) whose compositor answers `answer` and records every settings
+    /// it gets.
+    #[cfg(feature = "native")]
+    fn native_known(answer: opusdm_wayland::native::InputApplied, keyboard_known: bool) -> (NativeBackend, Sent) {
+        let sent: Sent = std::rc::Rc::new(RefCell::new(Vec::new()));
         let log = std::rc::Rc::clone(&sent);
-        let send: SendSettings = Box::new(move |s: &InputSettings| {
-            log.borrow_mut().push(s.clone());
+        let send: SendSettings = Box::new(move |s: &InputSettings, with_keyboard: bool| {
+            log.borrow_mut().push((s.clone(), with_keyboard));
             Ok(answer.clone())
         });
-        (NativeBackend::_with_sender(InputSettings::default(), send), sent)
+        (NativeBackend::_with_sender(InputSettings::default(), keyboard_known, send), sent)
+    }
+
+    /// `native_known` with a keyboard read from `input.json`.
+    #[cfg(feature = "native")]
+    fn native_with(answer: opusdm_wayland::native::InputApplied) -> (NativeBackend, Sent) {
+        native_known(answer, true)
     }
 
     #[cfg(feature = "native")]
@@ -505,11 +544,55 @@ mod tests {
         b.apply(&Change::Repeat { delay_ms: 250, rate: 40 }).unwrap();
         let mut expected = InputSettings::default();
         expected.mouse.speed = 0.5;
-        assert_eq!(sent.borrow()[0], expected, "the first change on top of the defaults");
+        assert_eq!(sent.borrow()[0], (expected.clone(), true), "the first change on top of the defaults");
         expected.keyboard.repeat_delay_ms = 250;
         expected.keyboard.repeat_rate = 40;
-        assert_eq!(sent.borrow()[1], expected, "the second change keeps the first one");
+        assert_eq!(sent.borrow()[1], (expected.clone(), true), "the second change keeps the first one");
         assert_eq!(b.read_current(), expected);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn with_no_input_json_a_touchpad_or_mouse_change_sends_no_keyboard() {
+        use opusdm_wayland::native::InputApplied;
+        // The compositor does not apply a keyboard it was not sent
+        let (b, sent) = native_known(InputApplied { errors: Vec::new(), keyboard_applied: false }, false);
+        b.apply(&Change::TouchpadTap(true)).unwrap();
+        b.apply(&Change::MouseSpeed(0.5)).unwrap();
+        assert_eq!(sent.borrow().len(), 2);
+        assert!(sent.borrow().iter().all(|(_, with_keyboard)| !with_keyboard), "no keyboard section: {:?}", sent.borrow());
+        assert!(b.read_current().touchpad.tap_to_click && b.read_current().mouse.speed == 0.5, "the pointer changes are kept");
+        let json = _settings_json(&sent.borrow()[0].0, false).unwrap();
+        assert!(json.get("keyboard").is_none() && json.get("touchpad").is_some(), "{json}");
+        assert!(_settings_json(&sent.borrow()[0].0, true).unwrap().get("keyboard").is_some());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn with_no_input_json_a_keyboard_change_sends_the_keyboard_and_then_it_is_known() {
+        use opusdm_wayland::native::InputApplied;
+        let (b, sent) = native_known(InputApplied { errors: Vec::new(), keyboard_applied: true }, false);
+        b.apply(&Change::TouchpadTap(true)).unwrap();
+        let layouts = vec![crate::LayoutEntry { layout: "it".into(), variant: String::new() }];
+        b.apply(&Change::Layout { layouts, switch_option: String::new(), extra_options: Vec::new() }).unwrap();
+        b.apply(&Change::MouseSpeed(0.5)).unwrap();
+        let flags = sent.borrow().iter().map(|(_, k)| *k).collect::<Vec<_>>();
+        assert_eq!(flags, vec![false, true, true], "the keyboard goes once it was changed");
+        assert_eq!(sent.borrow()[2].0.keyboard.layouts[0].layout, "it");
+        assert_eq!(b.read_current().keyboard.layouts[0].layout, "it");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn with_no_input_json_a_refused_keyboard_stays_unknown() {
+        use opusdm_wayland::native::InputApplied;
+        let refused = InputApplied { errors: vec!["keymap 'zz' does not compile".into()], keyboard_applied: false };
+        let (b, sent) = native_known(refused, false);
+        let layouts = vec![crate::LayoutEntry { layout: "zz".into(), variant: String::new() }];
+        assert!(b.apply(&Change::Layout { layouts, switch_option: String::new(), extra_options: Vec::new() }).is_err());
+        let _ = b.apply(&Change::TouchpadTap(true));
+        let flags = sent.borrow().iter().map(|(_, k)| *k).collect::<Vec<_>>();
+        assert_eq!(flags, vec![true, false], "the compositor kept its own keyboard: still not sent for a touchpad change");
     }
 
     #[cfg(feature = "native")]
@@ -521,7 +604,7 @@ mod tests {
         let layouts = vec![crate::LayoutEntry { layout: "zz".into(), variant: String::new() }];
         let err = b.apply(&Change::Layout { layouts, switch_option: String::new(), extra_options: Vec::new() }).unwrap_err();
         assert!(err.to_string().contains("zz"), "{err}");
-        assert_eq!(sent.borrow()[0].keyboard.layouts[0].layout, "zz", "the compositor was asked");
+        assert_eq!(sent.borrow()[0].0.keyboard.layouts[0].layout, "zz", "the compositor was asked");
         assert_eq!(b.read_current().keyboard, InputSettings::default().keyboard, "the previous keyboard is what the compositor has");
         let partial = InputApplied { errors: vec!["touchpad X refused tap".into()], keyboard_applied: true };
         let (b, _) = native_with(partial);
@@ -532,8 +615,8 @@ mod tests {
     #[cfg(feature = "native")]
     #[test]
     fn a_lost_compositor_changes_nothing() {
-        let send: SendSettings = Box::new(|_: &InputSettings| Err("cannot connect".to_string()));
-        let b = NativeBackend::_with_sender(InputSettings::default(), send);
+        let send: SendSettings = Box::new(|_: &InputSettings, _: bool| Err("cannot connect".to_string()));
+        let b = NativeBackend::_with_sender(InputSettings::default(), true, send);
         assert!(matches!(b.apply(&Change::MouseSpeed(0.5)), Err(InputError::Session(_))));
         assert_eq!(b.read_current(), InputSettings::default());
     }
