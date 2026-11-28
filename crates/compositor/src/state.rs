@@ -344,6 +344,9 @@ pub struct State {
     /// connection and the X11 windows not in the table yet (`xwayland.rs`,
     /// which says who owns what); empty when XWayland is not running.
     pub xwayland: XWaylandState,
+    /// ext-idle-notify and idle-inhibit: the globals, the notifications and
+    /// the inhibitor surfaces (`idle.rs`, which says who owns what).
+    pub idle: crate::idle::Idle,
 }
 
 impl State {
@@ -367,6 +370,7 @@ impl State {
         let workspaces = Workspaces::new(display);
         let screencopy = Screencopy::new(display);
         let xwayland_shell_state = XWaylandShellState::new::<State>(display);
+        let idle = crate::idle::Idle::new(display);
         let mut space = Space::default();
         space.map_output(&output, output.current_location());
         State {
@@ -432,6 +436,7 @@ impl State {
             input: crate::input_config::InputConfig::default(),
             xwayland_shell_state,
             xwayland: XWaylandState::default(),
+            idle,
         }
     }
 
@@ -507,14 +512,18 @@ impl State {
     }
 
     /// The session is active again (VT switched back): input is taken
-    /// again; the DRM backend redraws the whole output.
+    /// again; the DRM backend redraws the whole output. The return counts
+    /// as user activity (`idle_activity`): idle notifications resume. While
+    /// the session was paused the idle timers kept running (each
+    /// notification idles at most once, no input reached it).
     pub fn session_resumed(&mut self) {
         if self.session_active {
             opusdm_ipc::debug_log!(LOG_TAG, "session resume: already active");
             return;
         }
         self.session_active = true;
-        opusdm_ipc::debug_log!(LOG_TAG, "session resumed");
+        self.idle_activity();
+        opusdm_ipc::debug_log!(LOG_TAG, "session resumed: counted as idle activity");
     }
 
     /// Releases, at `time`, every held pointer button and key through
@@ -754,7 +763,8 @@ impl State {
     /// the switcher entries of the windows that are gone (closing it under an
     /// exclusive keyboard layer) and moves a dead keyboard focus to the top
     /// window. Shown X11 windows moved in the space are configured in X
-    /// (`x11_sync_geometry`).
+    /// (`x11_sync_geometry`). The idle timers and the inhibit state are
+    /// checked (`idle_tick`).
     pub fn refresh(&mut self) {
         self.space.refresh();
         self.x11_sync_geometry();
@@ -784,6 +794,7 @@ impl State {
             opusdm_ipc::debug_log!(LOG_TAG, "exclusive keyboard layer is dead, released");
             self.exclusive_layer = None;
         }
+        self.idle_tick();
         self.check_window_menu();
         self.check_switcher();
         self.cancel_dead_drag();

@@ -10,6 +10,7 @@ mod draw;
 mod geometry;
 mod grabs;
 mod hotkeys;
+mod idle;
 mod input_config;
 mod input;
 mod ipc;

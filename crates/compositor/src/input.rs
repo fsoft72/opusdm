@@ -225,6 +225,8 @@ impl State {
     /// (harmless). A drag whose source died since the last `refresh` is
     /// cancelled first (`cancel_dead_drag`), so the motion never reaches it.
     pub fn pointer_motion(&mut self, position: Point<f64, Logical>, time_msec: u32) {
+        // User activity before anything can consume the event (`idle.rs`).
+        self.idle_activity();
         let Some(pointer) = self.seat.get_pointer() else {
             opusdm_ipc::err_log!(LOG_TAG, "pointer motion: the seat has no pointer");
             return;
@@ -268,6 +270,8 @@ impl State {
     /// double click (`FramePointer::last_title_press`; a drag clears it
     /// too, `MoveGrab`): only two title clicks in a row count.
     pub fn pointer_button(&mut self, button: u32, pressed: bool, time_msec: u32) {
+        // User activity before anything can consume the event (`idle.rs`).
+        self.idle_activity();
         let Some(pointer) = self.seat.get_pointer() else {
             opusdm_ipc::err_log!(LOG_TAG, "pointer button: the seat has no pointer");
             return;
@@ -481,6 +485,8 @@ impl State {
     /// A scroll frame: sent to the surface with the pointer focus; while
     /// the window menu is open it is dropped (no client scrolls under it).
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
+        // User activity before anything can consume the event (`idle.rs`).
+        self.idle_activity();
         if self.menu.is_some() {
             opusdm_ipc::debug_log!(LOG_TAG, "scroll dropped: the window menu is open");
             return;
@@ -509,6 +515,8 @@ impl State {
     /// the surface with the keyboard focus as before. The binding, the menu
     /// key or the switcher key runs after the keyboard is updated.
     pub fn keyboard_key(&mut self, keycode: Keycode, pressed: bool, time_msec: u32) {
+        // User activity before anything can consume the event (`idle.rs`).
+        self.idle_activity();
         let Some(keyboard) = self.seat.get_keyboard() else {
             opusdm_ipc::err_log!(LOG_TAG, "keyboard key: the seat has no keyboard");
             return;

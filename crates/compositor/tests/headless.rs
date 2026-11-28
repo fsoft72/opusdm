@@ -4140,3 +4140,253 @@ fn an_x11_transient_is_centred_on_its_parent_and_kept_above_it() {
     let titles: Vec<&str> = reply["windows"].as_array().expect("windows").iter().filter_map(|w| w["title"].as_str()).collect();
     assert_eq!(titles, ["parent", "dialog"], "the dialog is not kept above its parent (bottom to top)");
 }
+
+/// An ext-idle-notify / idle-inhibit client on the connection of a
+/// `TestClient` (through one of its proxies), with its own event queue: an
+/// inhibitor must name a surface of its own client.
+mod idle_client {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::time::{Duration, Instant};
+
+    use wayland_client::{
+        delegate_noop,
+        globals::{registry_queue_init, GlobalListContents},
+        protocol::{wl_registry, wl_seat::WlSeat, wl_surface::WlSurface},
+        Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    };
+    use wayland_protocols::ext::idle_notify::v1::client::{
+        ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+        ext_idle_notifier_v1::ExtIdleNotifierV1,
+    };
+    use wayland_protocols::wp::idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+    };
+
+    /// Poll step while waiting for an event.
+    const POLL_STEP_MS: i32 = 10;
+
+    /// The idle events received, in order, with the time they were read.
+    #[derive(Default)]
+    pub struct IdleApp {
+        pub events: Vec<(&'static str, Instant)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for IdleApp {
+        /// Globals are bound once at startup: later ones are ignored.
+        fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtIdleNotificationV1, ()> for IdleApp {
+        /// Records `idled` and `resumed`.
+        fn event(app: &mut Self, _: &ExtIdleNotificationV1, event: ext_idle_notification_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            let name = match event {
+                ext_idle_notification_v1::Event::Idled => "idled",
+                ext_idle_notification_v1::Event::Resumed => "resumed",
+                _ => "unknown",
+            };
+            app.events.push((name, Instant::now()));
+        }
+    }
+
+    delegate_noop!(IdleApp: ignore WlSeat);
+    delegate_noop!(IdleApp: ExtIdleNotifierV1);
+    delegate_noop!(IdleApp: ZwpIdleInhibitManagerV1);
+    delegate_noop!(IdleApp: ZwpIdleInhibitorV1);
+
+    /// The idle client: its queue, the globals it bound and its events.
+    pub struct IdleClient {
+        conn: Connection,
+        queue: EventQueue<IdleApp>,
+        qh: QueueHandle<IdleApp>,
+        pub app: IdleApp,
+        seat: WlSeat,
+        notifier: ExtIdleNotifierV1,
+        inhibit: ZwpIdleInhibitManagerV1,
+    }
+
+    impl IdleClient {
+        /// Binds the seat, the idle notifier and the inhibit manager on the
+        /// connection `proxy` belongs to.
+        pub fn on(proxy: &impl Proxy) -> IdleClient {
+            let backend = proxy.backend().upgrade().expect("the connection of the proxy is alive");
+            let conn = Connection::from_backend(backend);
+            let (globals, queue) = registry_queue_init::<IdleApp>(&conn).expect("registry");
+            let qh = queue.handle();
+            let seat = globals.bind::<WlSeat, _, _>(&qh, 1..=1, ()).expect("wl_seat");
+            let notifier = globals.bind::<ExtIdleNotifierV1, _, _>(&qh, 1..=2, ()).expect("ext_idle_notifier_v1");
+            let inhibit = globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()).expect("zwp_idle_inhibit_manager_v1");
+            IdleClient { conn, queue, qh, app: IdleApp::default(), seat, notifier, inhibit }
+        }
+
+        /// Asks an idle notification of `timeout_ms` (inhibitors count).
+        pub fn notification(&mut self, timeout_ms: u32) -> ExtIdleNotificationV1 {
+            let n = self.notifier.get_idle_notification(timeout_ms, &self.seat, &self.qh, ());
+            self.queue.flush().expect("flush");
+            n
+        }
+
+        /// Asks an inhibitor on `surface`.
+        pub fn inhibit(&mut self, surface: &WlSurface) -> ZwpIdleInhibitorV1 {
+            let i = self.inhibit.create_inhibitor(surface, &self.qh, ());
+            self.queue.roundtrip(&mut self.app).expect("roundtrip");
+            i
+        }
+
+        /// Destroys `inhibitor`.
+        pub fn uninhibit(&mut self, inhibitor: ZwpIdleInhibitorV1) {
+            inhibitor.destroy();
+            self.queue.roundtrip(&mut self.app).expect("roundtrip");
+        }
+
+        /// Reads events for `wait` (no early stop).
+        pub fn pump(&mut self, wait: Duration) {
+            let end = Instant::now() + wait;
+            while Instant::now() < end {
+                self._read_once();
+            }
+        }
+
+        /// Waits up to `timeout` for the event `name` after the first
+        /// `skip` events; its time, `None` on timeout.
+        pub fn wait_event(&mut self, name: &str, skip: usize, timeout: Duration) -> Option<Instant> {
+            let end = Instant::now() + timeout;
+            loop {
+                if let Some((_, at)) = self.app.events.iter().skip(skip).find(|(n, _)| *n == name) {
+                    return Some(*at);
+                }
+                if Instant::now() >= end { return None; }
+                self._read_once();
+            }
+        }
+
+        /// Dispatches what is queued, then reads the socket for at most one poll step.
+        fn _read_once(&mut self) {
+            self.queue.flush().expect("flush");
+            self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+            let Some(guard) = self.queue.prepare_read() else { return };
+            let mut fd = libc::pollfd { fd: self.conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut fd, 1, POLL_STEP_MS) };
+            if ready > 0 {
+                let _ = guard.read();
+            }
+            self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+        }
+    }
+}
+
+/// Idle timeout of the idle tests.
+const IDLE_TIMEOUT_MS: u32 = 200;
+
+#[test]
+fn an_idle_notification_idles_without_input_and_resumes_on_a_key() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let asked = Instant::now();
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    let idled = idle.wait_event("idled", 0, Duration::from_secs(5)).expect("no idled without input");
+    let after = idled.duration_since(asked);
+    assert!(after >= Duration::from_millis(u64::from(IDLE_TIMEOUT_MS)), "idled too early: {after:?}");
+    assert!(after < Duration::from_secs(3), "idled too late: {after:?}");
+    assert!(idle.app.events.iter().all(|(n, _)| *n == "idled"), "only idled so far: {:?}", idle.app.events.len());
+    let reply = ipc_request(&comp, "debug/key", json!({"keycode": 38}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(idle.wait_event("resumed", 1, Duration::from_secs(3)).is_some(), "no resumed after a key");
+    // The timer starts again: a second idled after the key.
+    assert!(idle.wait_event("idled", 2, Duration::from_secs(5)).is_some(), "no second idled after the key");
+}
+
+#[test]
+fn idle_resumes_on_pointer_motion_and_buttons() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    assert!(idle.wait_event("idled", 0, Duration::from_secs(5)).is_some(), "no idled without input");
+    let reply = ipc_request(&comp, "debug/pointer", json!({"x": 5.0, "y": 5.0}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(idle.wait_event("resumed", 1, Duration::from_secs(3)).is_some(), "no resumed after a motion");
+    assert!(idle.wait_event("idled", 2, Duration::from_secs(5)).is_some(), "no idled after the motion");
+    button(&comp, "left", "press");
+    button(&comp, "left", "release");
+    assert!(idle.wait_event("resumed", 3, Duration::from_secs(3)).is_some(), "no resumed after a button");
+}
+
+#[test]
+fn an_inhibitor_on_a_shown_window_keeps_idle_away_until_the_window_is_minimized() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let _inhibitor = idle.inhibit(w.wl_surface());
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    idle.pump(Duration::from_millis(600));
+    assert!(idle.app.events.is_empty(), "an inhibitor on a shown window must keep idled away ({} events)", idle.app.events.len());
+    let minimized = Instant::now();
+    w.xdg().set_minimized();
+    c.roundtrip();
+    let idled = idle.wait_event("idled", 0, Duration::from_secs(5)).expect("no idled once the window is minimized");
+    assert!(idled.duration_since(minimized) >= Duration::from_millis(u64::from(IDLE_TIMEOUT_MS) / 2), "idled before the timeout ran again");
+}
+
+#[test]
+fn a_destroyed_inhibitor_stops_counting() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let inhibitor = idle.inhibit(w.wl_surface());
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    idle.pump(Duration::from_millis(600));
+    assert!(idle.app.events.is_empty(), "inhibited: no event expected");
+    idle.uninhibit(inhibitor);
+    assert!(idle.wait_event("idled", 0, Duration::from_secs(5)).is_some(), "no idled once the inhibitor is destroyed");
+}
+
+#[test]
+fn an_inhibitor_on_a_window_of_another_desktop_does_not_count() {
+    let comp = Compositor::start();
+    assert_eq!(ipc_request(&comp, "desktops/set-count", json!({"count": 2}))["count"], 2);
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let _inhibitor = idle.inhibit(w.wl_surface());
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    idle.pump(Duration::from_millis(600));
+    assert!(idle.app.events.is_empty(), "inhibited: no event expected");
+    let reply = ipc_request(&comp, "desktops/switch", json!({"index": 1}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(idle.wait_event("idled", 0, Duration::from_secs(5)).is_some(), "no idled once the window is on another desktop");
+}
+
+#[test]
+fn an_inhibitor_on_a_mapped_layer_surface_counts_until_it_is_hidden() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let panel = c.map_layer(Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30, KeyboardInteractivity::None);
+    let mut idle = idle_client::IdleClient::on(panel.wl_surface());
+    let _inhibitor = idle.inhibit(panel.wl_surface());
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    idle.pump(Duration::from_millis(600));
+    assert!(idle.app.events.is_empty(), "an inhibitor on a mapped layer surface must keep idled away");
+    c.hide_layer(&panel);
+    assert!(idle.wait_event("idled", 0, Duration::from_secs(5)).is_some(), "no idled once the layer surface is hidden");
+}
+
+#[test]
+fn idle_keeps_its_state_across_a_session_pause_and_resumes_when_the_session_comes_back() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let _n = idle.notification(IDLE_TIMEOUT_MS);
+    assert!(idle.wait_event("idled", 0, Duration::from_secs(5)).is_some(), "no idled without input");
+    assert_eq!(ipc_request(&comp, "debug/session", json!({"active": false}))["ok"], true);
+    idle.pump(Duration::from_millis(400));
+    assert_eq!(idle.app.events.len(), 1, "a paused session must not resume nor idle again");
+    assert_eq!(ipc_request(&comp, "debug/session", json!({"active": true}))["ok"], true);
+    assert!(idle.wait_event("resumed", 1, Duration::from_secs(3)).is_some(), "no resumed when the session comes back");
+}
