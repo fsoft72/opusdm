@@ -301,6 +301,11 @@ pub struct State {
     /// away on DRM, `debug/session` on headless): the DRM backend drops the
     /// input that still comes while it is false.
     pub session_active: bool,
+    /// True while the screen captures are held (`set_captures_paused`): the
+    /// DRM session is paused (or `debug/session` on headless). The pending
+    /// captures of every capture protocol stay queued and are answered on
+    /// the first frame after the resume, never failed for the pause.
+    captures_paused: bool,
     /// The seat session that switches the virtual terminal (Ctrl+Alt+Fn):
     /// the DRM backend sets it to a clone of its libseat session for the
     /// whole run; `None` on the nested and headless backends (a VT key is
@@ -430,6 +435,7 @@ impl State {
             swallowed_buttons: HashSet::new(),
             held_buttons: HashSet::new(),
             session_active: true,
+            captures_paused: false,
             vt: None,
             show_desktop: None,
             mru: Vec::new(),
@@ -529,6 +535,33 @@ impl State {
         self.session_active = true;
         self.idle_activity();
         opusdm_ipc::debug_log!(LOG_TAG, "session resumed: counted as idle activity");
+    }
+
+    /// True while the screen captures are held (`set_captures_paused`).
+    pub fn captures_paused(&self) -> bool {
+        self.captures_paused
+    }
+
+    /// Holds (`true`) or releases (`false`) the screen captures of every
+    /// capture protocol: while paused, `take_pending_captures` hands nothing
+    /// to the backend and the queue keeps the frames (a frame or client
+    /// that goes meanwhile still leaves it); after the release the backend
+    /// answers them on its next frame, with a fresh render. Set by the DRM
+    /// backend on a session pause / resume and by `debug/session` on
+    /// headless; independent of the `debug/screencopy` hold. One debug line
+    /// per change, with the number of captures held.
+    pub fn set_captures_paused(&mut self, paused: bool) {
+        let held = self.screencopy.pending_count();
+        if self.captures_paused == paused {
+            opusdm_ipc::debug_log!(LOG_TAG, "captures paused {paused}: no change ({held} held)");
+            return;
+        }
+        self.captures_paused = paused;
+        if paused {
+            opusdm_ipc::debug_log!(LOG_TAG, "captures paused: {held} held until the resume");
+        } else {
+            opusdm_ipc::debug_log!(LOG_TAG, "captures resumed: {held} held answered on the next frame");
+        }
     }
 
     /// Releases, at `time`, every held pointer button and key through

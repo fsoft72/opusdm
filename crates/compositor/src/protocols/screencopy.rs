@@ -32,6 +32,11 @@
 //! is left to tell. A live frame whose `wl_buffer` was destroyed before the
 //! copy gets `failed` with an error line (its client is still waiting).
 //!
+//! While the DRM session is paused (`State::set_captures_paused`, also
+//! `debug/session` on headless) the queue is not serviced: the copies wait,
+//! frozen, and are answered after the resume, never failed for the pause
+//! (xdg-desktop-portal-wlr ends the whole screen cast on one `failed`).
+//!
 //! Tests only (`--headless`): the IPC `debug/screencopy` reports the queue
 //! length and can hold the servicing (`Screencopy::hold`), so a test can see
 //! an entry wait in the queue and leave it.
@@ -129,11 +134,13 @@ impl Screencopy {
 }
 
 impl State {
-    /// Takes the copies waiting for the backend (none while held). A copy
+    /// Takes the copies waiting for the backend (none while held by
+    /// `debug/screencopy` or paused by `set_captures_paused`: they stay
+    /// queued). A copy
     /// whose frame is gone is dropped with a debug line (not a failure); a
     /// live frame whose buffer is gone gets `failed` with an error line.
     pub fn take_pending_captures(&mut self) -> Vec<PendingCapture> {
-        if self.screencopy.hold { return Vec::new(); }
+        if self.screencopy.hold || self.captures_paused() { return Vec::new(); }
         let pending = std::mem::take(&mut self.screencopy.pending);
         pending.into_iter().filter(_still_wanted).collect()
     }

@@ -368,14 +368,17 @@ fn _debug_keycode(state: &mut State, code: u32, step: KeyStep) -> Result<(), Str
 
 /// `debug/session`: runs the session pause (`active` false) or resume
 /// (`active` true) handler the DRM backend runs on a VT switch
-/// (`State::session_paused` / `session_resumed`). Refused unless the
-/// compositor runs with test input (`--headless`).
+/// (`State::session_paused` / `session_resumed`), and holds or releases
+/// the screen captures as the DRM backend does (`set_captures_paused`).
+/// Refused unless the compositor runs with test input (`--headless`).
 fn _debug_session(state: &mut State, active: bool) -> Result<(), String> {
     if !state.test_input { return Err("debug/session is only available with --headless".to_string()); }
     if active {
         state.session_resumed();
+        state.set_captures_paused(false);
     } else {
         state.session_paused();
+        state.set_captures_paused(true);
     }
     opusdm_ipc::debug_log!(LOG_TAG, "debug/session active {active} done");
     Ok(())

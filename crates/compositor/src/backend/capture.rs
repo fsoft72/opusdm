@@ -66,15 +66,6 @@ pub fn service_captures(renderer: &mut GlesRenderer, state: &mut State, parts: &
     }
 }
 
-/// Fails every screen capture queued in `state` with `why` (logged by
-/// `complete_capture`): nothing can be drawn now (the DRM session is
-/// paused).
-pub fn fail_captures(state: &mut State, why: &str) {
-    for capture in state.take_pending_captures() {
-        state.complete_capture(capture, Err(why.to_string()));
-    }
-}
-
 /// The pixels of `region` cut out of the output picture `full` (of
 /// `size`); an error when the render failed.
 fn _capture_pixels(full: &Result<Vec<u8>, String>, size: (i32, i32), region: Rect) -> Result<Vec<u8>, String> {

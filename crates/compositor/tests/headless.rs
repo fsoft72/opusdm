@@ -2893,6 +2893,57 @@ fn a_pending_screencopy_leaves_the_queue_when_its_frame_or_client_goes() {
     assert!(events.ready, "{events:?}");
 }
 
+#[test]
+fn a_screencopy_during_a_paused_session_is_answered_after_the_resume() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    session(&comp, false);
+    let mut capture = c.capture_frame(None);
+    c.capture_send_copy(&mut capture, (1920, 1080), Format::Xrgb8888, false);
+    // Neither ready nor failed while the session is paused: the copy is held.
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        c.roundtrip();
+        let events = c.capture_events(&capture);
+        assert!(!events.ready && !events.failed, "answered while paused: {events:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(screencopy_pending(&comp, None), 1, "the copy waits in the queue while paused");
+    let resumed = Instant::now();
+    session(&comp, true);
+    let events = c.capture_wait(&capture);
+    assert!(events.ready && !events.failed, "{events:?}");
+    assert!(resumed.elapsed() < Duration::from_secs(2), "ready {:?} after the resume", resumed.elapsed());
+    assert_eq!(screencopy_pending(&comp, None), 0);
+    c.capture_destroy(capture);
+    let (events, pixels) = c.capture(None);
+    assert!(events.ready, "{events:?}");
+    assert_eq!(pixels.expect("pixels")[..4], HEADLESS_CAPTURE_PIXEL);
+    assert!(comp.wait_log("captures paused: 0 held", Duration::from_secs(2)), "pause log line expected");
+    assert!(comp.wait_log("captures resumed: 1 held", Duration::from_secs(2)), "resume log line expected");
+}
+
+#[test]
+fn a_screencopy_client_that_dies_during_a_paused_session_leaves_the_queue() {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut comp = Compositor::start();
+    session(&comp, false);
+    let mut a = TestClient::new(&comp);
+    let mut capture = a.capture_frame(None);
+    a.capture_send_copy(&mut capture, (1920, 1080), Format::Xrgb8888, false);
+    a.roundtrip();
+    assert_eq!(screencopy_pending(&comp, None), 1, "the copy is held while paused");
+    drop(capture);
+    drop(a);
+    assert_eq!(wait_screencopy_pending(&comp, 0), 0, "a dead client's held frame leaves the queue");
+    session(&comp, true);
+    let mut b = TestClient::new(&comp);
+    let (events, _) = b.capture(None);
+    assert!(events.ready, "{events:?}");
+    assert!(comp.is_running());
+}
+
 /// Mime type of the clipboard, primary selection and drag and drop tests.
 const TEXT_MIME: &str = "text/plain;charset=utf-8";
 

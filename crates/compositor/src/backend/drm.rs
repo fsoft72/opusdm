@@ -50,12 +50,13 @@
 //!
 //! Session pause (VT switched away): `State::session_paused` releases what
 //! is held, libinput is suspended, the DRM device paused; input that still
-//! comes is dropped, the screen captures fail, udev connector changes and
+//! comes is dropped, the screen captures are held (`State::set_captures_paused`:
+//! they wait, answered after the resume), udev connector changes and
 //! the `screens.json` part of a `reload` wait until the resume, and
 //! `outputs/apply` is refused (`State::apply_layout`). Resume: libinput resumed, the DRM device
 //! activated, the state of every `DrmCompositor` reset, the monitors read
-//! again (a monitor unplugged meanwhile leaves, one plugged comes) and
-//! every output redrawn.
+//! again (a monitor unplugged meanwhile leaves, one plugged comes), the
+//! captures released and every output redrawn (which answers them).
 //!
 //! A modeset the kernel refuses (the test commit of `use_mode`, or the
 //! `DrmCompositor` of a new connector) falls back to the preferred mode of
@@ -117,7 +118,7 @@ use smithay::{
     wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal},
 };
 
-use super::capture::{fail_captures, service_captures};
+use super::capture::service_captures;
 use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneCache, SceneElement, CLEAR_COLOR};
 use opusdm_input_config::InputSettings;
 use opusdm_screen::{Layout, Mode as ScreenMode, Monitor, MonitorConfig};
@@ -151,9 +152,6 @@ const CURSOR_HOTSPOT: (f64, f64) = (1.0, 1.0);
 
 /// Make and model given to the output (no EDID parsing in this stage).
 const UNKNOWN: &str = "Unknown";
-
-/// Why the screen captures fail while the session is paused.
-const PAUSED_CAPTURE: &str = "the session is paused (VT switched away)";
 
 /// Name of the connector property that holds the EDID blob.
 const EDID_PROPERTY: &str = "EDID";
@@ -723,8 +721,8 @@ fn _on_drm_event(gpu: &SharedGpu, data: &mut LoopData, event: DrmEvent) {
     }
 }
 
-/// One frame: while the session is paused only fails the waiting screen
-/// captures; else imports the client dmabufs and renders the output of
+/// One frame: nothing while the session is paused (the waiting screen
+/// captures stay queued, `State::set_captures_paused`); else imports the client dmabufs and renders the output of
 /// `only` (a vblank), or every output that awaits no vblank (`None`). The
 /// primary output's render also answers the screen captures (of every
 /// output: one offscreen render each, `service_captures`) and sends the
@@ -732,10 +730,8 @@ fn _on_drm_event(gpu: &SharedGpu, data: &mut LoopData, event: DrmEvent) {
 /// `DrmOutput` for the primary output (never expected, logged) every frame
 /// does that.
 fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
-    if !gpu.active {
-        fail_captures(&mut data.state, PAUSED_CAPTURE);
-        return;
-    }
+    // Not a failure: the captures wait for the resume (logged once by `set_captures_paused`).
+    if !gpu.active { return; }
     import_dmabufs(&mut gpu.renderer, &mut data.state);
     _reset_dead_cursor(&mut data.state);
     let primary = data.state.outputs.primary().clone();
@@ -844,7 +840,8 @@ fn _on_session(gpu: &SharedGpu, data: &mut LoopData, event: SessionEvent) {
             gpu.libinput.suspend();
             gpu.device.pause();
             gpu.active = false;
-            opusdm_ipc::debug_log!(LOG_TAG, "drm: session paused: input suspended, DRM device paused");
+            data.state.set_captures_paused(true);
+            opusdm_ipc::debug_log!(LOG_TAG, "drm: session paused: input suspended, DRM device paused, captures held");
         }
         SessionEvent::ActivateSession => {
             {
@@ -868,6 +865,8 @@ fn _on_session(gpu: &SharedGpu, data: &mut LoopData, event: SessionEvent) {
             }
             data.state.session_resumed();
             data.state.rescan_screens(false);
+            // After the rescan: a held capture of an output gone meanwhile fails (logged), the others get the redraw below.
+            data.state.set_captures_paused(false);
             opusdm_ipc::debug_log!(LOG_TAG, "drm: session active again: input resumed, monitors read again, full redraw");
             if let Some(mut gpu) = _borrow(gpu, "session redraw") {
                 _frame(&mut gpu, data, None);
