@@ -19,12 +19,29 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a running command is checked for its exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// The outcome of an apply that took effect. `warning` and `actual` are only
+/// set by a backend that adjusts the layout it is given (the native
+/// compositor): `warning` says what it changed, `actual` is what the
+/// system has now.
+#[derive(Clone, Debug, Default)]
+pub struct Applied {
+    /// What the backend adjusted or could not do, when anything.
+    pub warning: Option<String>,
+    /// The monitors and layout read back after an adjusted apply.
+    pub actual: Option<Parsed>,
+}
+
 /// What reads and changes the monitors of the system.
 pub trait ScreenBackend {
     /// The connected monitors and how they are set now.
     fn query(&self) -> Result<Parsed, ScreenError>;
     /// Set the monitors as `layout` says, in one step.
     fn apply(&self, layout: &Layout) -> Result<(), ScreenError>;
+    /// `apply`, also telling what the backend adjusted. A backend that
+    /// never adjusts keeps this default.
+    fn apply_reporting(&self, layout: &Layout) -> Result<Applied, ScreenError> {
+        self.apply(layout).map(|()| Applied::default())
+    }
 }
 
 impl<T: ScreenBackend + ?Sized> ScreenBackend for Box<T> {
@@ -36,6 +53,11 @@ impl<T: ScreenBackend + ?Sized> ScreenBackend for Box<T> {
     /// Ask the boxed backend.
     fn apply(&self, layout: &Layout) -> Result<(), ScreenError> {
         (**self).apply(layout)
+    }
+
+    /// Ask the boxed backend.
+    fn apply_reporting(&self, layout: &Layout) -> Result<Applied, ScreenError> {
+        (**self).apply_reporting(layout)
     }
 }
 
@@ -66,6 +88,11 @@ impl ScreenBackend for SharedBackend {
     /// Ask the shared backend.
     fn apply(&self, layout: &Layout) -> Result<(), ScreenError> {
         self.with(|b| b.apply(layout))
+    }
+
+    /// Ask the shared backend.
+    fn apply_reporting(&self, layout: &Layout) -> Result<Applied, ScreenError> {
+        self.with(|b| b.apply_reporting(layout))
     }
 }
 
@@ -230,13 +257,23 @@ impl ScreenBackend for NativeBackend {
         parse_outputs_list(&reply)
     }
 
-    /// Hand the layout to the compositor. The compositor sanitises it and
-    /// reports what it had to change; that is an error here, so the window
-    /// does not show a layout the screen does not have.
+    /// Hand the layout to the compositor. It sanitises the layout and sets
+    /// it anyway, so what it reports is not a failure: it is logged here.
     fn apply(&self, layout: &Layout) -> Result<(), ScreenError> {
+        let applied = self.apply_reporting(layout)?;
+        if let Some(warning) = applied.warning { opusdm_ipc::err_log!("opusdm-screen", "the compositor adjusted the layout: {warning}"); }
+        Ok(())
+    }
+
+    /// Hand the layout to the compositor; when it reports problems (it set
+    /// a sanitised layout), read the monitors again so the caller sees what
+    /// the screen really has.
+    fn apply_reporting(&self, layout: &Layout) -> Result<Applied, ScreenError> {
         let value = serde_json::to_value(layout).map_err(|e| ScreenError::Session(format!("the layout cannot be written as JSON: {e}")))?;
         let errors = opusdm_wayland::native::outputs_apply(value).map_err(ScreenError::Session)?;
-        if errors.is_empty() { Ok(()) } else { Err(ScreenError::Invalid(errors.join("; "))) }
+        if errors.is_empty() { return Ok(Applied::default()); }
+        let actual = self.query().map_err(|e| opusdm_ipc::err_log!("opusdm-screen", "cannot read the monitors after an adjusted apply: {e}")).ok();
+        Ok(Applied { warning: Some(errors.join("; ")), actual })
     }
 }
 
@@ -318,14 +355,6 @@ mod tests {
         assert_eq!(_kind(false, true), Kind::WlrRandr);
         assert_eq!(_kind(false, false), Kind::Xrandr);
         assert_eq!(_kind(true, false), if cfg!(feature = "native") { Kind::Native } else { Kind::Xrandr });
-    }
-
-    #[cfg(feature = "native")]
-    #[test]
-    fn the_native_backend_reports_a_missing_compositor() {
-        // The test environment has no compositor socket.
-        if opusdm_wayland::native::under_native() { return; }
-        assert!(matches!(NativeBackend.query(), Err(ScreenError::Session(_))));
     }
 
     #[test]

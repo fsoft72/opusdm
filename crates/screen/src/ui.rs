@@ -333,6 +333,12 @@ impl Ui {
         self.status.set_text(&e.to_string());
     }
 
+    /// Show what the backend adjusted in the status line and log it.
+    fn show_warning(&self, warning: &str) {
+        opusdm_ipc::err_log!(APP_TAG, "applied with changes: {warning}");
+        self.status.set_text(&format!("Applied, with changes: {warning}"));
+    }
+
     /// The rectangles of the monitors that are on, with their names.
     fn rects(&self) -> Vec<(String, Rect)> {
         let session = self.session.borrow();
@@ -608,10 +614,13 @@ impl Ui {
             }
         };
         self.status.set_text("Applying...");
-        self.run_backend(move |backend| backend.apply(&layout), |ui, result| {
-            let result = ui.session.borrow_mut().finish_apply(result);
+        self.run_backend(move |backend| backend.apply_reporting(&layout), |ui, result| {
+            let result = ui.session.borrow_mut().finish_apply_reporting(result);
             match result {
-                Ok(()) => ui.ask_to_keep(),
+                Ok(warning) => {
+                    ui.ask_to_keep();
+                    if let Some(warning) = warning { ui.show_warning(&warning); }
+                }
                 Err(e) => ui.show_error(&e),
             }
         });
@@ -684,8 +693,9 @@ impl Ui {
             return self.close_if_asked();
         };
         self.confirm_label.set_text("Going back...");
-        self.run_backend(move |backend| backend.apply(&previous), |ui, result| {
-            let result = ui.session.borrow_mut().finish_revert(result);
+        self.run_backend(move |backend| backend.apply_reporting(&previous), |ui, result| {
+            let result = ui.session.borrow_mut().finish_revert_reporting(result);
+            ui.status.set_text("");
             if let Err(e) = result { ui.show_error(&e); }
             ui.edit_bar_visible(true);
         });

@@ -23,8 +23,9 @@ const SETTLE_MS: u64 = 500;
 /// Start the thread that keeps the saved screen layout applied. A failure is
 /// logged and never stops the hub.
 pub(crate) fn start() {
-    if opusdm_wayland::native::under_native() {
-        return opusdm_ipc::debug_log!("opusdm-hub", "the native compositor applies screens.json itself");
+    if opusdm_hub::global_keys_wl::under_native() {
+        opusdm_ipc::debug_log!("opusdm-hub", "the native compositor applies screens.json itself");
+        return;
     }
     if opusdm_ipc::session::is_wayland() { return start_wayland(); }
     if !opusdm_ipc::session::is_x11() { return; }

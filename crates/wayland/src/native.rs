@@ -41,6 +41,10 @@ const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 /// compositor must not hang the caller forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Longest wait for an `outputs/apply` answer: a modeset of several DRM
+/// monitors takes longer than the other requests.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Tag of the log lines of this crate.
 const LOG_TAG: &str = "opusdm-wayland";
 
@@ -209,8 +213,13 @@ impl Client {
 
     /// Connect to the compositor at `path`.
     fn _connect_at(path: &Path) -> Result<Client, String> {
+        Client::_connect_at_with(path, REQUEST_TIMEOUT)
+    }
+
+    /// Connect to the compositor at `path`, every request bounded by `timeout`.
+    fn _connect_at_with(path: &Path, timeout: Duration) -> Result<Client, String> {
         let stream = _open(path)?;
-        _set_timeouts(&stream, Some(REQUEST_TIMEOUT))?;
+        _set_timeouts(&stream, Some(timeout))?;
         Ok(Client { stream })
     }
 
@@ -288,7 +297,12 @@ fn _reload_reply(reply: Value) -> Result<Vec<String>, String> {
 /// The monitors and the layout of the compositor (`outputs/list`): the
 /// reply as the compositor sent it, `{"monitors": [...], "layout": {...}}`.
 pub fn outputs_list() -> Result<Value, String> {
-    _outputs_list_reply(call("outputs/list", json!({}))?)
+    _outputs_list_at(&_require_socket()?)
+}
+
+/// `outputs_list` on the compositor at `path`.
+fn _outputs_list_at(path: &Path) -> Result<Value, String> {
+    _outputs_list_reply(Client::_connect_at(path)?.request("outputs/list", json!({}))?)
 }
 
 /// The reply of `outputs/list`, checked to have its two parts.
@@ -300,16 +314,23 @@ fn _outputs_list_reply(reply: Value) -> Result<Value, String> {
 
 /// Set the layout of the compositor (`outputs/apply`) from `layout`, a
 /// layout as `screens.json` stores it. Returns the problems the compositor
-/// found (it sanitises the layout and logs each one). It does not write
-/// `screens.json`. A blocking request: never call it on a GTK thread.
+/// found (it sanitises the layout, sets it anyway and logs each one). It
+/// does not write `screens.json`. A blocking request (up to
+/// `APPLY_TIMEOUT`): never call it on a GTK thread.
 pub fn outputs_apply(layout: Value) -> Result<Vec<String>, String> {
-    _apply_reply(call("outputs/apply", json!({ "layout": layout }))?)
+    _outputs_apply_at(&_require_socket()?, layout)
 }
 
-/// The `errors` of an `outputs/apply` reply.
+/// `outputs_apply` on the compositor at `path`.
+fn _outputs_apply_at(path: &Path, layout: Value) -> Result<Vec<String>, String> {
+    _apply_reply(Client::_connect_at_with(path, APPLY_TIMEOUT)?.request("outputs/apply", json!({ "layout": layout }))?)
+}
+
+/// The `errors` of an `outputs/apply` reply. An entry that is not a string
+/// is an error: the reply is a contract, not best effort.
 fn _apply_reply(reply: Value) -> Result<Vec<String>, String> {
     let errors = reply.get("errors").and_then(Value::as_array).ok_or_else(|| format!("outputs/apply: no 'errors' array in {reply}"))?;
-    Ok(errors.iter().filter_map(Value::as_str).map(str::to_string).collect())
+    errors.iter().map(|e| e.as_str().map(str::to_string).ok_or_else(|| format!("outputs/apply: error entry is not a string: {e}"))).collect()
 }
 
 /// The built-in key bindings of the compositor as (name, key) pairs; an
@@ -792,9 +813,9 @@ mod tests {
         let dir = TempDir::new();
         let answer = json!({ "ok": true, "monitors": [{ "name": "WL-1", "edid_id": "WL-1", "modes": [], "preferred": null }], "layout": { "monitors": [] } });
         let server = serve_one(&dir, "outputs/list", answer.clone());
-        let reply = Client::_connect_at(&dir.socket()).unwrap().request("outputs/list", json!({})).unwrap();
+        let reply = _outputs_list_at(&dir.socket()).unwrap();
         server.join().unwrap();
-        assert_eq!(_outputs_list_reply(reply).unwrap(), answer);
+        assert_eq!(reply, answer);
         assert!(_outputs_list_reply(json!({ "layout": {} })).is_err());
         assert!(_outputs_list_reply(json!({ "monitors": [] })).is_err());
     }
@@ -803,21 +824,33 @@ mod tests {
     fn outputs_apply_sends_the_layout_and_returns_the_errors() {
         let dir = TempDir::new();
         let server = serve_one(&dir, "outputs/apply", json!({ "ok": true, "errors": ["WL-2 is gone"] }));
-        let layout = json!({ "monitors": [{ "name": "WL-1" }] });
-        let reply = Client::_connect_at(&dir.socket()).unwrap().request("outputs/apply", json!({ "layout": layout })).unwrap();
+        let errors = _outputs_apply_at(&dir.socket(), json!({ "monitors": [{ "name": "WL-1" }] })).unwrap();
         let data = server.join().unwrap();
         assert_eq!(data, json!({ "layout": { "monitors": [{ "name": "WL-1" }] } }));
-        assert_eq!(_apply_reply(reply).unwrap(), vec!["WL-2 is gone".to_string()]);
+        assert_eq!(errors, vec!["WL-2 is gone".to_string()]);
         assert!(_apply_reply(json!({ "ok": true })).is_err());
+    }
+
+    #[test]
+    fn a_non_string_error_entry_is_a_contract_error() {
+        assert!(_apply_reply(json!({ "errors": ["fine", 3] })).is_err());
+        assert_eq!(_apply_reply(json!({ "errors": [] })).unwrap(), Vec::<String>::new());
     }
 
     #[test]
     fn an_outputs_error_reply_is_an_error() {
         let dir = TempDir::new();
         let server = serve_one(&dir, "outputs/apply", json!({ "error": "'layout' is not a layout" }));
-        let err = Client::_connect_at(&dir.socket()).unwrap().request("outputs/apply", json!({})).unwrap_err();
+        let err = _outputs_apply_at(&dir.socket(), json!({})).unwrap_err();
         server.join().unwrap();
         assert!(err.contains("outputs/apply") && err.contains("not a layout"), "{err}");
+    }
+
+    #[test]
+    fn outputs_calls_to_a_missing_socket_fail_with_the_path() {
+        let dir = TempDir::new();
+        let err = _outputs_list_at(&dir.socket()).unwrap_err();
+        assert!(err.contains("cannot connect"), "{err}");
     }
 
     #[test]
