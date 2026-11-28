@@ -249,6 +249,8 @@ fn _builtin_combo(name: &str, text: &str, default: &str, errors: &mut Vec<String
 
 impl State {
     /// Runs the binding `binding`, matched by the key `combo` (for the logs).
+    /// A hub hotkey forwarded to the hub opens the activation grace
+    /// (`open_hub_hotkey_grace`); the built-in bindings do not.
     pub fn run_binding(&mut self, binding: Binding, combo: &str) {
         opusdm_ipc::debug_log!(LOG_TAG, "hotkey {combo}: {binding:?}");
         match binding {
@@ -263,7 +265,10 @@ impl State {
             Binding::Hub(function) => {
                 if !self.ipc.send_to_hub(&json!({"event": "hotkey", "function": function})) {
                     opusdm_ipc::err_log!(LOG_TAG, "hotkey {combo}: no hub connected");
+                    return;
                 }
+                // The hub holds no input: what it raises next is user initiated (`activation.rs`).
+                self.open_hub_hotkey_grace(combo, &function);
             }
         }
     }

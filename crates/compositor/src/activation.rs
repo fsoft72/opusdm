@@ -20,6 +20,22 @@
 //! right now (one of its windows has the focus, `x11_input_holders`); else
 //! the target is marked `urgent` as above (`x11_request_activation`).
 //!
+//! Hub hotkey grace (owner decision 2026-11-26): a global hotkey is matched
+//! here and forwarded to the hub, which holds no input, so what it raises
+//! next would only become `urgent`. Forwarding one opens a grace of
+//! `HUB_HOTKEY_GRACE` (`State::open_hub_hotkey_grace`) during which ONE
+//! request the strict policy refuses on a mapped window that is not active
+//! is honoured instead: an xdg-activation token created during the grace
+//! (the grace it was created in is kept with its verdict; the request may
+//! come later, while the token is fresh) or a `_NET_ACTIVE_WINDOW` received
+//! during it. The first honoured request consumes the grace. Any client is
+//! accepted: the hub IPC connection records no pid, the raised program may
+//! be a primary instance not started by the hub, nearly every process of
+//! the session descends from the startup group anyway, and an X11 message
+//! names no sender. A request the strict policy honours, a window not
+//! mapped yet, an already active window and a non-window leave the grace
+//! untouched. Built-in bindings open no grace.
+//!
 //! Ownership: `XdgActivationState` (the tokens, with their verdicts) lives
 //! in `State` for the whole run. A pending activation and the `urgent` flag
 //! are fields of the `WindowInfo` of their window, so they go away with the
@@ -27,9 +43,13 @@
 //! owned by `State` for the whole run; the entry of a client that
 //! disconnected is dropped by the next `refresh` (`prune_last_input`), so a
 //! dead client only leaves a stale entry until then, which no token can use
-//! (its client is gone).
+//! (its client is gone). `State::hub_hotkey_grace` is plain data owned by
+//! `State` for the whole run: the next forwarded hotkey replaces it, the
+//! request it honours takes it; a token keeps only a copy of its opening
+//! time and hotkey, so a token outliving the grace finds it gone and is
+//! refused as by the strict policy.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     reexports::{
@@ -58,15 +78,49 @@ use crate::state::{State, LOG_TAG};
 /// A token older than this is refused (and pruned when a new one is created).
 pub const ACTIVATION_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long after a forwarded hub hotkey one refused activation request is
+/// honoured (see the module doc).
+pub const HUB_HOTKEY_GRACE: Duration = Duration::from_millis(1500);
+
+/// The grace opened by a forwarded hub hotkey (`State::hub_hotkey_grace`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubHotkeyGrace {
+    /// When the hotkey was forwarded; also identifies this grace.
+    pub opened: Instant,
+    /// The key text (`Ctrl+backslash`), for the logs.
+    pub combo: String,
+    /// The hub function of the hotkey, for the logs.
+    pub function: String,
+}
+
+impl HubHotkeyGrace {
+    /// The hotkey and function, for the logs (`Ctrl+backslash (terminal)`).
+    fn _text(&self) -> String {
+        format!("{} ({})", self.combo, self.function)
+    }
+}
+
+/// True while a grace opened `age` ago is open.
+fn _grace_is_open(age: Duration) -> bool {
+    age < HUB_HOTKEY_GRACE
+}
+
 /// True when a token created `age` ago can still activate a window.
 fn _is_fresh(age: Duration) -> bool {
     age < ACTIVATION_TOKEN_TIMEOUT
 }
 
 /// The strict policy's verdict on a token, taken when it was created
-/// (`token_created`): why it is refused, `None` when it is honoured. Kept
-/// in the token's user data until `request_activation` reads it.
-struct TokenVerdict(Option<String>);
+/// (`token_created`): why it is refused (`None` when it is honoured) and,
+/// for a refused token created during a hub hotkey grace, that grace
+/// (which may still honour it). Kept in the token's user data until
+/// `request_activation` reads it.
+struct TokenVerdict {
+    /// Why the strict policy refuses the token; `None` when it honours it.
+    refusal: Option<String>,
+    /// The grace open when the refused token was created.
+    grace: Option<HubHotkeyGrace>,
+}
 
 /// Why the strict policy refuses a token created with the input serial
 /// `serial` by a client whose last input serial is `last` and that held
@@ -115,9 +169,14 @@ impl XdgActivationHandler for State {
         let holds_input = data.client_id.as_ref().is_some_and(|client| self._holds_input(client));
         let last = data.client_id.as_ref().and_then(|client| self.last_input.get(client).copied());
         let refusal = _refusal(data.serial.as_ref().map(|(serial, _)| *serial), last, holds_input);
-        data.user_data.insert_if_missing_threadsafe(|| TokenVerdict(refusal.map(str::to_string)));
-        let verdict = refusal.unwrap_or("honoured");
+        let grace = refusal.and(self._open_grace()).cloned();
+        let verdict = match (refusal, &grace) {
+            (None, _) => "honoured".to_string(),
+            (Some(reason), None) => reason.to_string(),
+            (Some(reason), Some(grace)) => format!("{reason}, but made during the grace of the hub hotkey {}", grace._text()),
+        };
         opusdm_ipc::debug_log!(LOG_TAG, "activation token created for app id {:?}: {verdict}", data.app_id);
+        data.user_data.insert_if_missing_threadsafe(|| TokenVerdict { refusal: refusal.map(str::to_string), grace });
         true
     }
 
@@ -129,7 +188,9 @@ impl XdgActivationHandler for State {
     /// a popup, which GTK asks for as a matter of course). A token the
     /// policy refused marks a mapped window `urgent` (unless it is already
     /// the active window) and leaves an unmapped one alone (it gets the
-    /// focus when it maps), with a debug line.
+    /// focus when it maps), with a debug line; on a mapped window that is
+    /// not active it is honoured instead when it was created during the
+    /// hub hotkey grace still open (`_take_grace`).
     fn request_activation(&mut self, token: XdgActivationToken, data: XdgActivationTokenData, surface: WlSurface) {
         self.xdg_activation_state.remove_token(&token);
         let age = data.timestamp.elapsed();
@@ -148,11 +209,11 @@ impl XdgActivationHandler for State {
             return;
         };
         let id = info.id;
-        let refusal = match data.user_data.get::<TokenVerdict>() {
-            Some(TokenVerdict(refusal)) => refusal.clone(),
+        let (refusal, grace) = match data.user_data.get::<TokenVerdict>() {
+            Some(TokenVerdict { refusal, grace }) => (refusal.clone(), grace.clone()),
             None => {
                 opusdm_ipc::err_log!(LOG_TAG, "activation of window {}: the token has no policy verdict, refused", id.0);
-                Some("no policy verdict".to_string())
+                (Some("no policy verdict".to_string()), None)
             }
         };
         let unmapped = self.unmapped.contains(&info.window);
@@ -165,6 +226,17 @@ impl XdgActivationHandler for State {
                 opusdm_ipc::debug_log!(LOG_TAG, "activation of window {} refused ({reason}): it is already active", id.0);
                 return;
             }
+            if let Some(grace) = grace.and_then(|g| self._take_grace(&g)) {
+                opusdm_ipc::debug_log!(LOG_TAG, "activation of window {} honoured by the grace of the hub hotkey {} (strict policy: {reason})", id.0, grace._text());
+                if let Err(err) = self.activate_window(id) {
+                    opusdm_ipc::err_log!(LOG_TAG, "activation of window {}: {err}", id.0);
+                }
+                return;
+            }
+            let Some(info) = self.windows.get_mut(&surface) else {
+                opusdm_ipc::err_log!(LOG_TAG, "activation of window {}: its surface left the table, ignored", id.0);
+                return;
+            };
             info.urgent = true;
             opusdm_ipc::debug_log!(LOG_TAG, "activation of window {} refused ({reason}): marked urgent", id.0);
             return;
@@ -185,8 +257,9 @@ impl State {
     /// 1 an application, 2 a pager; the policy is the same): activated when
     /// its X client holds the keyboard or the pointer (`_x11_refusal`), else
     /// marked `urgent` (no focus change, no desktop switch; nothing when it
-    /// is already the active window). A window that is not shown yet (it
-    /// gets the focus when it maps) or unknown is a debug line.
+    /// is already the active window), unless the hub hotkey grace is open:
+    /// then it is activated and the grace consumed. A window that is not
+    /// shown yet (it gets the focus when it maps) or unknown is a debug line.
     pub fn x11_request_activation(&mut self, window: u32, source: u32) {
         let Some(wl) = self.x11_key_of_id(window) else {
             let why = if self.x11_is_pending(window) { "not shown yet, it gets the focus when it shows" } else { "not a managed window" };
@@ -211,9 +284,42 @@ impl State {
             opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {} refused ({reason}): it is already active", id.0);
             return;
         }
+        if let Some(grace) = self._open_grace().cloned().and_then(|g| self._take_grace(&g)) {
+            opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for {window:#x} (window {}) honoured by the grace of the hub hotkey {} (strict policy: {reason})", id.0, grace._text());
+            if let Err(err) = self.activate_window(id) {
+                opusdm_ipc::err_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {}: {err}", id.0);
+            }
+            return;
+        }
+        let Some(info) = self.windows.get_mut(&wl) else {
+            opusdm_ipc::err_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {}: its surface left the table, ignored", id.0);
+            return;
+        };
         info.urgent = true;
         opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {} (source {source}) refused ({reason}): marked urgent", id.0);
         self.notify_watchers();
+    }
+
+    /// Opens the activation grace of the hub hotkey `combo` (function
+    /// `function`), just forwarded to the hub; it replaces an older one.
+    pub fn open_hub_hotkey_grace(&mut self, combo: &str, function: &str) {
+        let grace = HubHotkeyGrace { opened: Instant::now(), combo: combo.to_string(), function: function.to_string() };
+        opusdm_ipc::debug_log!(LOG_TAG, "activation grace of {HUB_HOTKEY_GRACE:?} opened by the hub hotkey {}", grace._text());
+        self.hub_hotkey_grace = Some(grace);
+    }
+
+    /// The hub hotkey grace when it is open right now (not consumed, not
+    /// older than `HUB_HOTKEY_GRACE`).
+    fn _open_grace(&self) -> Option<&HubHotkeyGrace> {
+        self.hub_hotkey_grace.as_ref().filter(|g| _grace_is_open(g.opened.elapsed()))
+    }
+
+    /// Consumes the hub hotkey grace `grace` and returns it, when it is
+    /// still the current one (not consumed, not replaced by a newer
+    /// hotkey); `None` otherwise (the request is then refused as today).
+    fn _take_grace(&mut self, grace: &HubHotkeyGrace) -> Option<HubHotkeyGrace> {
+        if self.hub_hotkey_grace.as_ref() != Some(grace) { return None; }
+        self.hub_hotkey_grace.take()
     }
 
     /// Records `serial` as the last input sent to the client of `surface`
@@ -337,6 +443,14 @@ mod tests {
         assert_eq!(_x11_refusal(0x0060_0004, &[0x0080_0001, 0x0060_0002], MASK), None, "its client has the pointer");
         assert!(_x11_refusal(0x0060_0004, &[0x0080_0001], MASK).is_some(), "another client holds the input");
         assert!(_x11_refusal(0x0060_0004, &[], MASK).is_some(), "no X11 client holds the input");
+    }
+
+    #[test]
+    fn the_hub_hotkey_grace_is_open_until_its_timeout() {
+        assert_eq!(HUB_HOTKEY_GRACE, Duration::from_millis(1500));
+        assert!(_grace_is_open(Duration::ZERO));
+        assert!(_grace_is_open(HUB_HOTKEY_GRACE - Duration::from_millis(1)));
+        assert!(!_grace_is_open(HUB_HOTKEY_GRACE));
     }
 
     #[test]

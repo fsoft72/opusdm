@@ -919,6 +919,117 @@ fn a_refused_activation_of_an_unmapped_window_is_a_debug_line_and_it_still_gets_
     assert_eq!(comp.log_count("pending activation of window 2 applied"), 0);
 }
 
+/// Must equal `activation::HUB_HOTKEY_GRACE` (the compositor is a binary,
+/// its constants are not visible here).
+const HUB_HOTKEY_GRACE: Duration = Duration::from_millis(1500);
+
+/// Presses the hub hotkey Ctrl+backslash of `hub` (`terminal_table`) and
+/// waits until the hub got it, so the grace is open.
+fn press_hub_hotkey(comp: &Compositor, hub: &mut common::ipc::IpcWatch) {
+    ipc_request(comp, "debug/key", json!({"key": "Ctrl+backslash"}));
+    assert!(hub.wait_for_hotkey("terminal", Duration::from_secs(2)), "the hub got no hotkey");
+}
+
+/// Maps windows 1 (`a`) and 2 (`b`, focused) on one client and opens a
+/// second client that never gets input (it makes the tokens).
+fn grace_setup(comp: &Compositor) -> (TestClient, common::TestWindow, common::TestWindow, TestClient) {
+    let mut c = TestClient::new(comp);
+    let a = c.map_toplevel((400, 300));
+    let b = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&b, Duration::from_secs(2)));
+    let other = TestClient::new(comp);
+    (c, a, b, other)
+}
+
+#[test]
+fn a_token_made_just_after_a_hub_hotkey_activates_a_window_of_another_client() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, _b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    assert!(c.wait_keyboard_focus(&a, Duration::from_secs(2)), "the grace honours the request");
+    assert!(!urgent_of(&comp, 1));
+    assert_eq!(active_ids(&comp), vec![1]);
+    assert!(comp.wait_log("activation of window 1 honoured by the grace of the hub hotkey Ctrl+backslash (terminal)", Duration::from_secs(2)));
+}
+
+#[test]
+fn the_grace_also_activates_a_window_already_urgent_and_clears_it() {
+    let comp = Compositor::start();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, _b, mut other) = grace_setup(&comp);
+    let refused = other.activation_token_with_serial(None);
+    c.request_activation(&a, &refused);
+    c.roundtrip();
+    assert!(urgent_of(&comp, 1), "refused before the hotkey");
+    press_hub_hotkey(&comp, &mut hub);
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    assert!(c.wait_keyboard_focus(&a, Duration::from_secs(2)));
+    assert!(!urgent_of(&comp, 1), "becoming active clears urgent");
+}
+
+#[test]
+fn a_token_made_after_the_hub_hotkey_grace_expired_marks_the_window_urgent() {
+    let comp = Compositor::start();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    std::thread::sleep(HUB_HOTKEY_GRACE + Duration::from_millis(200));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()), "no focus change");
+    assert!(urgent_of(&comp, 1));
+    assert_eq!(active_ids(&comp), vec![2]);
+}
+
+#[test]
+fn without_a_hub_hotkey_a_token_without_input_marks_the_window_urgent() {
+    let comp = Compositor::start();
+    let (_hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()));
+    assert!(urgent_of(&comp, 1));
+}
+
+#[test]
+fn one_hub_hotkey_grace_honours_only_the_first_request() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    let first = other.activation_token_with_serial(None);
+    let second = other.activation_token_with_serial(None);
+    c.request_activation(&a, &first);
+    assert!(c.wait_keyboard_focus(&a, Duration::from_secs(2)), "the first request is honoured");
+    c.request_activation(&b, &second);
+    c.roundtrip();
+    assert!(comp.wait_log("activation of window 2 refused", Duration::from_secs(2)));
+    assert_eq!(c.keyboard_focus(), Some(a.wl_surface().clone()), "the second request is refused");
+    assert!(urgent_of(&comp, 2));
+    assert_eq!(comp.log_count("honoured by the grace of the hub hotkey"), 1);
+}
+
+#[test]
+fn the_window_menu_binding_opens_no_activation_grace() {
+    let comp = Compositor::start();
+    let (_hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    ipc_request(&comp, "debug/key", json!({"key": "Alt+space"}));
+    ipc_request(&comp, "debug/key", json!({"key": "Escape"}));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()), "a built-in binding opens no grace");
+    assert!(urgent_of(&comp, 1));
+}
+
 #[test]
 fn the_window_menu_minimizes_the_focused_window() {
     let comp = Compositor::start();
@@ -3976,6 +4087,33 @@ fn a_net_active_window_from_the_focused_x11_client_activates_its_window() {
         assert!(Instant::now() < deadline, "the X focus is on {:#x}, not {first:#x}", x.input_focus());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_net_active_window_just_after_a_hub_hotkey_activates_the_background_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("background"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, X11_TIMEOUT), "the Wayland window got no keyboard");
+    let reply = ipc_request(&comp, "windows/list", json!({}));
+    let wayland = reply["windows"].as_array().and_then(|ws| ws.iter().find(|e| e["title"] != "background").cloned()).expect("the Wayland window");
+    let (gx, gy, gw, gh) = geometry_of(&wayland);
+    pointer_to(&comp, gx + gw / 2, gy + gh / 2);
+    press_hub_hotkey(&comp, &mut hub);
+    x11_root_message(&x, win, "_NET_ACTIVE_WINDOW", [1, x11rb::CURRENT_TIME, 0, 0, 0]);
+    let (listed, ok) = wait_listed_until(&comp, "background", |e| e["activated"] == true);
+    assert!(ok, "the grace did not honour the X11 request: {listed}");
+    assert_eq!(listed["urgent"], false, "{listed}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while x.input_focus() != win {
+        assert!(Instant::now() < deadline, "the X focus is on {:#x}, not {win:#x}", x.input_focus());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(comp.wait_log("honoured by the grace of the hub hotkey Ctrl+backslash (terminal)", Duration::from_secs(2)));
 }
 
 /// Asks for the selection `selection` (`CLIPBOARD` or `PRIMARY`) as

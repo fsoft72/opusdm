@@ -334,6 +334,10 @@ pub struct State {
     /// here for the whole run; the entry of a client that disconnected is
     /// dropped by the next `refresh`.
     pub last_input: HashMap<ClientId, Serial>,
+    /// The activation grace opened by the last forwarded hub hotkey
+    /// (`activation.rs`): `None` before the first one and once a request
+    /// consumed it. Plain data owned here for the whole run.
+    pub hub_hotkey_grace: Option<crate::activation::HubHotkeyGrace>,
     /// The input settings applied last and the libinput devices of the DRM
     /// backend (`input_config.rs`), owned here for the whole run.
     pub input: crate::input_config::InputConfig,
@@ -433,6 +437,7 @@ impl State {
             snap_preview: None,
             snap_output: std::cell::Cell::new(None),
             last_input: HashMap::new(),
+            hub_hotkey_grace: None,
             input: crate::input_config::InputConfig::default(),
             xwayland_shell_state,
             xwayland: XWaylandState::default(),
