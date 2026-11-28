@@ -919,9 +919,13 @@ fn a_refused_activation_of_an_unmapped_window_is_a_debug_line_and_it_still_gets_
     assert_eq!(comp.log_count("pending activation of window 2 applied"), 0);
 }
 
-/// Must equal `activation::HUB_HOTKEY_GRACE` (the compositor is a binary,
-/// its constants are not visible here).
+/// `activation::HUB_HOTKEY_GRACE` (the compositor is a binary, its
+/// constants are not visible here): `the_hub_hotkey_grace_has_the_length_the_tests_use`
+/// checks it against the compositor's own log line.
 const HUB_HOTKEY_GRACE: Duration = Duration::from_millis(1500);
+
+/// Waited past `HUB_HOTKEY_GRACE` before a request that must find the grace over.
+const GRACE_OVER_MARGIN: Duration = Duration::from_millis(500);
 
 /// Presses the hub hotkey Ctrl+backslash of `hub` (`terminal_table`) and
 /// waits until the hub got it, so the grace is open.
@@ -977,7 +981,7 @@ fn a_token_made_after_the_hub_hotkey_grace_expired_marks_the_window_urgent() {
     let (mut hub, _) = ipc_hub(&comp, terminal_table());
     let (mut c, a, b, mut other) = grace_setup(&comp);
     press_hub_hotkey(&comp, &mut hub);
-    std::thread::sleep(HUB_HOTKEY_GRACE + Duration::from_millis(200));
+    std::thread::sleep(HUB_HOTKEY_GRACE + GRACE_OVER_MARGIN);
     let token = other.activation_token_with_serial(None);
     c.request_activation(&a, &token);
     c.roundtrip();
@@ -1014,6 +1018,125 @@ fn one_hub_hotkey_grace_honours_only_the_first_request() {
     assert_eq!(c.keyboard_focus(), Some(a.wl_surface().clone()), "the second request is refused");
     assert!(urgent_of(&comp, 2));
     assert_eq!(comp.log_count("honoured by the grace of the hub hotkey"), 1);
+}
+
+#[test]
+fn the_hub_hotkey_grace_has_the_length_the_tests_use() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    press_hub_hotkey(&comp, &mut hub);
+    let line = format!("activation grace of {HUB_HOTKEY_GRACE:?} opened by the hub hotkey Ctrl+backslash (terminal)");
+    assert!(comp.wait_log(&line, Duration::from_secs(2)), "no line {line:?}");
+}
+
+#[test]
+fn a_request_on_a_window_not_mapped_yet_leaves_the_grace_open() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, _b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    let first = other.activation_token_with_serial(None);
+    c.activate_toplevel_destroyed_before_map(&first);
+    assert!(comp.wait_log("not mapped yet, it gets the focus when it maps", Duration::from_secs(2)));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    assert!(c.wait_keyboard_focus(&a, Duration::from_secs(2)), "the grace is still open");
+}
+
+#[test]
+fn a_request_on_a_layer_surface_leaves_the_grace_open() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, _b, mut other) = grace_setup(&comp);
+    let panel = c.map_layer(Layer::Top, Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, (0, 30), 30, KeyboardInteractivity::None);
+    press_hub_hotkey(&comp, &mut hub);
+    let first = other.activation_token_with_serial(None);
+    c.request_activation(&panel, &first);
+    c.roundtrip();
+    assert!(comp.wait_log("ignored: a zwlr_layer_surface_v1 is not a window", Duration::from_secs(2)));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    assert!(c.wait_keyboard_focus(&a, Duration::from_secs(2)), "the grace is still open");
+}
+
+#[test]
+fn a_request_on_the_active_window_leaves_the_grace_open() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    let first = other.activation_token_with_serial(None);
+    c.request_activation(&b, &first);
+    c.roundtrip();
+    assert!(comp.wait_log("activation of window 2 refused (the token carries no input serial): it is already active", Duration::from_secs(2)));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    assert!(c.wait_keyboard_focus(&a, Duration::from_secs(2)), "the grace is still open");
+}
+
+#[test]
+fn a_hub_hotkey_with_no_hub_connected_opens_no_grace() {
+    let comp = Compositor::start();
+    let reply = ipc_request(&comp, "hotkeys/set", terminal_table());
+    assert_eq!(reply["ok"], true, "{reply}");
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    ipc_request(&comp, "debug/key", json!({"key": "Ctrl+backslash"}));
+    assert!(comp.wait_log("hotkey Ctrl+backslash: no hub connected", Duration::from_secs(2)));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()));
+    assert!(urgent_of(&comp, 1));
+}
+
+#[test]
+fn a_hub_hotkey_swallowed_by_the_switcher_opens_no_grace() {
+    let comp = Compositor::start();
+    let (_hub, _) = ipc_hub(&comp, json!({"hotkeys": [{"key": "Alt+backslash", "function": "terminal"}]}));
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    key_state(&comp, "Alt_L", "press");
+    key(&comp, "Tab");
+    key(&comp, "backslash");
+    assert!(comp.wait_log("hotkey Alt+backslash: swallowed, the window switcher is open", Duration::from_secs(2)));
+    key(&comp, "Escape");
+    key_state(&comp, "Alt_L", "release");
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()), "Escape cancelled the switcher");
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()));
+    assert!(urgent_of(&comp, 1));
+}
+
+#[test]
+fn a_token_made_in_the_grace_but_used_after_it_is_refused() {
+    let comp = Compositor::start();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    let token = other.activation_token_with_serial(None);
+    std::thread::sleep(HUB_HOTKEY_GRACE + GRACE_OVER_MARGIN);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(b.wl_surface().clone()), "the request came after the grace");
+    assert!(urgent_of(&comp, 1));
+}
+
+#[test]
+fn a_window_mapped_and_focused_in_the_grace_closes_it() {
+    let comp = Compositor::start_debug();
+    let (mut hub, _) = ipc_hub(&comp, terminal_table());
+    let (mut c, a, _b, mut other) = grace_setup(&comp);
+    press_hub_hotkey(&comp, &mut hub);
+    let new = c.map_toplevel((400, 300)); // what the hotkey opened
+    assert!(c.wait_keyboard_focus(&new, Duration::from_secs(2)));
+    assert!(comp.wait_log("activation grace of the hub hotkey Ctrl+backslash (terminal) closed: window 3 mapped and took the focus", Duration::from_secs(2)));
+    let token = other.activation_token_with_serial(None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(new.wl_surface().clone()), "no focus stealing after the new window");
+    assert!(urgent_of(&comp, 1));
 }
 
 #[test]
@@ -4087,6 +4210,32 @@ fn a_net_active_window_from_the_focused_x11_client_activates_its_window() {
         assert!(Instant::now() < deadline, "the X focus is on {:#x}, not {first:#x}", x.input_focus());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_desktop_hotkey_opens_no_grace_for_a_background_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let (mut hub, _) = ipc_hub(&comp, json!({"hotkeys": [{"key": "Alt+2", "function": "builtin-desktop-next"}]}));
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("background"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, X11_TIMEOUT), "the Wayland window got no keyboard");
+    let reply = ipc_request(&comp, "windows/list", json!({}));
+    let wayland = reply["windows"].as_array().and_then(|ws| ws.iter().find(|e| e["title"] != "background").cloned()).expect("the Wayland window");
+    let (gx, gy, gw, gh) = geometry_of(&wayland);
+    pointer_to(&comp, gx + gw / 2, gy + gh / 2);
+    ipc_request(&comp, "debug/key", json!({"key": "Alt+2"}));
+    assert!(hub.wait_for_hotkey("builtin-desktop-next", Duration::from_secs(2)), "the hub got no hotkey");
+    assert!(comp.wait_log("no activation grace: builtin-desktop-next raises no window", Duration::from_secs(2)));
+    x11_root_message(&x, win, "_NET_ACTIVE_WINDOW", [1, x11rb::CURRENT_TIME, 0, 0, 0]);
+    let (listed, ok) = wait_listed_until(&comp, "background", |e| e["urgent"] == true);
+    assert!(ok, "the background X11 window was not marked urgent: {listed}");
+    assert_eq!(listed["activated"], false, "{listed}");
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()), "the Wayland window lost the keyboard");
+    assert_eq!(ipc_request(&comp, "desktops/list", json!({}))["current"], 0, "no desktop switch");
 }
 
 #[test]

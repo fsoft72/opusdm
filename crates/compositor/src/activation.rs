@@ -28,8 +28,12 @@
 //! is honoured instead: an xdg-activation token created during the grace
 //! (the grace it was created in is kept with its verdict; the request may
 //! come later, while the token is fresh) or a `_NET_ACTIVE_WINDOW` received
-//! during it. The first honoured request consumes the grace. Any client is
-//! accepted: the hub IPC connection records no pid, the raised program may
+//! during it, in both cases within `HUB_HOTKEY_GRACE` of the hotkey. The
+//! first honoured request consumes the grace; a window created after the
+//! hotkey that maps and takes the focus closes it (the hotkey's effect
+//! happened, `close_grace_on_focus`). A hub function that cannot raise a
+//! window opens no grace (`NO_GRACE_FUNCTIONS`: the desktop switches,
+//! pressed often and raising nothing). Any client is accepted: the hub IPC connection records no pid, the raised program may
 //! be a primary instance not started by the hub, nearly every process of
 //! the session descends from the startup group anyway, and an X11 message
 //! names no sender. A request the strict policy honours, a window not
@@ -82,6 +86,17 @@ pub const ACTIVATION_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// honoured (see the module doc).
 pub const HUB_HOTKEY_GRACE: Duration = Duration::from_millis(1500);
 
+/// The hub functions whose hotkey opens no grace: the only `builtin-*`
+/// functions of the hub, the desktop switches (they raise no window).
+/// Every other function (an `exec:` program, a saved function) may raise
+/// one.
+const NO_GRACE_FUNCTIONS: [&str; 2] = [opusdm_ipc::bindings::DESKTOP_PREV_ID, opusdm_ipc::bindings::DESKTOP_NEXT_ID];
+
+/// True when the hotkey of the hub function `function` opens a grace.
+fn _opens_grace(function: &str) -> bool {
+    !NO_GRACE_FUNCTIONS.contains(&function)
+}
+
 /// The grace opened by a forwarded hub hotkey (`State::hub_hotkey_grace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubHotkeyGrace {
@@ -91,6 +106,9 @@ pub struct HubHotkeyGrace {
     pub combo: String,
     /// The hub function of the hotkey, for the logs.
     pub function: String,
+    /// The first window id given after the hotkey: a window with this id
+    /// or a newer one was created after it (`close_grace_on_focus`).
+    pub first_new_window: u32,
 }
 
 impl HubHotkeyGrace {
@@ -301,9 +319,16 @@ impl State {
     }
 
     /// Opens the activation grace of the hub hotkey `combo` (function
-    /// `function`), just forwarded to the hub; it replaces an older one.
+    /// `function`), just forwarded to the hub; it replaces an older one. A
+    /// function that raises no window (`NO_GRACE_FUNCTIONS`) opens none and
+    /// leaves an open grace as it is (debug line).
     pub fn open_hub_hotkey_grace(&mut self, combo: &str, function: &str) {
-        let grace = HubHotkeyGrace { opened: Instant::now(), combo: combo.to_string(), function: function.to_string() };
+        if !_opens_grace(function) {
+            opusdm_ipc::debug_log!(LOG_TAG, "hotkey {combo}: no activation grace: {function} raises no window");
+            return;
+        }
+        let first_new_window = self.next_window_id;
+        let grace = HubHotkeyGrace { opened: Instant::now(), combo: combo.to_string(), function: function.to_string(), first_new_window };
         opusdm_ipc::debug_log!(LOG_TAG, "activation grace of {HUB_HOTKEY_GRACE:?} opened by the hub hotkey {}", grace._text());
         self.hub_hotkey_grace = Some(grace);
     }
@@ -315,11 +340,30 @@ impl State {
     }
 
     /// Consumes the hub hotkey grace `grace` and returns it, when it is
-    /// still the current one (not consumed, not replaced by a newer
-    /// hotkey); `None` otherwise (the request is then refused as today).
+    /// still the current one (not consumed, closed or replaced by a newer
+    /// hotkey) and still open (the request comes within
+    /// `HUB_HOTKEY_GRACE` of the hotkey); `None` otherwise (the request is
+    /// then refused as today).
     fn _take_grace(&mut self, grace: &HubHotkeyGrace) -> Option<HubHotkeyGrace> {
         if self.hub_hotkey_grace.as_ref() != Some(grace) { return None; }
+        if !_grace_is_open(grace.opened.elapsed()) { return None; }
         self.hub_hotkey_grace.take()
+    }
+
+    /// The keyboard focus went to `surface`: when it is a window created
+    /// after the hotkey of the open grace (a new toplevel or X11 window
+    /// that mapped and took the focus), the hotkey's effect happened and
+    /// the grace closes (debug line). Called from
+    /// `SeatHandler::focus_changed`, so it only reads the window table.
+    pub fn close_grace_on_focus(&mut self, surface: &WlSurface) {
+        let Some(grace) = self.hub_hotkey_grace.as_ref() else { return };
+        if !_grace_is_open(grace.opened.elapsed()) { return; }
+        let Some(info) = self.windows.get(surface) else { return };
+        if info.id.0 < grace.first_new_window { return; }
+        let id = info.id.0;
+        let text = grace._text();
+        self.hub_hotkey_grace = None;
+        opusdm_ipc::debug_log!(LOG_TAG, "activation grace of the hub hotkey {text} closed: window {id} mapped and took the focus");
     }
 
     /// Records `serial` as the last input sent to the client of `surface`
@@ -451,6 +495,14 @@ mod tests {
         assert!(_grace_is_open(Duration::ZERO));
         assert!(_grace_is_open(HUB_HOTKEY_GRACE - Duration::from_millis(1)));
         assert!(!_grace_is_open(HUB_HOTKEY_GRACE));
+    }
+
+    #[test]
+    fn the_desktop_switches_open_no_grace() {
+        assert!(!_opens_grace("builtin-desktop-prev"));
+        assert!(!_opens_grace("builtin-desktop-next"));
+        assert!(_opens_grace("exec:opusdm-terminal"));
+        assert!(_opens_grace("My saved function"));
     }
 
     #[test]

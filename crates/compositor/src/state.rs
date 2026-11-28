@@ -887,13 +887,16 @@ impl SeatHandler for State {
     /// The one choke point of every keyboard focus change to a surface:
     /// the clipboard and primary selection focus follow it, and the
     /// keyboard enter just sent counts as input of the focused client
-    /// (`note_client_input`, for the strict xdg-activation policy), and an
-    /// X11 window gets the X input focus (`x11_focus_changed`).
+    /// (`note_client_input`, for the strict xdg-activation policy), an
+    /// X11 window gets the X input focus (`x11_focus_changed`), and a window
+    /// created after a hub hotkey closes its activation grace
+    /// (`close_grace_on_focus`).
     fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
         self.set_selection_focus(focused);
         self.x11_focus_changed(focused);
         let Some(surface) = focused else { return };
         self.note_keyboard_enter(surface);
+        self.close_grace_on_focus(surface);
     }
 
     /// Stores the cursor image the focused client asked for.
