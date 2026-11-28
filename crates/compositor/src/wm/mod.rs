@@ -358,6 +358,7 @@ impl State {
     /// disagree. Cheap when nobody listens; called after every state change.
     pub fn notify_watchers(&mut self) {
         self.workspaces_update();
+        self.foreign_list_sync();
         let foreign = self.foreign_toplevels.is_active();
         let ipc = self.ipc.has_watchers();
         if !foreign && !ipc { return; }
@@ -393,6 +394,7 @@ impl State {
             activated,
             opacity: window_opacity(&self.wm, activated, info.opacity_override),
             urgent: info.urgent,
+            foreign_id: self.foreign_id_of(info.id).unwrap_or_default(),
         }
     }
 

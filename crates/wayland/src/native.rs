@@ -77,6 +77,10 @@ pub struct NativeWindow {
     /// The window asked for attention (false when the compositor does not
     /// report it).
     pub urgent: bool,
+    /// Identifier of the window's ext-foreign-toplevel-list handle, the
+    /// `(identifier)` of a portal `Window:` offer (`None` when the
+    /// compositor does not report it, or reports it empty).
+    pub foreign_id: Option<String>,
 }
 
 /// Windows and desktops at one moment.
@@ -149,6 +153,7 @@ fn _parse_window(v: &Value) -> Option<NativeWindow> {
         activated: flag("activated"),
         opacity: v.get("opacity").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(DEFAULT_OPACITY),
         urgent: flag("urgent"),
+        foreign_id: v.get("foreign_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
     })
 }
 
@@ -831,6 +836,19 @@ mod tests {
         v["urgent"] = json!(true);
         let w = _parse_window(&v).unwrap();
         assert_eq!((w.opacity, w.urgent), (88, true));
+    }
+
+    #[test]
+    fn a_window_foreign_id_is_read_when_the_compositor_sends_one() {
+        let w = _parse_window(&window(1, false)).unwrap();
+        assert_eq!(w.foreign_id, None, "an older compositor sends no foreign_id");
+        let mut v = window(2, false);
+        v["foreign_id"] = json!("aB3xYz");
+        assert_eq!(_parse_window(&v).unwrap().foreign_id.as_deref(), Some("aB3xYz"));
+        v["foreign_id"] = json!("");
+        assert_eq!(_parse_window(&v).unwrap().foreign_id, None, "an empty identifier is no identifier");
+        v["foreign_id"] = json!(7);
+        assert_eq!(_parse_window(&v).unwrap().foreign_id, None, "a non-string identifier is ignored");
     }
 
     /// Serve one request on a fake compositor: check its method, answer

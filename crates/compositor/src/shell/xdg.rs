@@ -227,6 +227,7 @@ impl XdgShellHandler for State {
             opusdm_ipc::err_log!(LOG_TAG, "title of {}: unknown toplevel, not sent", surface.wl_surface().id());
             return;
         };
+        self.foreign_list_sync();
         self.foreign_toplevel_update(id);
     }
 
@@ -236,6 +237,7 @@ impl XdgShellHandler for State {
             opusdm_ipc::err_log!(LOG_TAG, "app id of {}: unknown toplevel, not sent", surface.wl_surface().id());
             return;
         };
+        self.foreign_list_sync();
         self.foreign_toplevel_update(id);
     }
 
@@ -263,6 +265,7 @@ impl XdgShellHandler for State {
         if self.focus_is_gone_or(wl) {
             self.focus_topmost();
         }
+        self.foreign_list_sync();
         self.foreign_toplevels_sync();
     }
 }
@@ -637,6 +640,7 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     state.leave_show_desktop("a window was mapped");
     state.space.map_element(window.clone(), (x, y), true);
     state.focus_window(Some(window));
+    state.foreign_list_sync();
     state.foreign_toplevels_sync();
     if !activate { return; }
     match state.activate_window(id) {
@@ -666,6 +670,7 @@ pub fn unmap_if_bufferless(state: &mut State, surface: &WlSurface) -> bool {
     if state.focus_is_gone_or(surface) {
         state.focus_topmost();
     }
+    state.foreign_list_sync();
     state.foreign_toplevels_sync();
     true
 }

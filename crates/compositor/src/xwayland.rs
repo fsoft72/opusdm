@@ -890,6 +890,7 @@ impl State {
         self.leave_show_desktop("a window was mapped");
         self.space.map_element(window.clone(), geo.loc, true);
         self.focus_window(Some(window));
+        self.foreign_list_sync();
         self.foreign_toplevels_sync();
         self.notify_watchers();
     }
@@ -923,6 +924,7 @@ impl State {
         if self.focus_is_gone_or(&wl) {
             self.focus_topmost();
         }
+        self.foreign_list_sync();
         self.foreign_toplevels_sync();
         self.notify_watchers();
     }
@@ -1136,6 +1138,7 @@ impl XwmHandler for State {
         }
         if !matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) { return; }
         let Some(id) = self._x11_key(&window).and_then(|wl| self.windows.get(&wl).map(|i| i.id)) else { return };
+        self.foreign_list_sync();
         self.foreign_toplevel_update(id);
         self.notify_watchers();
     }

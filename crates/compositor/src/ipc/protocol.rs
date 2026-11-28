@@ -47,6 +47,10 @@ pub struct WindowView {
     /// the strict policy: it asks for attention; cleared when it becomes
     /// the active window.
     pub urgent: bool,
+    /// Identifier of the window's ext-foreign-toplevel-list handle (the
+    /// `(identifier)` xdg-desktop-portal-wlr shows the share chooser):
+    /// stable while the window is listed, never reused.
+    pub foreign_id: String,
 }
 
 /// Writes `rect` as `{"x","y","width","height"}`.
@@ -586,6 +590,7 @@ mod tests {
             activated: false,
             opacity: 100,
             urgent: false,
+            foreign_id: String::new(),
         }
     }
 
@@ -603,7 +608,7 @@ mod tests {
     fn the_window_json_has_the_documented_keys() {
         let v = window_json(&view(5, "t"));
         assert_eq!(v["geometry"], json!({"x": 1, "y": 2, "width": 3, "height": 4}));
-        for key in ["id", "app_id", "title", "pid", "desktop", "minimized", "maximized", "fullscreen", "activated", "opacity"] {
+        for key in ["id", "app_id", "title", "pid", "desktop", "minimized", "maximized", "fullscreen", "activated", "opacity", "foreign_id"] {
             assert!(v.get(key).is_some(), "{key}");
         }
     }

@@ -4761,3 +4761,369 @@ fn idle_keeps_its_state_across_a_session_pause_and_resumes_when_the_session_come
     assert_eq!(ipc_request(&comp, "debug/session", json!({"active": true}))["ok"], true);
     assert!(idle.wait_event("resumed", 1, Duration::from_secs(3)).is_some(), "no resumed when the session comes back");
 }
+
+// ext-foreign-toplevel-list-v1: the window list of xdg-desktop-portal-wlr.
+
+/// An `ext_foreign_toplevel_list_v1` client with its own connection and
+/// event queue: every handle it got, with its events in order.
+mod ext_list_client {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use wayland_client::{
+        event_created_child,
+        globals::{registry_queue_init, GlobalListContents},
+        protocol::wl_registry,
+        Connection, Dispatch, EventQueue, QueueHandle,
+    };
+    use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+        ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+        ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+    };
+
+    /// Poll step while waiting for an event.
+    const POLL_STEP_MS: i32 = 10;
+
+    /// One handle as the client received it.
+    pub struct ListEntry {
+        /// The handle.
+        pub handle: ExtForeignToplevelHandleV1,
+        /// Last `identifier` event.
+        pub identifier: String,
+        /// Last `title` event.
+        pub title: String,
+        /// Last `app_id` event.
+        pub app_id: String,
+        /// `(title, app_id)` as of the last `done` (`None` before the first one).
+        pub published: Option<(String, String)>,
+        /// Every event of the handle, in order ("identifier", "title", "app_id", "done", "closed").
+        pub events: Vec<&'static str>,
+        /// True once `closed` came.
+        pub closed: bool,
+        /// True once the test destroyed the handle object.
+        pub destroyed: bool,
+    }
+
+    /// Every handle received, in order.
+    #[derive(Default)]
+    pub struct ListApp {
+        pub entries: Vec<ListEntry>,
+    }
+
+    impl ListApp {
+        /// The handles published (one `done` came) and neither closed nor destroyed.
+        pub fn open(&self) -> Vec<&ListEntry> {
+            self.entries.iter().filter(|e| !e.closed && !e.destroyed && e.published.is_some()).collect()
+        }
+
+        /// The handle with `identifier`, closed or not.
+        pub fn by_identifier(&self, identifier: &str) -> Option<&ListEntry> {
+            self.entries.iter().find(|e| e.identifier == identifier)
+        }
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ListApp {
+        /// Globals are bound once at startup: later ones are ignored.
+        fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<ExtForeignToplevelListV1, ()> for ListApp {
+        /// Records every new handle; `finished` needs nothing.
+        fn event(app: &mut Self, _: &ExtForeignToplevelListV1, event: ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+                app.entries.push(ListEntry {
+                    handle: toplevel,
+                    identifier: String::new(),
+                    title: String::new(),
+                    app_id: String::new(),
+                    published: None,
+                    events: Vec::new(),
+                    closed: false,
+                    destroyed: false,
+                });
+            }
+        }
+
+        event_created_child!(ListApp, ExtForeignToplevelListV1, [
+            ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+        ]);
+    }
+
+    impl Dispatch<ExtForeignToplevelHandleV1, ()> for ListApp {
+        /// Records the events of a handle and publishes its fields on `done`.
+        fn event(app: &mut Self, handle: &ExtForeignToplevelHandleV1, event: ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            use ext_foreign_toplevel_handle_v1::Event;
+            let Some(entry) = app.entries.iter_mut().find(|e| &e.handle == handle) else { panic!("event for an unknown handle") };
+            assert!(!entry.closed, "event {event:?} after closed");
+            match event {
+                Event::Identifier { identifier } => {
+                    entry.identifier = identifier;
+                    entry.events.push("identifier");
+                }
+                Event::Title { title } => {
+                    entry.title = title;
+                    entry.events.push("title");
+                }
+                Event::AppId { app_id } => {
+                    entry.app_id = app_id;
+                    entry.events.push("app_id");
+                }
+                Event::Done => {
+                    entry.published = Some((entry.title.clone(), entry.app_id.clone()));
+                    entry.events.push("done");
+                }
+                Event::Closed => {
+                    entry.closed = true;
+                    entry.events.push("closed");
+                }
+                _ => entry.events.push("unknown"),
+            }
+        }
+    }
+
+    /// The list client: its queue, the list it bound and what it received.
+    pub struct ListClient {
+        conn: Connection,
+        queue: EventQueue<ListApp>,
+        _list: ExtForeignToplevelListV1,
+        pub app: ListApp,
+    }
+
+    impl ListClient {
+        /// Connects to the Wayland socket `socket`, binds
+        /// `ext_foreign_toplevel_list_v1` and reads the initial handles.
+        pub fn new(socket: &Path) -> ListClient {
+            let conn = crate::common::connect_path(socket);
+            let (globals, queue) = registry_queue_init::<ListApp>(&conn).expect("registry");
+            let qh = queue.handle();
+            let list = globals.bind::<ExtForeignToplevelListV1, _, _>(&qh, 1..=1, ()).expect("ext_foreign_toplevel_list_v1");
+            let mut client = ListClient { conn, queue, _list: list, app: ListApp::default() };
+            client.roundtrip();
+            client
+        }
+
+        /// Sends a sync and handles every event up to its answer.
+        pub fn roundtrip(&mut self) {
+            self.queue.roundtrip(&mut self.app).expect("roundtrip");
+        }
+
+        /// Waits at most `timeout` until `done` is true for what was received.
+        pub fn wait_until(&mut self, timeout: Duration, done: impl Fn(&ListApp) -> bool) -> bool {
+            let end = Instant::now() + timeout;
+            loop {
+                self._read_once();
+                if done(&self.app) { return true; }
+                if Instant::now() >= end { return false; }
+            }
+        }
+
+        /// Destroys the handle object with `identifier` (the client is done with it).
+        pub fn destroy_handle(&mut self, identifier: &str) {
+            let Some(entry) = self.app.entries.iter_mut().find(|e| e.identifier == identifier) else { panic!("no handle {identifier}") };
+            entry.handle.destroy();
+            entry.destroyed = true;
+            self.roundtrip();
+        }
+
+        /// Dispatches what is queued, then reads the socket for at most one poll step.
+        fn _read_once(&mut self) {
+            self.queue.flush().expect("flush");
+            self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+            let Some(guard) = self.queue.prepare_read() else { return };
+            let mut fd = libc::pollfd { fd: self.conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut fd, 1, POLL_STEP_MS) };
+            if ready > 0 {
+                let _ = guard.read();
+            }
+            self.queue.dispatch_pending(&mut self.app).expect("dispatch");
+        }
+    }
+}
+
+/// How long the ext-foreign-toplevel-list tests wait for an event.
+const EXT_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `(foreign_id, title, app_id)` of every `windows/list` entry, in stack order.
+fn listed_foreign_ids(comp: &Compositor) -> Vec<(String, String, String)> {
+    let reply = ipc_request(comp, "windows/list", json!({}));
+    let windows = reply["windows"].as_array().unwrap_or_else(|| panic!("windows/list refused: {reply}"));
+    windows
+        .iter()
+        .map(|w| {
+            let text = |k: &str| w[k].as_str().unwrap_or_else(|| panic!("no string {k} in {w}")).to_string();
+            (text("foreign_id"), text("title"), text("app_id"))
+        })
+        .collect()
+}
+
+/// `(identifier, title, app_id)` of the open handles of `list`, sorted.
+fn open_handles(list: &ext_list_client::ListClient) -> Vec<(String, String, String)> {
+    let mut open: Vec<(String, String, String)> = list
+        .app
+        .open()
+        .iter()
+        .filter_map(|e| e.published.clone().map(|(title, app_id)| (e.identifier.clone(), title, app_id)))
+        .collect();
+    open.sort();
+    open
+}
+
+/// `listed_foreign_ids`, sorted.
+fn sorted_foreign_ids(comp: &Compositor) -> Vec<(String, String, String)> {
+    let mut listed = listed_foreign_ids(comp);
+    listed.sort();
+    listed
+}
+
+#[test]
+fn ext_foreign_toplevel_list_has_one_handle_per_window_with_the_ipc_foreign_id() {
+    let comp = Compositor::start();
+    let mut early = ext_list_client::ListClient::new(&comp.socket);
+    assert!(early.app.entries.is_empty(), "no window yet");
+    let mut c = TestClient::new(&comp);
+    let a = c.map_toplevel((400, 300));
+    a.xdg().set_title("Lister".into());
+    a.xdg().set_app_id("opusdm-lister".into());
+    a.wl_surface().commit();
+    let b = c.map_toplevel((300, 200));
+    b.xdg().set_app_id("foot".into());
+    b.wl_surface().commit();
+    c.roundtrip();
+    let listed = sorted_foreign_ids(&comp);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.iter().all(|(id, _, _)| !id.is_empty()), "{listed:?}");
+    let late = ext_list_client::ListClient::new(&comp.socket);
+    assert_eq!(open_handles(&late), listed, "a client bound after the windows mapped");
+    assert!(early.wait_until(EXT_LIST_TIMEOUT, |app| app.open().len() == 2), "the early client got no handle per window");
+    assert!(early.wait_until(EXT_LIST_TIMEOUT, |app| {
+        let mut open: Vec<(String, String, String)> =
+            app.open().iter().filter_map(|e| e.published.clone().map(|(t, a)| (e.identifier.clone(), t, a))).collect();
+        open.sort();
+        open == listed
+    }), "a client bound before the windows mapped: {:?} vs {listed:?}", open_handles(&early));
+    assert!(listed.iter().any(|(_, t, a)| t == "Lister" && a == "opusdm-lister"), "{listed:?}");
+}
+
+#[test]
+fn an_ext_foreign_toplevel_title_change_sends_title_and_done_and_closing_sends_closed() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut list = ext_list_client::ListClient::new(&comp.socket);
+    let open = open_handles(&list);
+    assert_eq!(open.len(), 1, "{open:?}");
+    let identifier = open[0].0.clone();
+    let before = list.app.by_identifier(&identifier).map_or(0, |e| e.events.len());
+    w.xdg().set_title("renamed".into());
+    w.wl_surface().commit();
+    c.roundtrip();
+    let renamed = list.wait_until(EXT_LIST_TIMEOUT, |app| {
+        app.by_identifier(&identifier).is_some_and(|e| e.published.as_ref().is_some_and(|(t, _)| t == "renamed"))
+    });
+    assert!(renamed, "no title + done for the new title");
+    let events: Vec<&str> = list.app.by_identifier(&identifier).map(|e| e.events[before..].to_vec()).unwrap_or_default();
+    assert_eq!(events, vec!["title", "done"], "a title change is title + done");
+    assert_eq!(listed_foreign_ids(&comp)[0].0, identifier, "the identifier is stable for the life of the window");
+    drop(w);
+    c.roundtrip();
+    let closed = list.wait_until(EXT_LIST_TIMEOUT, |app| app.by_identifier(&identifier).is_some_and(|e| e.closed));
+    assert!(closed, "a destroyed window must close its handle");
+    assert!(listed_foreign_ids(&comp).is_empty());
+}
+
+#[test]
+fn ext_foreign_toplevel_list_shows_minimized_windows_and_windows_of_other_desktops() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _a = c.map_toplevel((400, 300));
+    let _b = c.map_toplevel((400, 300));
+    let mut list = ext_list_client::ListClient::new(&comp.socket);
+    let before = open_handles(&list);
+    assert_eq!(before.len(), 2, "{before:?}");
+    let ids: Vec<u64> = ipc_request(&comp, "windows/list", json!({}))["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .map(|w| w["id"].as_u64().expect("id"))
+        .collect();
+    assert_eq!(ipc_request(&comp, "window/minimize", json!({"id": ids[0], "state": true}))["ok"], true);
+    assert_eq!(ipc_request(&comp, "window/move-to-desktop", json!({"id": ids[1], "desktop": 2}))["ok"], true);
+    list.roundtrip();
+    assert_eq!(open_handles(&list), before, "hidden windows keep their handles and identifiers");
+    assert!(list.app.entries.iter().all(|e| !e.closed), "no handle closed");
+    assert_eq!(sorted_foreign_ids(&comp), before);
+    let fresh = ext_list_client::ListClient::new(&comp.socket);
+    assert_eq!(open_handles(&fresh), before, "a new client sees the hidden windows too");
+}
+
+#[test]
+fn an_unmapped_xdg_window_closes_its_ext_handle_and_gets_a_new_one_when_it_maps_again() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut list = ext_list_client::ListClient::new(&comp.socket);
+    let first = open_handles(&list)[0].0.clone();
+    c.unmap(&w);
+    assert!(list.wait_until(EXT_LIST_TIMEOUT, |app| app.by_identifier(&first).is_some_and(|e| e.closed)), "unmap must close the handle");
+    assert!(listed_foreign_ids(&comp).is_empty());
+    assert!(c.remap(&w));
+    assert!(list.wait_until(EXT_LIST_TIMEOUT, |app| app.open().len() == 1), "the mapped window gets a handle again");
+    let second = open_handles(&list)[0].0.clone();
+    assert_ne!(second, first, "a closed handle is never reused");
+    assert_eq!(listed_foreign_ids(&comp)[0].0, second);
+}
+
+#[test]
+fn a_client_that_destroys_its_ext_handle_first_leaves_the_compositor_working() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut list = ext_list_client::ListClient::new(&comp.socket);
+    let identifier = open_handles(&list)[0].0.clone();
+    list.destroy_handle(&identifier);
+    w.xdg().set_title("after destroy".into());
+    w.wl_surface().commit();
+    c.roundtrip();
+    list.roundtrip();
+    drop(w);
+    c.roundtrip();
+    list.roundtrip();
+    assert!(listed_foreign_ids(&comp).is_empty());
+    let _w2 = c.map_toplevel((400, 300));
+    assert!(list.wait_until(EXT_LIST_TIMEOUT, |app| app.open().len() == 1), "the list still announces new windows");
+    assert_eq!(open_handles(&list)[0].0, listed_foreign_ids(&comp)[0].0);
+}
+
+#[test]
+fn an_x11_window_has_an_ext_handle_that_closes_on_unmap_and_is_new_when_it_maps_again() {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("x11 listed"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "x11 listed");
+    let foreign_id = listed["foreign_id"].as_str().unwrap_or_default().to_string();
+    assert!(!foreign_id.is_empty(), "{listed}");
+    let mut list = ext_list_client::ListClient::new(&comp.socket);
+    let open = open_handles(&list);
+    assert_eq!(open.iter().map(|(id, t, _)| (id.as_str(), t.as_str())).collect::<Vec<_>>(), vec![(foreign_id.as_str(), "x11 listed")]);
+    x.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"x11 renamed").expect("WM_NAME");
+    x.conn.flush().expect("flush");
+    let renamed = list.wait_until(X11_TIMEOUT, |app| {
+        app.by_identifier(&foreign_id).is_some_and(|e| e.published.as_ref().is_some_and(|(t, _)| t == "x11 renamed"))
+    });
+    assert!(renamed, "the X11 title change reached the handle");
+    x.conn.unmap_window(win).expect("unmap");
+    x.conn.flush().expect("flush");
+    assert!(list.wait_until(X11_TIMEOUT, |app| app.by_identifier(&foreign_id).is_some_and(|e| e.closed)), "unmap must close the handle");
+    x.conn.map_window(win).expect("map");
+    x.conn.flush().expect("flush");
+    assert!(list.wait_until(X11_TIMEOUT, |app| app.open().len() == 1), "the X11 window mapped again gets a handle");
+    let again = open_handles(&list)[0].0.clone();
+    assert_ne!(again, foreign_id, "a new WindowId, a new handle");
+    assert_eq!(wait_listed(&comp, "x11 renamed")["foreign_id"], again.as_str());
+}

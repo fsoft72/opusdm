@@ -26,6 +26,7 @@ use smithay::{
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         dmabuf::{DmabufState, ImportNotifier},
+        foreign_toplevel_list::ForeignToplevelHandle,
         output::{OutputHandler, OutputManagerState},
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::{
@@ -52,6 +53,7 @@ use crate::menu::theme::MenuTheme;
 use crate::menu::WindowMenu;
 use crate::outputs::OutputSet;
 use crate::protocols::foreign_toplevel::ForeignToplevels;
+use crate::protocols::foreign_toplevel_list::ForeignToplevelList;
 use crate::protocols::screencopy::Screencopy;
 use crate::protocols::workspace::Workspaces;
 use crate::selection::Drag;
@@ -130,6 +132,11 @@ pub struct WindowInfo {
     /// taking the focus. Cleared when the window becomes active
     /// (`remember_active`).
     pub urgent: bool,
+    /// The ext-foreign-toplevel-list handle of the window while it is
+    /// listed (`protocols/foreign_toplevel_list.rs`): its identifier is the
+    /// `foreign_id` of the IPC. `None` before the window maps and after it
+    /// is unmapped (the handle is closed then).
+    pub foreign: Option<ForeignToplevelHandle>,
 }
 
 impl WindowInfo {
@@ -151,6 +158,7 @@ impl WindowInfo {
             pid: None,
             pending_activation: false,
             urgent: false,
+            foreign: None,
         }
     }
 }
@@ -270,6 +278,9 @@ pub struct State {
     pub test_input: bool,
     /// The `zwlr_foreign_toplevel_manager_v1` global, its managers and handles.
     pub foreign_toplevels: ForeignToplevels,
+    /// The `ext_foreign_toplevel_list_v1` global and the handles given out
+    /// (each window holds its own in `WindowInfo::foreign`).
+    pub foreign_toplevel_list: ForeignToplevelList,
     /// The `ext_workspace_manager_v1` global and its managers.
     pub workspaces: Workspaces,
     /// The `zwlr_screencopy_manager_v1` global and the copies waiting for
@@ -376,6 +387,7 @@ impl State {
         let seat = seat_state.new_wl_seat(display, SEAT_NAME);
         let global = output.create_global::<State>(display);
         let foreign_toplevels = ForeignToplevels::new(display);
+        let foreign_toplevel_list = ForeignToplevelList::new(display);
         let workspaces = Workspaces::new(display);
         let screencopy = Screencopy::new(display);
         let xwayland_shell_state = XWaylandShellState::new::<State>(display);
@@ -424,6 +436,7 @@ impl State {
             ipc: IpcServer::default(),
             test_input: false,
             foreign_toplevels,
+            foreign_toplevel_list,
             workspaces,
             screencopy,
             config: CompositorConfig::default(),

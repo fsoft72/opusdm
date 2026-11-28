@@ -75,6 +75,7 @@ mod tests {
             activated: false,
             opacity: 100,
             urgent: false,
+            foreign_id: String::new(),
         }
     }
 

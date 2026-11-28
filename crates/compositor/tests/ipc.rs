@@ -934,3 +934,25 @@ fn input_apply_without_settings_reads_input_json_and_never_writes_it() {
     assert!(!comp.config_path("input.json.bak").exists(), "the compositor never writes the config directory");
     assert!(ipc_request(&comp, "input/apply", json!({"settings": 3}))["error"].is_string(), "settings that are not settings");
 }
+
+#[test]
+fn windows_list_entries_have_a_unique_non_empty_foreign_id() {
+    let comp = Compositor::start();
+    let mut watch = ipc_watch(&comp);
+    let mut c = TestClient::new(&comp);
+    let _a = c.map_toplevel((400, 300));
+    let added = watch.next_event(Duration::from_secs(2)).expect("an event");
+    assert_eq!(added["event"], "window-added", "{added}");
+    assert!(added["window"]["foreign_id"].as_str().is_some_and(|s| !s.is_empty()), "the window events carry foreign_id: {added}");
+    let _b = c.map_toplevel((400, 300));
+    let list = ipc_request(&comp, "windows/list", json!({}));
+    let ids: Vec<&str> = list["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .map(|w| w["foreign_id"].as_str().unwrap_or_else(|| panic!("no string foreign_id: {w}")))
+        .collect();
+    assert_eq!(ids.len(), 2, "{list}");
+    assert!(ids.iter().all(|id| !id.is_empty()), "{list}");
+    assert_ne!(ids[0], ids[1], "one identifier per window");
+}
