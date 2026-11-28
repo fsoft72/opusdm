@@ -13,6 +13,13 @@
 //! change, no desktop switch); on a window not mapped yet it is only a
 //! debug line, since a new window gets the focus when it maps anyway.
 //!
+//! X11 (`_NET_ACTIVE_WINDOW`, seen by `xwayland::XEvents`) goes through
+//! the same policy as far as X allows: the message names no sender and
+//! carries no input serial, so a request is honoured only when the X
+//! client that owns the target window holds the keyboard or the pointer
+//! right now (one of its windows has the focus, `x11_input_holders`); else
+//! the target is marked `urgent` as above (`x11_request_activation`).
+//!
 //! Ownership: `XdgActivationState` (the tokens, with their verdicts) lives
 //! in `State` for the whole run. A pending activation and the `urgent` flag
 //! are fields of the `WindowInfo` of their window, so they go away with the
@@ -71,6 +78,17 @@ fn _refusal(serial: Option<Serial>, last: Option<Serial>, holds_input: bool) -> 
     if !holds_input { return Some("its client held neither the keyboard nor the pointer") }
     if serial < last { return Some("its serial is older than the last input of its client") }
     None
+}
+
+/// Why the strict policy refuses a `_NET_ACTIVE_WINDOW` request for the X11
+/// window `target` when the X windows `holders` hold the keyboard or the
+/// pointer and `mask` is the X resource id mask (two ids that agree outside
+/// it belong to one X client); `None` when it is honoured.
+fn _x11_refusal(target: u32, holders: &[u32], mask: u32) -> Option<&'static str> {
+    if holders.is_empty() { return Some("no X11 client holds the keyboard or the pointer"); }
+    let client = target & !mask;
+    if holders.iter().any(|h| h & !mask == client) { return None; }
+    Some("its X client holds neither the keyboard nor the pointer")
 }
 
 /// True when a surface with the role `role` is one that is never a window
@@ -163,6 +181,41 @@ impl XdgActivationHandler for State {
 }
 
 impl State {
+    /// A `_NET_ACTIVE_WINDOW` request for the X11 window `window` (`source`:
+    /// 1 an application, 2 a pager; the policy is the same): activated when
+    /// its X client holds the keyboard or the pointer (`_x11_refusal`), else
+    /// marked `urgent` (no focus change, no desktop switch; nothing when it
+    /// is already the active window). A window that is not shown yet (it
+    /// gets the focus when it maps) or unknown is a debug line.
+    pub fn x11_request_activation(&mut self, window: u32, source: u32) {
+        let Some(wl) = self.x11_key_of_id(window) else {
+            let why = if self.x11_is_pending(window) { "not shown yet, it gets the focus when it shows" } else { "not a managed window" };
+            opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for {window:#x} (source {source}) ignored: {why}");
+            return;
+        };
+        let holders = self.x11_input_holders();
+        let refusal = _x11_refusal(window, &holders, self.x11_id_mask());
+        let Some(info) = self.windows.get_mut(&wl) else {
+            opusdm_ipc::err_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for {window:#x}: its surface left the table, ignored");
+            return;
+        };
+        let id = info.id;
+        let Some(reason) = refusal else {
+            opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for {window:#x} (window {}, source {source}) honoured", id.0);
+            if let Err(err) = self.activate_window(id) {
+                opusdm_ipc::err_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {}: {err}", id.0);
+            }
+            return;
+        };
+        if self.active_window == Some(id) {
+            opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {} refused ({reason}): it is already active", id.0);
+            return;
+        }
+        info.urgent = true;
+        opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for window {} (source {source}) refused ({reason}): marked urgent", id.0);
+        self.notify_watchers();
+    }
+
     /// Records `serial` as the last input sent to the client of `surface`
     /// (a key press, a keyboard enter, a pointer button press), for the
     /// strict xdg-activation policy. The event sent last wins, not the
@@ -275,6 +328,15 @@ mod tests {
         assert!(_refusal(Some(s7), None, true).is_some(), "a client that never had input");
         assert!(_refusal(Some(s7), Some(s7), false).is_some(), "a client holding neither keyboard nor pointer");
         assert!(_refusal(Some(s5), Some(s7), true).is_some(), "a stale serial");
+    }
+
+    #[test]
+    fn an_x11_activation_is_honoured_only_for_the_client_holding_input() {
+        const MASK: u32 = 0x001f_ffff;
+        assert_eq!(_x11_refusal(0x0060_0004, &[0x0060_0001], MASK), None, "a window of the focused client");
+        assert_eq!(_x11_refusal(0x0060_0004, &[0x0080_0001, 0x0060_0002], MASK), None, "its client has the pointer");
+        assert!(_x11_refusal(0x0060_0004, &[0x0080_0001], MASK).is_some(), "another client holds the input");
+        assert!(_x11_refusal(0x0060_0004, &[], MASK).is_some(), "no X11 client holds the input");
     }
 
     #[test]

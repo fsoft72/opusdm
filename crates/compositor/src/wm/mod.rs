@@ -29,7 +29,7 @@ use crate::grabs::ResizeTrack;
 use crate::ipc::protocol::WindowView;
 use crate::opacity::{window_opacity, OPACITY_OVERRIDE_RANGE};
 use crate::state::{has_buffer, State, WindowInfo, LOG_TAG};
-use crate::xwayland::{configure_x11, is_override_redirect, window_activated, window_names, window_wl};
+use crate::xwayland::{configure_x11, is_override_redirect, set_x11_hidden, window_activated, window_names, window_wl};
 use desktops::Desktops;
 
 /// Pace of the frame callbacks of the hidden windows that have a buffer
@@ -88,6 +88,7 @@ impl State {
                     // Commits of a hidden window do not refresh its cached bounding box (`commit` only
                     // does it for the windows of the space): refresh it before it is shown again.
                     window.on_commit();
+                    set_x11_hidden(&window, false);
                     self._show_position(&wl)
                 }
             };
@@ -464,11 +465,13 @@ impl State {
 
     /// Takes `window` out of the space: stores its position, dismisses its
     /// popups (ending their keyboard and pointer grabs) and takes its
-    /// `Activated` state away (it is no longer the active window).
+    /// `Activated` state away (it is no longer the active window); an X11
+    /// window gets `_NET_WM_STATE_HIDDEN` until it shows again.
     fn _hide(&mut self, window: &Window) {
         let position = self.space.element_location(window).map(|p| (p.x, p.y));
         self.space.unmap_elem(window);
         window.set_activated(false);
+        set_x11_hidden(window, true);
         let Some(wl) = window_wl(window) else {
             opusdm_ipc::err_log!(LOG_TAG, "hide: a window of the space has no surface, unmapped");
             return;

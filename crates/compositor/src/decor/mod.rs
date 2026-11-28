@@ -151,6 +151,35 @@ impl State {
 }
 
 impl State {
+    /// The X11 window `wl` now asks for (`decorated`) or against the server
+    /// side frame (its `_MOTIF_WM_HINTS` changed after it mapped): the flag
+    /// follows and, as for an xdg mode change, a maximized or snapped
+    /// window is fitted in its area again, a decorated window in the normal
+    /// state keeps its title inside the usable area, a fullscreen one is
+    /// left alone. No change: nothing; unknown window: logged.
+    pub fn x11_set_decorated(&mut self, wl: &WlSurface, decorated: bool) {
+        let Some(info) = self.windows.get_mut(wl) else {
+            opusdm_ipc::err_log!(LOG_TAG, "decoration of X11 window {}: not in the window table", wl.id());
+            return;
+        };
+        if info.decorated == decorated { return; }
+        info.decorated = decorated;
+        let (maximized, fullscreen, snapped) = (info.maximized, info.fullscreen, info.snapped);
+        opusdm_ipc::debug_log!(LOG_TAG, "X11 window {} decorated {decorated} (_MOTIF_WM_HINTS)", wl.id());
+        if !fullscreen {
+            if maximized {
+                let area = self.usable_area_for(wl);
+                self.refill_window(wl, area, "maximized");
+            } else if let Some(zone) = snapped {
+                let area = self.snap_target_for(wl, zone);
+                self.refill_window(wl, area, "snapped");
+            } else if decorated {
+                self._keep_title_in_area(wl);
+            }
+        }
+        self.notify_watchers();
+    }
+
     /// A shown window in the normal state that just became decorated: when
     /// its frame top (its title bar) would be above the top of the usable
     /// area, the window moves down so the frame starts there (the client

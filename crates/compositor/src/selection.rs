@@ -17,6 +17,20 @@
 //! then `leave` (one that had not gets only `leave`); its `receive` reads
 //! end of file at once, as the source is dead. `dropped` logs that case.
 //! No hook runs while the killed client's objects are still alive. No wlr-data-control: GDK does not use it.
+//!
+//! X11: the clipboard and the primary selection are bridged both ways
+//! through Smithay's `X11Wm` (`xwayland.rs`). A selection a Wayland client
+//! sets is announced to X (`X11Wm::new_selection`, the window manager owns
+//! the X selection) and an X client reads it through `XwmHandler::
+//! send_selection` (only while an X11 window has the keyboard,
+//! `allow_selection_access`). A selection an X client sets becomes the
+//! compositor's own Wayland selection (`set_data_device_selection` /
+//! `set_primary_selection`, user data `()`: the compositor sets no other)
+//! and a Wayland client reads it through `send_selection` below. Smithay
+//! owns every transfer (its pipes and X windows are sources of the event
+//! loop); the compositor keeps no state for it.
+
+use std::os::fd::OwnedFd;
 
 use smithay::{
     delegate_data_device, delegate_primary_selection,
@@ -34,7 +48,7 @@ use smithay::{
                 ServerDndGrabHandler,
             },
             primary_selection::{set_primary_focus, PrimarySelectionHandler, PrimarySelectionState},
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
         },
     },
 };
@@ -153,8 +167,21 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
 }
 
 impl SelectionHandler for State {
-    /// The compositor never sets a selection of its own.
+    /// The only selection the compositor sets is the one an X client owns
+    /// (`XwmHandler::new_selection`): no data needed.
     type SelectionUserData = ();
+
+    /// A Wayland client set (`Some`) or cleared the clipboard or primary
+    /// selection: X is told, so X clients can read it.
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.x11_wayland_selection(ty, source.map(|s| s.mime_types()));
+    }
+
+    /// A Wayland client reads the selection the compositor set (the one an
+    /// X client owns): X writes it into `fd`.
+    fn send_selection(&mut self, ty: SelectionTarget, mime_type: String, fd: OwnedFd, _seat: Seat<Self>, _user_data: &()) {
+        self.x11_send_selection(ty, mime_type, fd);
+    }
 }
 
 impl DataDeviceHandler for State {

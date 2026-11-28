@@ -3776,3 +3776,367 @@ fn a_maximized_x11_window_follows_a_new_exclusive_zone() {
     assert_eq!(geometry_of(&w), (0, 30, 1920, 1050), "{w}");
     assert_eq!(comp.log_count("not found, not reconfigured"), 0, "refill logged an error");
 }
+
+// Task 9: X11 windows as first-class windows.
+
+/// The atom `name` of the X server of `x`.
+fn x11_atom(x: &common::X11Client, name: &str) -> u32 {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    x.conn.intern_atom(false, name.as_bytes()).expect("intern atom").reply().expect("atom reply").atom
+}
+
+/// Creates a window of `spec` as `X11Client::create_window` does, but lets
+/// `before_map` set its properties before it is mapped (the window manager
+/// reads them at the map request).
+fn x11_window_with(x: &common::X11Client, spec: common::X11WindowSpec<'_>, before_map: impl FnOnce(u32)) -> u32 {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass};
+    use x11rb::wrapper::ConnectionExt as _;
+    let screen = &x.conn.setup().roots[0];
+    let win = x.conn.generate_id().expect("window id");
+    let aux = CreateWindowAux::new()
+        .background_pixel(screen.white_pixel)
+        .event_mask(EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE);
+    x.conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            x.root,
+            spec.position.0,
+            spec.position.1,
+            spec.size.0,
+            spec.size.1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &aux,
+        )
+        .expect("create window");
+    x.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, spec.title.as_bytes()).expect("WM_NAME");
+    if spec.delete_window {
+        x.conn.change_property32(PropMode::REPLACE, win, x.wm_protocols, AtomEnum::ATOM, &[x.wm_delete_window]).expect("WM_PROTOCOLS");
+    }
+    before_map(win);
+    x.conn.map_window(win).expect("map window");
+    x.conn.flush().expect("flush");
+    win
+}
+
+/// Sets the 32 bit property `name` of type `type_` on `win`.
+fn x11_set_prop32(x: &common::X11Client, win: u32, name: &str, type_: u32, values: &[u32]) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::PropMode;
+    use x11rb::wrapper::ConnectionExt as _;
+    let atom = x11_atom(x, name);
+    x.conn.change_property32(PropMode::REPLACE, win, atom, type_, values).expect("change property");
+    x.conn.flush().expect("flush");
+}
+
+/// The atoms of the `_NET_WM_STATE` of `win`.
+fn x11_net_wm_state(x: &common::X11Client, win: u32) -> Vec<u32> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let atom = x11_atom(x, "_NET_WM_STATE");
+    let reply = x.conn.get_property(false, win, atom, AtomEnum::ATOM, 0, 64).expect("get property").reply().expect("property reply");
+    reply.value32().map(|v| v.collect()).unwrap_or_default()
+}
+
+/// Sends the EWMH client message `type_name` about `win` to the root
+/// window, as a client asks its window manager.
+fn x11_root_message(x: &common::X11Client, win: u32, type_name: &str, data: [u32; 5]) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    let atom = x11_atom(x, type_name);
+    let event = ClientMessageEvent::new(32, win, atom, data);
+    x.conn.send_event(false, x.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event).expect("send event");
+    x.conn.flush().expect("flush");
+}
+
+/// Waits at most `X11_TIMEOUT` until the `windows/list` entry titled
+/// `title` satisfies `ok`; returns the last entry seen and whether it did.
+fn wait_listed_until(comp: &Compositor, title: &str, ok: impl Fn(&serde_json::Value) -> bool) -> (serde_json::Value, bool) {
+    let deadline = Instant::now() + X11_TIMEOUT;
+    loop {
+        let w = wait_listed(comp, title);
+        if ok(&w) { return (w, true); }
+        if Instant::now() >= deadline { return (w, false); }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_x11_window_is_listed_with_its_class_pid_and_desktop_and_killed_by_that_pid() {
+    use x11rb::protocol::xproto::{AtomEnum, PropMode};
+    use x11rb::wrapper::ConnectionExt as _;
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let mut owner = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+    let pid = owner.id();
+    let win = x11_window_with(&x, x11_spec("classy"), |win| {
+        x.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"classy-instance\0ClassyApp\0").expect("WM_CLASS");
+        x11_set_prop32(&x, win, "_NET_WM_PID", AtomEnum::CARDINAL.into(), &[pid]);
+    });
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "classy");
+    assert_eq!(listed["app_id"], "ClassyApp", "{listed}");
+    assert_eq!(listed["pid"], pid, "{listed}");
+    assert_eq!(listed["desktop"], 0, "{listed}");
+    let reply = ipc_request(&comp, "window/kill", json!({"id": listed["id"]}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["pid"], pid, "{reply}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while owner.try_wait().expect("try_wait").is_none() {
+        assert!(Instant::now() < deadline, "the process of _NET_WM_PID {pid} was not killed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn window_move_to_desktop_hides_an_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("travelling"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "travelling");
+    let hidden = x11_atom(&x, "_NET_WM_STATE_HIDDEN");
+    assert!(!x11_net_wm_state(&x, win).contains(&hidden), "hidden before the move");
+    let reply = ipc_request(&comp, "window/move-to-desktop", json!({"id": listed["id"], "desktop": 1}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let (w, ok) = wait_listed_until(&comp, "travelling", |w| w["desktop"] == 1 && w["activated"] == false);
+    assert!(ok, "not on desktop 1 and inactive: {w}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while x.input_focus() == win || !x11_net_wm_state(&x, win).contains(&hidden) {
+        assert!(Instant::now() < deadline, "the X11 window kept the focus or is not _NET_WM_STATE_HIDDEN: focus {:#x}", x.input_focus());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reply = ipc_request(&comp, "desktops/switch", json!({"index": 1}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while x.input_focus() != win || x11_net_wm_state(&x, win).contains(&hidden) {
+        assert!(Instant::now() < deadline, "shown again on desktop 1 without the focus or still hidden: focus {:#x}", x.input_focus());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_net_wm_state_fullscreen_request_covers_the_output_with_no_frame() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("fullscreen"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let before = x.root_geometry(win);
+    let fullscreen = x11_atom(&x, "_NET_WM_STATE_FULLSCREEN");
+    x11_root_message(&x, win, "_NET_WM_STATE", [1, fullscreen, 0, 1, 0]);
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g == (0, 0, 1920, 1080));
+    assert!(ok, "the X11 window is {geo:?}, not the whole output");
+    let (w, ok) = wait_listed_until(&comp, "fullscreen", |w| w["fullscreen"] == true);
+    assert!(ok, "not fullscreen: {w}");
+    assert_eq!(geometry_of(&w), (0, 0, 1920, 1080), "no frame around a fullscreen window: {w}");
+    assert!(x11_net_wm_state(&x, win).contains(&fullscreen), "_NET_WM_STATE has no FULLSCREEN");
+    x11_root_message(&x, win, "_NET_WM_STATE", [0, fullscreen, 0, 1, 0]);
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g == before);
+    assert!(ok, "the X11 window is {geo:?} after leaving fullscreen, not {before:?}");
+}
+
+#[test]
+fn a_net_active_window_from_a_background_x11_client_marks_it_urgent() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("background"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, X11_TIMEOUT), "the Wayland window got no keyboard");
+    let reply = ipc_request(&comp, "windows/list", json!({}));
+    let wayland = reply["windows"].as_array().and_then(|ws| ws.iter().find(|e| e["title"] != "background").cloned()).expect("the Wayland window");
+    let (gx, gy, gw, gh) = geometry_of(&wayland);
+    pointer_to(&comp, gx + gw / 2, gy + gh / 2);
+    x11_root_message(&x, win, "_NET_ACTIVE_WINDOW", [1, x11rb::CURRENT_TIME, 0, 0, 0]);
+    let (listed, ok) = wait_listed_until(&comp, "background", |e| e["urgent"] == true);
+    assert!(ok, "the background X11 window was not marked urgent: {listed}");
+    assert_eq!(listed["activated"], false, "{listed}");
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()), "the Wayland window lost the keyboard");
+    assert_ne!(x.input_focus(), win, "the X focus moved to the background window");
+}
+
+#[test]
+fn a_net_active_window_from_the_focused_x11_client_activates_its_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let first = x.create_window(x11_spec("first"));
+    assert!(x.wait_focus_in(first, X11_TIMEOUT));
+    let second = x.create_window(x11_spec("second"));
+    assert!(x.wait_focus_in(second, X11_TIMEOUT));
+    x11_root_message(&x, first, "_NET_ACTIVE_WINDOW", [1, x11rb::CURRENT_TIME, second, 0, 0]);
+    let (listed, ok) = wait_listed_until(&comp, "first", |e| e["activated"] == true);
+    assert!(ok, "the window of the focused client was not activated: {listed}");
+    assert_eq!(listed["urgent"], false, "{listed}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while x.input_focus() != first {
+        assert!(Instant::now() < deadline, "the X focus is on {:#x}, not {first:#x}", x.input_focus());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Asks for the selection `selection` (`CLIPBOARD` or `PRIMARY`) as
+/// `UTF8_STRING` into a property of `win` (`XConvertSelection`) and returns
+/// its text; `wayland` is dispatched meanwhile, so its source can write it.
+fn x11_read_selection(x: &common::X11Client, wayland: &mut TestClient, win: u32, selection: &str) -> Result<String, String> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let (sel, utf8, prop) = (x11_atom(x, selection), x11_atom(x, "UTF8_STRING"), x11_atom(x, "ODM_TEST_SELECTION"));
+    x.conn.convert_selection(win, sel, utf8, prop, x11rb::CURRENT_TIME).expect("convert selection");
+    x.conn.flush().expect("flush");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    loop {
+        wayland.roundtrip();
+        let notify = x.wait_event(Duration::from_millis(20), |e| match e {
+            x11rb::protocol::Event::SelectionNotify(n) if n.requestor == win && n.selection == sel => Some(n.property),
+            _ => None,
+        });
+        match notify {
+            Ok(Some(p)) if p == x11rb::NONE => return Err(format!("{selection} conversion refused")),
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => continue,
+            Ok(None) => return Err(format!("no SelectionNotify for {selection}")),
+            Err(e) => return Err(format!("X connection: {e}")),
+        }
+    }
+    let reply = x.conn.get_property(true, win, prop, AtomEnum::ANY, 0, 1 << 16).expect("get property").reply().expect("property reply");
+    String::from_utf8(reply.value).map_err(|e| format!("not UTF-8: {e}"))
+}
+
+#[test]
+fn the_wayland_clipboard_and_primary_selection_are_readable_from_x11() {
+    let comp = Compositor::start_xwayland();
+    let display = comp.x11_display();
+    let mut a = TestClient::new(&comp);
+    let w = a.map_toplevel((400, 300));
+    assert!(a.wait_keyboard_focus(&w, X11_TIMEOUT));
+    a.set_clipboard("text/plain;charset=utf-8", "copied in wayland");
+    assert!(a.has_primary_selection(), "no primary selection manager");
+    a.set_primary("text/plain;charset=utf-8", "selected in wayland");
+    let x = common::X11Client::connect(&display);
+    let win = x.create_window(x11_spec("reader"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    assert_eq!(x11_read_selection(&x, &mut a, win, "CLIPBOARD").as_deref(), Ok("copied in wayland"));
+    assert_eq!(x11_read_selection(&x, &mut a, win, "PRIMARY").as_deref(), Ok("selected in wayland"));
+}
+
+#[test]
+fn an_x11_client_without_the_keyboard_cannot_read_the_wayland_clipboard() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("snooper"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let mut a = TestClient::new(&comp);
+    let w = a.map_toplevel((400, 300));
+    assert!(a.wait_keyboard_focus(&w, X11_TIMEOUT));
+    a.set_clipboard("text/plain;charset=utf-8", "secret");
+    let read = x11_read_selection(&x, &mut a, win, "CLIPBOARD");
+    assert!(read.as_deref().is_err_and(|e| e.contains("refused")), "a background X client read the clipboard: {read:?}");
+}
+
+/// Makes `win` of `x` the owner of `selection` with the text `text` (as
+/// `UTF8_STRING`) and answers the selection requests (`TARGETS` and the
+/// text) on a thread for `X11_TIMEOUT`; the thread returns the number of
+/// text requests it answered.
+fn x11_serve_selection(x: common::X11Client, win: u32, selection: &'static str, text: &'static str) -> std::thread::JoinHandle<u32> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, EventMask, PropMode, SelectionNotifyEvent, SELECTION_NOTIFY_EVENT};
+    use x11rb::wrapper::ConnectionExt as _;
+    let (sel, utf8, targets) = (x11_atom(&x, selection), x11_atom(&x, "UTF8_STRING"), x11_atom(&x, "TARGETS"));
+    x.conn.set_selection_owner(win, sel, x11rb::CURRENT_TIME).expect("set selection owner");
+    x.conn.flush().expect("flush");
+    std::thread::spawn(move || {
+        let mut served = 0;
+        let deadline = Instant::now() + X11_TIMEOUT;
+        while Instant::now() < deadline {
+            let request = x.wait_event(Duration::from_millis(20), |e| match e {
+                x11rb::protocol::Event::SelectionRequest(r) if r.selection == sel => Some(*r),
+                _ => None,
+            });
+            let Ok(Some(r)) = request else { continue };
+            let property = if r.target == targets {
+                x.conn.change_property32(PropMode::REPLACE, r.requestor, r.property, AtomEnum::ATOM, &[targets, utf8]).expect("TARGETS");
+                r.property
+            } else if r.target == utf8 {
+                x.conn.change_property8(PropMode::REPLACE, r.requestor, r.property, utf8, text.as_bytes()).expect("text");
+                served += 1;
+                r.property
+            } else {
+                x11rb::NONE
+            };
+            let notify = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: r.time,
+                requestor: r.requestor,
+                selection: r.selection,
+                target: r.target,
+                property,
+            };
+            x.conn.send_event(false, r.requestor, EventMask::NO_EVENT, notify).expect("SelectionNotify");
+            x.conn.flush().expect("flush");
+        }
+        served
+    })
+}
+
+#[test]
+fn the_x11_clipboard_is_readable_from_wayland() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("owner"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let server = x11_serve_selection(x, win, "CLIPBOARD", "copied in x11");
+    let mut b = TestClient::new(&comp);
+    let w = b.map_toplevel((400, 300));
+    assert!(b.wait_keyboard_focus(&w, X11_TIMEOUT));
+    let mime = "text/plain;charset=utf-8";
+    assert!(b.wait_clipboard_offer(mime, X11_TIMEOUT), "no clipboard offer from the X11 selection");
+    let fd = b.receive_clipboard(mime);
+    let text = common::read_pipe(fd, X11_TIMEOUT).expect("read the X11 clipboard");
+    assert_eq!(String::from_utf8_lossy(&text), "copied in x11");
+    assert!(server.join().expect("selection server") >= 1, "the X11 owner was never asked for the text");
+}
+
+#[test]
+fn an_x11_window_with_motif_no_decorations_has_no_frame() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x11_window_with(&x, x11_spec("bare"), |win| {
+        let motif = x11_atom(&x, "_MOTIF_WM_HINTS");
+        // flags = MWM_HINTS_DECORATIONS, decorations = 0.
+        x11_set_prop32(&x, win, "_MOTIF_WM_HINTS", motif, &[2, 0, 0, 0, 0]);
+    });
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "bare");
+    let (cx, cy, cw, ch) = x.root_geometry(win);
+    assert_eq!(geometry_of(&listed), (i64::from(cx), i64::from(cy), i64::from(cw), i64::from(ch)), "the frame is the client: {listed}");
+}
+
+#[test]
+fn an_x11_transient_is_centred_on_its_parent_and_kept_above_it() {
+    use x11rb::protocol::xproto::AtomEnum;
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let parent = x.create_window(common::X11WindowSpec { size: (800, 600), ..x11_spec("parent") });
+    assert!(x.wait_focus_in(parent, X11_TIMEOUT));
+    let parent_entry = wait_listed(&comp, "parent");
+    let dialog = x11_window_with(&x, common::X11WindowSpec { size: (200, 100), ..x11_spec("dialog") }, |win| {
+        x11_set_prop32(&x, win, "WM_TRANSIENT_FOR", AtomEnum::WINDOW.into(), &[parent]);
+    });
+    assert!(x.wait_focus_in(dialog, X11_TIMEOUT));
+    let dialog_entry = wait_listed(&comp, "dialog");
+    let centre = |g: (i64, i64, i64, i64)| (g.0 + g.2 / 2, g.1 + g.3 / 2);
+    let (pc, dc) = (centre(geometry_of(&parent_entry)), centre(geometry_of(&dialog_entry)));
+    assert!((pc.0 - dc.0).abs() <= 1 && (pc.1 - dc.1).abs() <= 1, "the dialog centre {dc:?} is not the parent centre {pc:?}");
+    let reply = ipc_request(&comp, "window/activate", json!({"id": parent_entry["id"]}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let (p, ok) = wait_listed_until(&comp, "parent", |e| e["activated"] == true);
+    assert!(ok, "the parent was not activated: {p}");
+    let reply = ipc_request(&comp, "windows/list", json!({}));
+    let titles: Vec<&str> = reply["windows"].as_array().expect("windows").iter().filter_map(|w| w["title"].as_str()).collect();
+    assert_eq!(titles, ["parent", "dialog"], "the dialog is not kept above its parent (bottom to top)");
+}

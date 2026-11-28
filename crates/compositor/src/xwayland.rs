@@ -7,7 +7,11 @@
 //! before the server is ready waits in the socket backlog. On
 //! `XWaylandEvent::Ready` the X11 window manager (`X11Wm`) starts and a
 //! private X11 connection (`XFocus`) is opened for the input focus and
-//! `KillClient`.
+//! `KillClient`, and another one (`XEvents`) listens on the root window for
+//! the client messages Smithay 0.7.0 does not hand to the window manager
+//! (`_NET_ACTIVE_WINDOW`, which goes through the strict activation policy).
+//! The clipboard and the primary selection are bridged both ways through
+//! Smithay's X11 selection support (`selection.rs`, `XwmHandler` below).
 //!
 //! X11 windows live in the same `Space` and `State::windows` table as the
 //! xdg toplevels (one `WindowId` space), keyed by the `wl_surface` Xwayland
@@ -24,18 +28,25 @@
 //! Ownership (rule 2): `State::xwayland` owns, for the whole run, the
 //! registration token of the `XWayland` event source (calloop owns the
 //! source itself, which owns the Xwayland process handle, its X11 lock and
-//! sockets), the `X11Wm` and the `XFocus` connection. `stop_xwayland`, run
-//! by every backend when its loop ends, removes the source (Smithay kills
-//! the Xwayland client, Xwayland exits, the lock and sockets are removed)
-//! and drops the `XFocus` connection. When Xwayland dies during the run
+//! sockets), the `X11Wm`, the `XFocus` connection and the registration
+//! token of the `XEvents` source (calloop owns that source, which owns the
+//! `XEvents` connection). `stop_xwayland`, run by every backend when its
+//! loop ends, removes both sources (Smithay kills the Xwayland client,
+//! Xwayland exits, the lock and sockets are removed; the `XEvents`
+//! connection drops) and drops the `XFocus` connection. When the `XEvents`
+//! connection breaks on its own, its source logs it with `err_log!` and
+//! removes itself: `_NET_ACTIVE_WINDOW` requests are no longer seen, the
+//! rest of X11 goes on. When Xwayland dies during the run
 //! (`XwmHandler::disconnected`, or `XWaylandEvent::Error` at startup) it is
-//! logged with `err_log!`, every X11 window leaves the table and the space,
+//! logged with `err_log!`, the `XEvents` source is removed, every X11
+//! window leaves the table and the space,
 //! `DISPLAY` is no longer exported to new children and the compositor goes
 //! on without X11; X11 is not restarted. The `X11Wm` itself is kept until
 //! the state drops: Smithay asks for it by id (`XwmHandler::xwm_state`)
 //! from the X11 event source and from the commit hook of Xwayland's
 //! surfaces, and that call has no way to answer "gone".
 
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 
@@ -44,18 +55,29 @@ use smithay::{
     desktop::Window,
     input::pointer::GrabStartData,
     reexports::{
-        calloop::{LoopHandle, RegistrationToken},
+        calloop::{
+            generic::{Generic, NoIoDrop},
+            Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+        },
         wayland_server::{backend::DisconnectReason, protocol::wl_surface::WlSurface, Client, Resource},
         x11rb::{
             self,
-            protocol::xproto::{Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus},
+            connection::Connection as _,
+            protocol::{
+                xproto::{Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus},
+                Event,
+            },
             rust_connection::RustConnection,
         },
     },
     utils::{Logical, Rectangle, SERIAL_COUNTER},
     wayland::{
         seat::WaylandFocus,
-        selection::SelectionTarget,
+        selection::{
+            data_device::{clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection, set_data_device_selection},
+            primary_selection::{clear_primary_selection, current_primary_selection_userdata, request_primary_client_selection, set_primary_selection},
+            SelectionTarget,
+        },
         shell::xdg::XdgToplevelSurfaceData,
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
@@ -112,6 +134,12 @@ pub struct XWaylandState {
     overrides: Vec<Window>,
     /// The X11 window the X input focus was given to (`None`: no X11 window).
     focused: Option<u32>,
+    /// The `XEvents` source in the loop, from `Ready` until Xwayland dies,
+    /// `stop_xwayland` or its connection breaks.
+    events: Option<RegistrationToken>,
+    /// The resource id mask of the X server: two windows whose ids agree
+    /// outside it belong to the same X client.
+    id_mask: u32,
 }
 
 impl XWaylandState {
@@ -204,6 +232,62 @@ impl XFocus {
             .map_err(|e| format!("KillClient {window:#x}: {e}"))?
             .check()
             .map_err(|e| format!("KillClient {window:#x}: {e}"))
+    }
+}
+
+/// The private X11 connection that sees the client messages a client
+/// sends to the root window (`SubstructureNotify` on the root; only the
+/// window manager may select `SubstructureRedirect`, and Smithay 0.7.0
+/// drops `_NET_ACTIVE_WINDOW` there). Owned by its calloop source
+/// (`XWaylandState::events`); it sends no request after the setup, so a
+/// readable socket is the only way events arrive.
+struct XEvents {
+    /// The connection.
+    conn: RustConnection,
+    /// `_NET_ACTIVE_WINDOW`.
+    net_active_window: Atom,
+}
+
+impl AsFd for XEvents {
+    /// The socket of the connection, polled by calloop.
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.conn.stream().as_fd()
+    }
+}
+
+impl XEvents {
+    /// Connects to the X display `display`, interns `_NET_ACTIVE_WINDOW`
+    /// and selects `SubstructureNotify` on the root window.
+    fn connect(display: u32) -> Result<XEvents, String> {
+        let name = format!(":{display}");
+        let (conn, screen) = RustConnection::connect(Some(&name)).map_err(|e| format!("connect to {name}: {e}"))?;
+        let root = conn.setup().roots.get(screen).map(|s| s.root).ok_or_else(|| format!("{name} has no screen {screen}"))?;
+        let net_active_window = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .map_err(|e| format!("intern _NET_ACTIVE_WINDOW: {e}"))?
+            .reply()
+            .map_err(|e| format!("intern _NET_ACTIVE_WINDOW: {e}"))?
+            .atom;
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY))
+            .map_err(|e| format!("select SubstructureNotify on the root: {e}"))?
+            .check()
+            .map_err(|e| format!("select SubstructureNotify on the root: {e}"))?;
+        Ok(XEvents { conn, net_active_window })
+    }
+
+    /// Reads every event that arrived and returns the `_NET_ACTIVE_WINDOW`
+    /// requests among them as `(window, source indication)`; the other
+    /// events (the root's substructure) are dropped. An error when the
+    /// connection broke.
+    fn drain(&self) -> Result<Vec<(u32, u32)>, String> {
+        let mut requests = Vec::new();
+        while let Some(event) = self.conn.poll_for_event().map_err(|e| e.to_string())? {
+            let Event::ClientMessage(msg) = event else { continue };
+            if msg.type_ != self.net_active_window { continue; }
+            let source = msg.data.as_data32().first().copied().unwrap_or_default();
+            requests.push((msg.window, source));
+        }
+        Ok(requests)
     }
 }
 
@@ -318,7 +402,43 @@ fn _ready(handle: &LoopHandle<'static, LoopData>, state: &mut State, x11_socket:
         Ok(focus) => state.xwayland.focus = Some(focus),
         Err(e) => opusdm_ipc::err_log!(LOG_TAG, "xwayland: no focus connection ({e}): X11 windows get no input focus and cannot be killed"),
     }
+    _start_events(handle, state, display);
     opusdm_ipc::debug_log!(LOG_TAG, "xwayland: ready on DISPLAY=:{display}");
+}
+
+/// Opens the `XEvents` connection to `display` and inserts it in the loop
+/// of `handle`; its `_NET_ACTIVE_WINDOW` requests go to
+/// `State::x11_request_activation`. A failure is logged: X11 windows work,
+/// their activation requests are not seen.
+fn _start_events(handle: &LoopHandle<'static, LoopData>, state: &mut State, display: u32) {
+    let events = match XEvents::connect(display) {
+        Ok(events) => events,
+        Err(e) => {
+            opusdm_ipc::err_log!(LOG_TAG, "xwayland: no event connection ({e}): _NET_ACTIVE_WINDOW requests are not seen");
+            return;
+        }
+    };
+    state.xwayland.id_mask = events.conn.setup().resource_id_mask;
+    let source = Generic::new(events, Interest::READ, Mode::Level);
+    let inserted = handle.insert_source(source, |_, events: &mut NoIoDrop<XEvents>, data: &mut LoopData| {
+        match events.drain() {
+            Ok(requests) => {
+                for (window, source) in requests {
+                    data.state.x11_request_activation(window, source);
+                }
+                Ok(PostAction::Continue)
+            }
+            Err(e) => {
+                opusdm_ipc::err_log!(LOG_TAG, "xwayland: the event connection broke ({e}): _NET_ACTIVE_WINDOW requests are no longer seen");
+                data.state.xwayland.events = None;
+                Ok(PostAction::Remove)
+            }
+        }
+    });
+    match inserted {
+        Ok(token) => state.xwayland.events = Some(token),
+        Err(e) => opusdm_ipc::err_log!(LOG_TAG, "xwayland: event source refused ({}): _NET_ACTIVE_WINDOW requests are not seen", e.error),
+    }
 }
 
 /// The `wl_surface` of `window` (the toplevel surface of an xdg window,
@@ -356,6 +476,17 @@ pub fn window_names(window: &Window, wl: &WlSurface) -> (String, String) {
     })
 }
 
+/// Sets (`hidden`) or clears `_NET_WM_STATE_HIDDEN` on the X11 window of
+/// `window` (minimized or on another desktop: it stays mapped in X, since
+/// an X unmap would destroy its surface); logged when X refuses it. Not an
+/// X11 window: nothing.
+pub fn set_x11_hidden(window: &Window, hidden: bool) {
+    let Some(x11) = window.x11_surface() else { return };
+    if let Err(e) = x11.set_suspended(hidden) {
+        opusdm_ipc::err_log!(LOG_TAG, "xwayland: _NET_WM_STATE_HIDDEN {hidden} of {:#x}: {e}", x11.window_id());
+    }
+}
+
 /// Configures the X11 window `x11` to `rect` (its client rectangle in the
 /// space), logged when X refuses it.
 pub fn configure_x11(x11: &X11Surface, rect: Rect) {
@@ -381,6 +512,15 @@ pub fn clamp_frame(frame: Rect, area: Rect) -> Rect {
     let max_x = area.x.saturating_add(area.w).saturating_sub(w);
     let max_y = area.y.saturating_add(area.h).saturating_sub(h);
     Rect { x: frame.x.clamp(area.x, max_x.max(area.x)), y: frame.y.clamp(area.y, max_y.max(area.y)), w, h }
+}
+
+/// The origin of a frame of `size` centred on the frame `parent`, kept
+/// inside `area` (a transient window on its parent).
+fn _centred_on(parent: Rect, size: (i32, i32), area: Rect) -> (i32, i32) {
+    let x = parent.x.saturating_add(parent.w.saturating_sub(size.0) / 2);
+    let y = parent.y.saturating_add(parent.h.saturating_sub(size.1) / 2);
+    let inside = clamp_frame(Rect { x, y, w: size.0, h: size.1 }, area);
+    (inside.x, inside.y)
 }
 
 /// The edges of an X11 `_NET_WM_MOVERESIZE` resize.
@@ -414,6 +554,39 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) -> bool {
 }
 
 impl State {
+    /// A Wayland client set the `selection` offering `mime_types` (`None`:
+    /// cleared it): the window manager takes (or gives up) the X selection,
+    /// so X clients can read it. Nothing while XWayland is not running; an
+    /// X failure is logged.
+    pub fn x11_wayland_selection(&mut self, selection: SelectionTarget, mime_types: Option<Vec<String>>) {
+        // No XWayland (`--no-xwayland`, or its death was already logged): nothing to tell.
+        if self.xwayland.display.is_none() { return; }
+        let Some(wm) = self.xwayland.wm.as_mut() else {
+            opusdm_ipc::debug_log!(LOG_TAG, "xwayland: Wayland {selection:?} not given to X: the window manager is not ready");
+            return;
+        };
+        let set = mime_types.is_some();
+        match wm.new_selection(selection, mime_types) {
+            Ok(()) => opusdm_ipc::debug_log!(LOG_TAG, "xwayland: Wayland {selection:?} {} in X", if set { "owned" } else { "dropped" }),
+            Err(e) => opusdm_ipc::err_log!(LOG_TAG, "xwayland: Wayland {selection:?} not given to X: {e}"),
+        }
+    }
+
+    /// A Wayland client reads the X `selection` as `mime_type`: the window
+    /// manager converts it from its X owner and writes it into `fd` (a
+    /// Smithay transfer in the event loop). A failure is logged and `fd` is
+    /// closed, so the Wayland side reads nothing.
+    pub fn x11_send_selection(&mut self, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        let (Some(wm), Some(handle)) = (self.xwayland.wm.as_mut(), self.xwayland.handle.clone()) else {
+            opusdm_ipc::err_log!(LOG_TAG, "xwayland: X {selection:?} as {mime_type} not read: XWayland is not running");
+            return;
+        };
+        match wm.send_selection(selection, mime_type.clone(), fd, handle) {
+            Ok(()) => opusdm_ipc::debug_log!(LOG_TAG, "xwayland: X {selection:?} read as {mime_type} for Wayland"),
+            Err(e) => opusdm_ipc::err_log!(LOG_TAG, "xwayland: X {selection:?} as {mime_type} not read: {e}"),
+        }
+    }
+
     /// Stops XWayland at the end of the run, while the clients are still
     /// connected: removes its event source (Smithay kills the Xwayland
     /// client, Xwayland exits, its lock and sockets go) and drops the focus
@@ -423,6 +596,9 @@ impl State {
         let x = &mut self.xwayland;
         x.display = None;
         x.focus = None;
+        if let (Some(handle), Some(events)) = (x.handle.as_ref(), x.events.take()) {
+            handle.remove(events);
+        }
         let (Some(handle), Some(token)) = (x.handle.take(), x.token.take()) else {
             opusdm_ipc::debug_log!(LOG_TAG, "xwayland: exit: not running, nothing to stop");
             return;
@@ -595,6 +771,78 @@ impl State {
         self.notify_watchers();
     }
 
+    /// The `wl_surface` key of the X11 window whose X id is `window` in the
+    /// window table.
+    pub fn x11_key_of_id(&self, window: u32) -> Option<WlSurface> {
+        self.windows.iter().find(|(_, i)| i.window.x11_surface().is_some_and(|x| x.window_id() == window)).map(|(wl, _)| wl.clone())
+    }
+
+    /// True when the X11 window `window` waits for its first buffer (mapped
+    /// in X, not in the table yet).
+    pub fn x11_is_pending(&self, window: u32) -> bool {
+        self.xwayland.pending.iter().any(|p| p.window.x11_surface().is_some_and(|x| x.window_id() == window))
+    }
+
+    /// The X ids of the X11 windows that hold the keyboard or the pointer
+    /// focus right now (a toplevel of the table, or a shown
+    /// override-redirect window under the pointer).
+    pub fn x11_input_holders(&self) -> Vec<u32> {
+        let keyboard = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        let pointer = self.seat.get_pointer().and_then(|p| p.current_focus());
+        let x11_of = |surface: &WlSurface| -> Option<u32> {
+            if let Some(info) = self.windows.get(surface) {
+                return info.window.x11_surface().map(X11Surface::window_id);
+            }
+            let shown = self.xwayland.overrides.iter().find(|w| window_wl(w).as_ref() == Some(surface))?;
+            shown.x11_surface().map(X11Surface::window_id)
+        };
+        [keyboard, pointer].iter().flatten().filter_map(x11_of).collect()
+    }
+
+    /// The resource id mask of the X server (0 before XWayland is ready).
+    pub fn x11_id_mask(&self) -> u32 {
+        self.xwayland.id_mask
+    }
+
+    /// The frame rectangle of the X11 window whose X id is `window` when it
+    /// is in the table and shown (`None` otherwise).
+    fn _x11_shown_frame(&self, window: u32) -> Option<Rect> {
+        let wl = self.x11_key_of_id(window)?;
+        let info = self.windows.get(&wl)?;
+        let loc = self.space.element_location(&info.window)?;
+        let size = info.window.geometry().size;
+        Some(self.frame_rect_of(&wl, Rect { x: loc.x, y: loc.y, w: size.w, h: size.h }))
+    }
+
+    /// Raises the X11 windows transient for `parent` (and theirs) above it,
+    /// in the stack, the space (when shown) and the X stacking order, so a
+    /// dialog stays above its parent when the parent is raised. Not an X11
+    /// window, or none transient for it: nothing.
+    pub fn x11_raise_transients(&mut self, parent: &Window) {
+        let Some(x11) = parent.x11_surface() else { return };
+        let mut parents = vec![x11.window_id()];
+        let mut raised: Vec<u32> = Vec::new();
+        while let Some(p) = parents.pop() {
+            let children: Vec<Window> = self
+                .windows
+                .values()
+                .filter(|i| i.window.x11_surface().is_some_and(|x| x.is_transient_for() == Some(p) && !raised.contains(&x.window_id())))
+                .map(|i| i.window.clone())
+                .collect();
+            for child in children {
+                let Some(id) = child.x11_surface().map(X11Surface::window_id) else { continue };
+                raised.push(id);
+                parents.push(id);
+                self.raise_in_stack(&child);
+                if self.space.element_location(&child).is_some() {
+                    self.space.raise_element(&child, false);
+                }
+                self.x11_raise(&child);
+                opusdm_ipc::debug_log!(LOG_TAG, "xwayland: transient {id:#x} kept above {p:#x}");
+            }
+        }
+    }
+
     /// The `wl_surface` key of the X11 window `x11` in the window table.
     fn _x11_key(&self, x11: &X11Surface) -> Option<WlSurface> {
         self.windows.iter().find(|(_, i)| i.window.x11_surface().is_some_and(|x| _same(x, x11))).map(|(wl, _)| wl.clone())
@@ -749,12 +997,22 @@ impl XwmHandler for State {
         let decorated = !window.is_decorated();
         let frame_insets = insets(decorated, false, &self.decor_theme);
         let frame = (frame_insets.left.saturating_add(frame_insets.right), frame_insets.top.saturating_add(frame_insets.bottom));
-        let usable = self.usable_area_of(&self.pointer_output());
+        let parent = window.is_transient_for().and_then(|p| self._x11_shown_frame(p));
+        let usable = match parent {
+            Some(p) => self.usable_area_of(&self.output_at((p.x.saturating_add(p.w / 2), p.y.saturating_add(p.h / 2)).into())),
+            None => self.usable_area_of(&self.pointer_output()),
+        };
         let geo = window.geometry();
         let (w, h) = fit_size((geo.size.w, geo.size.h), frame, usable);
         let outer = frame_rect(Rect { x: 0, y: 0, w, h }, frame_insets);
-        let (fx, fy) = cascade_position(usable, (outer.w, outer.h), self.cascade_index);
-        self.cascade_index = self.cascade_index.wrapping_add(1);
+        let (fx, fy) = match parent {
+            Some(p) => _centred_on(p, (outer.w, outer.h), usable),
+            None => {
+                let at = cascade_position(usable, (outer.w, outer.h), self.cascade_index);
+                self.cascade_index = self.cascade_index.wrapping_add(1);
+                at
+            }
+        };
         let client = client_rect(Rect { x: fx, y: fy, w: outer.w, h: outer.h }, frame_insets);
         if let Err(e) = window.set_mapped(true) {
             opusdm_ipc::err_log!(LOG_TAG, "xwayland: map of X11 window {id:#x} refused by X: {e}");
@@ -849,8 +1107,29 @@ impl XwmHandler for State {
     }
 
     /// A property changed: a new title or class goes to the
-    /// foreign-toplevel handles and the IPC watchers.
+    /// foreign-toplevel handles and the IPC watchers; a new `_NET_WM_PID`
+    /// becomes the window's pid; new `_MOTIF_WM_HINTS` add or remove the
+    /// frame (`x11_set_decorated`; a window still waiting for its buffer
+    /// keeps the new choice for when it shows).
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        if property == WmWindowProperty::MotifHints {
+            let decorated = !window.is_decorated();
+            for p in self.xwayland.pending.iter_mut().filter(|p| p.window.x11_surface().is_some_and(|x| _same(x, &window))) {
+                p.decorated = decorated;
+            }
+            if let Some(wl) = self._x11_key(&window) {
+                self.x11_set_decorated(&wl, decorated);
+            }
+            return;
+        }
+        if property == WmWindowProperty::Pid {
+            let Some(info) = self._x11_key(&window).and_then(|wl| self.windows.get_mut(&wl)) else { return };
+            if let Some(pid) = window.pid() {
+                info.pid = Some(pid);
+                self.notify_watchers();
+            }
+            return;
+        }
         if !matches!(property, WmWindowProperty::Title | WmWindowProperty::Class) { return; }
         let Some(id) = self._x11_key(&window).and_then(|wl| self.windows.get(&wl).map(|i| i.id)) else { return };
         self.foreign_toplevel_update(id);
@@ -921,10 +1200,62 @@ impl XwmHandler for State {
         self.start_move_grab(elem, start, SERIAL_COUNTER.next_serial());
     }
 
-    /// The X11 clipboard is not bridged to Wayland in this stage: refused, traced.
+    /// An X client asks for the `selection` the window manager owns (a
+    /// Wayland client's): allowed only while an X11 window has the
+    /// keyboard, as a Wayland client only gets the selection while it has
+    /// it. A refusal is a debug line.
     fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
-        opusdm_ipc::debug_log!(LOG_TAG, "xwayland: {selection:?} access refused (not bridged)");
-        false
+        let focus = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        let allowed = focus.as_ref().and_then(|f| self.windows.get(f)).is_some_and(|i| i.window.is_x11());
+        if !allowed {
+            opusdm_ipc::debug_log!(LOG_TAG, "xwayland: {selection:?} read by an X client refused: no X11 window has the keyboard");
+        }
+        allowed
+    }
+
+    /// An X client reads the Wayland `selection` as `mime_type`: the
+    /// Wayland source writes it into `fd` (Smithay hands it to X). A
+    /// failure (no selection, a mime type it does not offer) is logged and
+    /// `fd` is closed, so the X side reads nothing.
+    fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        let result = match selection {
+            SelectionTarget::Clipboard => request_data_device_client_selection(&self.seat, mime_type.clone(), fd).map_err(|e| e.to_string()),
+            SelectionTarget::Primary => request_primary_client_selection(&self.seat, mime_type.clone(), fd).map_err(|e| e.to_string()),
+        };
+        match result {
+            Ok(()) => opusdm_ipc::debug_log!(LOG_TAG, "xwayland: Wayland {selection:?} sent to X as {mime_type}"),
+            Err(e) => opusdm_ipc::err_log!(LOG_TAG, "xwayland: Wayland {selection:?} as {mime_type} not sent to X: {e}"),
+        }
+    }
+
+    /// An X client owns `selection` now, offering `mime_types`: it becomes
+    /// the compositor's Wayland selection, so the focused Wayland client
+    /// gets an offer.
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        opusdm_ipc::debug_log!(LOG_TAG, "xwayland: X {selection:?} set, offered to Wayland as {mime_types:?}");
+        match selection {
+            SelectionTarget::Clipboard => set_data_device_selection(&self.display_handle, &self.seat, mime_types, ()),
+            SelectionTarget::Primary => set_primary_selection(&self.display_handle, &self.seat, mime_types, ()),
+        }
+    }
+
+    /// The X client that owned `selection` dropped it: the compositor's
+    /// Wayland selection (the X one) is cleared; a selection a Wayland
+    /// client set since is left alone.
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        let ours = match selection {
+            SelectionTarget::Clipboard => current_data_device_selection_userdata(&self.seat).is_some(),
+            SelectionTarget::Primary => current_primary_selection_userdata(&self.seat).is_some(),
+        };
+        if !ours {
+            opusdm_ipc::debug_log!(LOG_TAG, "xwayland: X {selection:?} cleared, the Wayland one is a client's: kept");
+            return;
+        }
+        match selection {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display_handle, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
+        }
+        opusdm_ipc::debug_log!(LOG_TAG, "xwayland: X {selection:?} cleared, Wayland selection cleared");
     }
 
     /// The window manager lost Xwayland: logged; every X11 window leaves,
@@ -935,6 +1266,9 @@ impl XwmHandler for State {
         self.xwayland.display = None;
         self.xwayland.focus = None;
         self.xwayland.focused = None;
+        if let (Some(handle), Some(events)) = (self.xwayland.handle.as_ref(), self.xwayland.events.take()) {
+            handle.remove(events);
+        }
         self.xwayland.pending.clear();
         for window in std::mem::take(&mut self.xwayland.overrides) {
             self.space.unmap_elem(&window);
@@ -1056,6 +1390,21 @@ impl XwmHandler for LoopData {
         self.state.allow_selection_access(xwm, selection)
     }
 
+    /// See `State::send_selection`.
+    fn send_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        XwmHandler::send_selection(&mut self.state, xwm, selection, mime_type, fd);
+    }
+
+    /// See `State::new_selection`.
+    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        XwmHandler::new_selection(&mut self.state, xwm, selection, mime_types);
+    }
+
+    /// See `State::cleared_selection`.
+    fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        self.state.cleared_selection(xwm, selection);
+    }
+
     /// See `State::disconnected`.
     fn disconnected(&mut self, xwm: XwmId) {
         self.state.disconnected(xwm);
@@ -1118,6 +1467,14 @@ mod tests {
         assert_eq!(x11_size_in_hints((100, 50), Some((200, 120)), None), (200, 120));
         assert_eq!(x11_size_in_hints((900, 900), None, Some((640, 480))), (640, 480));
         assert_eq!(x11_size_in_hints((900, 10), Some((0, 20)), Some((0, 0))), (900, 20), "zero bounds are no bounds");
+    }
+
+    #[test]
+    fn a_transient_is_centred_on_its_parent_inside_the_area() {
+        let parent = Rect { x: 100, y: 100, w: 800, h: 600 };
+        assert_eq!(_centred_on(parent, (200, 100), AREA), (400, 350));
+        assert_eq!(_centred_on(Rect { x: -300, y: 40, w: 400, h: 300 }, (300, 200), AREA), (0, 90), "kept inside the area");
+        assert_eq!(_centred_on(parent, (1000, 800), AREA), (0, 40), "bigger than its parent");
     }
 
     #[test]

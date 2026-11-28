@@ -633,6 +633,7 @@ impl State {
             if let Some(w) = &window {
                 self.raise_in_stack(w);
                 self.space.raise_element(w, false);
+                self.x11_raise_transients(w);
                 self.raise_override_redirect();
             }
             opusdm_ipc::debug_log!(LOG_TAG, "focus: exclusive layer {} keeps the keyboard", layer.id());
@@ -650,6 +651,7 @@ impl State {
         match &window {
             Some(w) => {
                 self.space.raise_element(w, true);
+                self.x11_raise_transients(w);
                 self.raise_override_redirect();
                 self.active_window = _window_id_of(&self.windows, w);
                 match self.active_window {
