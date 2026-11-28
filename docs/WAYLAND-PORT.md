@@ -354,3 +354,23 @@ does nothing, and under a window manager `xdotool key F4` is Alt+F4, which
 closes the window. Load a keymap whose F-keys are `ONE_LEVEL` first
 (`xkbcomp` a dump of the server's keymap with `key <FK02> { type=
 "ONE_LEVEL", symbols[Group1]= [ F2 ] };` and so on), or check with `xev`.
+
+### Native session script and login entry
+
+`dist/opusdm-session-native` starts the session on a VT (it is not installed
+yet, packaging is a later task): it sets `PATH`, `XDG_SESSION_TYPE=wayland`
+and `XDG_CURRENT_DESKTOP=OpusDM`, unsets `GDK_BACKEND`, stops KDE's wallet
+daemons, makes the per-user portal config the first time, then runs
+`exec opusdm-compositor --drm --startup "<script> --hub"` with its output in
+`~/.local/state/opusdm/compositor.log` (the previous run's is kept as
+`compositor.log.1`). `OPUSDM_DEBUG=1`, or an empty file
+`~/.config/opusdm/native-debug` (a login manager sets no variables), turns on
+the compositor's debug log.
+
+`--hub` is the startup command, run inside the compositor (so
+`WAYLAND_DISPLAY`, `DISPLAY` and `OPUSDM_COMPOSITOR_SOCKET` are set): it hands
+`WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE` to D-Bus and
+systemd, restarts the portals, then becomes `opusdm-hub`. `DISPLAY` is not
+set when Xwayland is missing: that is logged and the hub starts anyway.
+`dist/opusdm-native.desktop` is the login entry (`Name=OpusDM (native)`,
+`DesktopNames=OpusDM`, `Exec=@PREFIX@/opusdm-session-native`).
