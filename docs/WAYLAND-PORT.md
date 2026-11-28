@@ -357,8 +357,7 @@ closes the window. Load a keymap whose F-keys are `ONE_LEVEL` first
 
 ### Native session script and login entry
 
-`dist/opusdm-session-native` starts the session on a VT (it is not installed
-yet, packaging is a later task): it sets `PATH`, `XDG_SESSION_TYPE=wayland`
+`dist/opusdm-session-native` starts the session on a VT: it sets `PATH`, `XDG_SESSION_TYPE=wayland`
 and `XDG_CURRENT_DESKTOP=OpusDM`, unsets `GDK_BACKEND`, stops KDE's wallet
 daemons, makes the per-user portal config the first time, then runs
 `exec opusdm-compositor --drm --startup "<script> --hub"` with its output in
@@ -374,3 +373,28 @@ systemd, restarts the portals, then becomes `opusdm-hub`. `DISPLAY` is not
 set when Xwayland is missing: that is logged and the hub starts anyway.
 `dist/opusdm-native.desktop` is the login entry (`Name=OpusDM (native)`,
 `DesktopNames=OpusDM`, `Exec=@PREFIX@/opusdm-session-native`).
+
+A log that cannot be prepared (`mkdir -p` of the state folder or the rotation
+of the old log fails) is reported on stderr and the compositor is started
+without the redirect: it never ends in a black screen before the `exec`.
+
+### Building and installing the native session
+
+`scripts/build-release.sh` builds the whole workspace and stages
+`opusdm-compositor` in `dist/bin`, with `dist/opusdm-session-native` and
+`dist/opusdm-native.desktop`.
+
+- Package: `scripts/build-deb.sh` writes two files in `target/deb`:
+  `opusdm_<version>_<arch>.deb` (the desktop, unchanged except that it
+  `Recommends` `opusdm-compositor`; it does not contain the compositor, the
+  native session script or the native entry) and
+  `opusdm-compositor_<version>_<arch>.deb` with
+  `/opt/opusdm/bin/opusdm-compositor`, `/opt/opusdm/opusdm-session-native` and
+  `/usr/share/wayland-sessions/opusdm-native.desktop`. It
+  `Depends: opusdm (= same version)` plus the libraries `dpkg-shlibdeps` finds
+  on the compositor binary only (libinput, libseat, gbm, xkbcommon, ...) and
+  `Recommends: xwayland`. Install both (`sudo apt install ./opusdm_*.deb
+  ./opusdm-compositor_*.deb`) and pick "OpusDM (native)" in the login manager.
+- Without a package: `dist/install.sh` installs the native session script and
+  entry too, but only when `bin/opusdm-compositor` is in its dist (it always is
+  with `build-release.sh`); the other sessions are installed as before.

@@ -5,7 +5,7 @@
 #   bin/      opusdm-hub, opusdm-lister, opusdm-settings, opusdm-dock, opusdm-run,
 #             opusdm-shot, opusdm-terminal, opusdm-player, opusdm-viewer, opusdm-input-config, opusdm-screen, opusdm-apps-editor,
 #             opusdm-network-manager, opusdm-printer-manager, opusdm-bluetooth-manager, opusdm-polkit, opusdm-notify, opusdm-keyring-watch,
-#             opusdm-applets, opusdm-applet-browser
+#             opusdm-applets, opusdm-applet-browser, opusdm-compositor
 #             (the hub finds opusdm-lister next to itself, keep them together)
 #   config/   openbox-rc.xml, picom.conf, labwc-rc.xml, wayfire.ini,
 #             opusdm-portals.conf
@@ -20,7 +20,8 @@
 #   opusdm-wayland.desktop    "OpusDM (<compositor>)" wayland-session entry
 #                             template (prefix and compositor set by install.sh)
 #   opusdm-native.desktop     "OpusDM (native)" wayland-session entry template
-#                             (not installed yet: install.sh does not know it)
+#                             (install.sh installs it, with opusdm-session-native,
+#                             only when bin/opusdm-compositor is present)
 #   install.sh                copies dist to a prefix and registers the
 #                             session(s): install.sh --x11 | --wayland labwc|wayfire [prefix]
 set -eu
@@ -49,6 +50,15 @@ for b in $BINARIES; do
     fi
     cp "$src" "$DIST/bin/$b"
 done
+
+# The native compositor: it ships in its own package (opusdm-compositor), so
+# build-deb.sh keeps it out of the opusdm one
+src="$REPO_ROOT/target/release/opusdm-compositor"
+if [ ! -x "$src" ]; then
+    echo "build-release: missing binary $src" >&2
+    exit 1
+fi
+cp "$src" "$DIST/bin/opusdm-compositor"
 
 # Folder opener behind the opusdm-lister.desktop entry (inode/directory)
 cp "$REPO_ROOT/scripts/opusdm-open-folder" "$DIST/bin/opusdm-open-folder"
@@ -307,13 +317,22 @@ fi
 # compositor.log.1): a login manager shows no terminal.
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opusdm"
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/opusdm"
-mkdir -p "$LOG_DIR"
-[ -f "$LOG_DIR/compositor.log" ] && mv -f "$LOG_DIR/compositor.log" "$LOG_DIR/compositor.log.1"
 if [ -f "$CONFIG_DIR/native-debug" ]; then
     export OPUSDM_DEBUG=1
 fi
 
-exec opusdm-compositor --drm --startup "$HERE/opusdm-session-native --hub" >"$LOG_DIR/compositor.log" 2>&1
+# A log that cannot be prepared must not stop the login (a black screen): say
+# so on stderr and start the compositor without the redirect.
+LOG_OK=1
+mkdir -p "$LOG_DIR" || { echo "opusdm-session-native: cannot create $LOG_DIR, starting without a log file" >&2; LOG_OK=0; }
+if [ "$LOG_OK" -eq 1 ] && [ -f "$LOG_DIR/compositor.log" ]; then
+    mv -f "$LOG_DIR/compositor.log" "$LOG_DIR/compositor.log.1" \
+        || echo "opusdm-session-native: cannot rotate $LOG_DIR/compositor.log, it will be overwritten" >&2
+fi
+if [ "$LOG_OK" -eq 1 ]; then
+    exec opusdm-compositor --drm --startup "$HERE/opusdm-session-native --hub" >"$LOG_DIR/compositor.log" 2>&1
+fi
+exec opusdm-compositor --drm --startup "$HERE/opusdm-session-native --hub"
 SESSION
 chmod +x "$DIST/opusdm-session-native"
 
@@ -421,6 +440,14 @@ if [ -n "$COMPOSITORS" ]; then
         sed -e "s|@PREFIX@|$PREFIX|" -e "s|@COMPOSITOR@|$COMPOSITOR|g" "$HERE/opusdm-wayland.desktop" | $SUDO tee "$ENTRY" >/dev/null
         echo "Session \"OpusDM ($COMPOSITOR)\": $ENTRY"
     done
+fi
+# The native session (own compositor), only when this dist carries it
+if [ -x "$HERE/bin/opusdm-compositor" ] && [ -f "$HERE/opusdm-session-native" ]; then
+    $SUDO install -m 755 "$HERE/opusdm-session-native" "$PREFIX/opusdm-session-native.new"
+    $SUDO mv -f "$PREFIX/opusdm-session-native.new" "$PREFIX/opusdm-session-native"
+    $SUDO mkdir -p /usr/share/wayland-sessions
+    sed "s|@PREFIX@|$PREFIX|" "$HERE/opusdm-native.desktop" | $SUDO tee /usr/share/wayland-sessions/opusdm-native.desktop >/dev/null
+    echo "Session \"OpusDM (native)\": /usr/share/wayland-sessions/opusdm-native.desktop"
 fi
 echo "Folders open in OpusDM by default: opusdm-hub sets opusdm-lister.desktop for inode/directory at every start"
 INSTALL
