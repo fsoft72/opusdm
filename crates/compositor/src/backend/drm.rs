@@ -48,8 +48,9 @@
 //!
 //! Session pause (VT switched away): `State::session_paused` releases what
 //! is held, libinput is suspended, the DRM device paused; input that still
-//! comes is dropped, the screen captures fail and udev connector changes
-//! wait until the resume. Resume: libinput resumed, the DRM device
+//! comes is dropped, the screen captures fail, udev connector changes and
+//! the `screens.json` part of a `reload` wait until the resume, and
+//! `outputs/apply` is refused (`State::apply_layout`). Resume: libinput resumed, the DRM device
 //! activated, the state of every `DrmCompositor` reset, the monitors read
 //! again (a monitor unplugged meanwhile leaves, one plugged comes) and
 //! every output redrawn.
@@ -58,7 +59,7 @@
 //! `DrmCompositor` of a new connector) falls back to the preferred mode of
 //! the connector, reported; when that fails too the output keeps its
 //! previous mode (a new connector stays off), reported. Screen captures are
-//! answered for the primary output only (the others fail, logged).
+//! answered for every output, on the frames of the primary output.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -111,14 +112,14 @@ use smithay::{
 
 use super::capture::{fail_captures, service_captures};
 use super::scene::{cursor_elements, scene_elements, ErrorThrottle, SceneCache, SceneElement, CLEAR_COLOR};
-use opusdm_screen::{Layout, Mode as ScreenMode, Monitor, MonitorConfig, Rotation};
+use opusdm_screen::{Layout, Mode as ScreenMode, Monitor, MonitorConfig};
 
 use super::{announce, axis_frame, housekeeping, import_dmabufs, setup_common, stop_on_quit, LoopData};
 use crate::args::Args;
 use crate::child::GroupTerminator;
 use crate::draw::{paint_buffer_with_alpha, DRAW_SCALE};
 use crate::geometry::Rect;
-use crate::layout::{monitor_from_connector, rate_mode, OutputBackend};
+use crate::layout::{mode_size, monitor_from_connector, rate_mode, startup_config, OutputBackend};
 use crate::state::{State, VtSwitch, LOG_TAG};
 
 /// Period of the frame timer: housekeeping, the quit check, and a new
@@ -491,19 +492,8 @@ fn _new_compositor(
 /// existed: on at its mode, at the origin, primary (the EDID id is the
 /// name until the first `rescan_screens` reads the monitors).
 fn _initial_layout(output: &Output) -> Layout {
-    let size = output.current_mode().map(|m| m.size).unwrap_or_default();
-    let config = MonitorConfig {
-        name: output.name(),
-        edid_id: output.name(),
-        enabled: true,
-        mode: (u32::try_from(size.w).unwrap_or(0), u32::try_from(size.h).unwrap_or(0)),
-        rate: None,
-        pos: (0, 0),
-        rotation: Rotation::Normal,
-        scale: 1.0,
-        primary: true,
-    };
-    Layout { monitors: vec![config] }
+    let mode = output.current_mode().map(mode_size).unwrap_or((0, 0));
+    Layout { monitors: vec![startup_config(&output.name(), &output.name(), mode, (0, 0), true)] }
 }
 
 /// The device path of the primary GPU of `seat` (udev `boot_vga`), else of
@@ -711,10 +701,11 @@ fn _on_drm_event(gpu: &SharedGpu, data: &mut LoopData, event: DrmEvent) {
 /// One frame: while the session is paused only fails the waiting screen
 /// captures; else imports the client dmabufs and renders the output of
 /// `only` (a vblank), or every output that awaits no vblank (`None`). The
-/// primary output's render also answers the screen captures and sends the
+/// primary output's render also answers the screen captures (of every
+/// output: one offscreen render each, `service_captures`) and sends the
 /// frame callbacks (so clients follow the vblanks of one output); with no
 /// `DrmOutput` for the primary output (never expected, logged) every frame
-/// sends them.
+/// does that.
 fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
     if !gpu.active {
         fail_captures(&mut data.state, PAUSED_CAPTURE);
@@ -737,12 +728,10 @@ fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
         };
         if !wanted { continue; }
         _render(out, renderer, &data.state, cursor.as_ref(), &parts, errors);
-        if out.output == primary {
-            service_captures(renderer, &mut data.state, &parts, errors);
-            primary_drawn = true;
-        }
+        primary_drawn |= out.output == primary;
     }
     if primary_drawn || !has_primary {
+        service_captures(renderer, &mut data.state, &parts, errors);
         data.state.send_frames();
         _send_cursor_frame(&data.state);
     }
@@ -892,13 +881,15 @@ struct DrmScreens {
 }
 
 impl OutputBackend for DrmScreens {
-    /// Every connected connector that lists a mode (`_monitor_of`).
-    fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+    /// Every connected connector that lists a mode (`_monitor_of`), its
+    /// state probed again by the kernel when `probe` (slow), else as the
+    /// kernel knows it.
+    fn monitors(&mut self, probe: bool) -> Result<Vec<Monitor>, String> {
         let gpu = _borrow(&self.gpu, "monitors").ok_or("the GPU is not available")?;
         let resources = gpu.device.resource_handles().map_err(|e| format!("resources of the device: {e}"))?;
         let mut monitors = Vec::new();
         for handle in resources.connectors() {
-            let info = match gpu.device.get_connector(*handle, true) {
+            let info = match gpu.device.get_connector(*handle, probe) {
                 Ok(info) => info,
                 Err(e) => {
                     opusdm_ipc::err_log!(LOG_TAG, "drm: connector {handle:?} not read: {e}");

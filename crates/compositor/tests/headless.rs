@@ -3498,6 +3498,18 @@ fn a_bad_layout_returns_errors_and_keeps_an_output_on() {
 }
 
 #[test]
+fn outputs_apply_with_a_gap_between_the_outputs_lays_them_out_left_to_right() {
+    let comp = Compositor::start_outputs(TWO_OUTPUTS);
+    let gap = edited_layout(&comp, "HEADLESS-2", |m| m["pos"] = json!([3000, 0]));
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": gap}));
+    let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(errors[0].as_str().is_some_and(|e| e.contains("do not touch")), "{reply}");
+    assert_eq!(json_rect(&output_entry(&comp, "HEADLESS-2")["rect"]), SECOND, "next to HEADLESS-1, reachable");
+    assert_eq!(layout_config(&comp, "HEADLESS-2")["pos"], json!([1920, 0]));
+}
+
+#[test]
 fn a_malformed_layout_is_refused_and_nothing_changes() {
     let comp = Compositor::start_outputs(TWO_OUTPUTS);
     let reply = ipc_request(&comp, "outputs/apply", json!({"layout": {"monitors": "nope"}}));

@@ -602,12 +602,18 @@ fn reload_reports_a_malformed_screens_json_and_keeps_the_outputs() {
 }
 
 #[test]
-fn outputs_apply_answers_the_errors_of_the_layout() {
+fn outputs_apply_shifts_a_single_output_to_the_origin_and_answers_the_errors_of_the_layout() {
     let comp = Compositor::start();
     let mut layout = ipc_request(&comp, "outputs/list", json!({}))["layout"].clone();
     layout["monitors"][0]["pos"] = json!([100, 50]);
-    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": layout}));
-    assert_eq!(reply["errors"], json!([]), "{reply}");
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": layout.clone()}));
+    assert_eq!(reply["errors"], json!([]), "a positive offset is not a problem: {reply}");
     assert_eq!(ipc_request(&comp, "outputs/list", json!({}))["layout"]["monitors"][0]["pos"], json!([0, 0]), "shifted to the origin");
+    layout["monitors"][0]["mode"] = json!([800, 600]);
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": layout}));
+    let errors = reply["errors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{reply}");
+    assert!(errors[0].as_str().is_some_and(|e| e.contains("HEADLESS-1") && e.contains("800x600")), "{reply}");
+    assert_eq!(ipc_request(&comp, "outputs/list", json!({}))["layout"]["monitors"][0]["mode"], json!([1920, 1080]), "its own mode kept");
     assert!(ipc_request(&comp, "outputs/apply", json!({}))["error"].is_string(), "no layout");
 }

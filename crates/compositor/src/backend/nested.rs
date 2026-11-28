@@ -48,7 +48,7 @@ use smithay::output::Output;
 use super::{announce, axis_frame, housekeeping, import_dmabufs, new_output, setup_common, stop_on_quit, LoopData, REFRESH_MHZ};
 use crate::args::Args;
 use crate::draw::DRAW_SCALE;
-use crate::layout::{monitor_from_connector, OutputBackend};
+use crate::layout::{monitor_from_connector, startup_config, OutputBackend};
 use crate::state::{State, LOG_TAG};
 
 /// Name of the nested output.
@@ -156,8 +156,8 @@ impl NestedScreens {
 }
 
 impl OutputBackend for NestedScreens {
-    /// The host window.
-    fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+    /// The host window (nothing to probe).
+    fn monitors(&mut self, _probe: bool) -> Result<Vec<Monitor>, String> {
         Ok(vec![self.monitor()])
     }
 
@@ -188,19 +188,8 @@ impl OutputBackend for NestedScreens {
 
 /// The layout of the nested output at startup: on, at the origin, primary.
 fn _startup_layout(monitor: &Monitor) -> Layout {
-    let mut config = MonitorConfig::default_for(monitor).unwrap_or(MonitorConfig {
-        name: monitor.name.clone(),
-        edid_id: monitor.edid_id.clone(),
-        enabled: true,
-        mode: (0, 0),
-        rate: None,
-        pos: (0, 0),
-        rotation: Rotation::Normal,
-        scale: 1.0,
-        primary: true,
-    });
-    config.primary = true;
-    Layout { monitors: vec![config] }
+    let mode = monitor.default_size().unwrap_or((0, 0));
+    Layout { monitors: vec![startup_config(&monitor.name, &monitor.edid_id, mode, (0, 0), true)] }
 }
 
 /// Creates the `linux-dmabuf` global (version 4, default feedback on the

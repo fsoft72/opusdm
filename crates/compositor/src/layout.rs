@@ -66,10 +66,18 @@ pub fn rate_mode(mode: &Mode, rate: Option<f64>) -> f64 {
 /// else every monitor on side by side (`modes::extend` of the defaults);
 /// then made usable by `sanitise_layout`. The problems found are returned.
 pub fn choose_layout(monitors: &[Monitor], profiles: Option<&Profiles>) -> (Layout, Vec<String>) {
+    choose_layout_from(monitors, profiles, &Layout::default())
+}
+
+/// `choose_layout` for a set of monitors that changed while `current` was
+/// set (a hot plug): with no saved profile, `modes::extend` of `current`,
+/// so the monitors already on keep their left to right order, their
+/// settings and the primary one, and a new monitor goes on the right.
+pub fn choose_layout_from(monitors: &[Monitor], profiles: Option<&Profiles>, current: &Layout) -> (Layout, Vec<String>) {
     let (usable, mut errors) = _with_modes(monitors);
     let wanted = match profiles.and_then(|p| saved_layout(&usable, p)) {
         Some(layout) => layout,
-        None => match modes::extend(&usable, &Layout::default()) {
+        None => match modes::extend(&usable, current) {
             Ok(layout) => layout,
             Err(e) => {
                 errors.push(format!("the monitors cannot be extended: {e}"));
@@ -119,7 +127,10 @@ pub fn saved_layout(monitors: &[Monitor], profiles: &Profiles) -> Option<Layout>
 /// not list becomes its default one (any rate); the monitors that are on
 /// are moved so they start at 0,0 (an error when a position was negative);
 /// monitors that overlap (other than mirrors: the same position and size)
-/// are laid out left to right; exactly one monitor that is on is primary.
+/// are laid out left to right, and so are monitors that do not all touch
+/// (a gap, for example left by a scale set to 1: the pointer could never
+/// reach the monitors across it); exactly one monitor that is on is
+/// primary.
 pub fn sanitise_layout(layout: Layout, monitors: &[Monitor]) -> (Layout, Vec<String>) {
     let mut errors = Vec::new();
     let mut configs = Vec::new();
@@ -161,6 +172,9 @@ pub fn sanitise_layout(layout: Layout, monitors: &[Monitor]) -> (Layout, Vec<Str
     if let Some((a, b)) = _first_overlap(&layout) {
         errors.push(format!("monitors {a} and {b} overlap: laid out left to right"));
         _left_to_right(&mut layout);
+    } else if !_all_touch(&layout) {
+        errors.push("the monitors that are on do not touch (a gap between them): laid out left to right".to_string());
+        _left_to_right(&mut layout);
     }
     _one_primary(&mut layout);
     (layout, errors)
@@ -198,6 +212,25 @@ fn _first_overlap(layout: &Layout) -> Option<(String, String)> {
     None
 }
 
+/// Whether the monitors on in `layout` form one connected area: each one
+/// touches another one by an edge or a corner (their closed rectangles
+/// meet), directly or through others. Mirrors count as one.
+fn _all_touch(layout: &Layout) -> bool {
+    let mut areas: Vec<(i64, i64, i64, i64)> = layout.enabled().map(_area).collect();
+    areas.sort_unstable();
+    areas.dedup();
+    let Some(first) = areas.pop() else { return true };
+    let mut reached = vec![first];
+    let mut index = 0;
+    while let Some(a) = reached.get(index).copied() {
+        index += 1;
+        let (meet, rest): (Vec<_>, Vec<_>) = areas.into_iter().partition(|b| a.0 <= b.0 + b.2 && b.0 <= a.0 + a.2 && a.1 <= b.1 + b.3 && b.1 <= a.1 + a.3);
+        reached.extend(meet);
+        areas = rest;
+    }
+    areas.is_empty()
+}
+
 /// The monitors on in `layout` side by side from the left in the order of
 /// their positions (left first, then top first), tops at 0; mirrors (the
 /// same area) stay together.
@@ -228,6 +261,19 @@ fn _one_primary(layout: &mut Layout) {
     }
 }
 
+/// The setting of a monitor when a backend starts, before any layout is
+/// set: on at `mode` and `pos` (no rate asked, normal, scale 1), primary
+/// when `primary`. Shared by the DRM, nested and headless backends.
+pub fn startup_config(name: &str, edid_id: &str, mode: (u32, u32), pos: (i32, i32), primary: bool) -> MonitorConfig {
+    MonitorConfig { name: name.to_string(), edid_id: edid_id.to_string(), enabled: true, mode, rate: None, pos, rotation: Rotation::Normal, scale: SCALE_ONE, primary }
+}
+
+/// The size of the output mode `mode` as a layout resolution (0 for a
+/// negative side, never expected).
+pub fn mode_size(mode: OutputMode) -> (u32, u32) {
+    (u32::try_from(mode.size.w).unwrap_or(0), u32::try_from(mode.size.h).unwrap_or(0))
+}
+
 /// The `wl_output` transform of `rotation` (as `wlr-randr` maps them:
 /// left is 90, right is 270).
 pub fn transform_of(rotation: Rotation) -> Transform {
@@ -255,7 +301,10 @@ pub fn read_profiles(path: &Path) -> Result<Option<Profiles>, String> {
 /// windows, globals), the same for every backend.
 pub trait OutputBackend {
     /// The monitors connected now; an error when they cannot be read.
-    fn monitors(&mut self) -> Result<Vec<Monitor>, String>;
+    /// `probe` asks the backend to probe its connectors again (DRM: a
+    /// forced connector probe, slow); without it the state the kernel
+    /// knows is read (a `reload`).
+    fn monitors(&mut self, probe: bool) -> Result<Vec<Monitor>, String>;
 
     /// A new `Output` for the connected monitor `name` (not placed, its mode
     /// set by `enable`).
@@ -281,7 +330,13 @@ pub struct Screens {
     pub layout: Layout,
     /// The backend; `None` in the unit tests of the state.
     pub backend: Option<Box<dyn OutputBackend>>,
+    /// A `reload` came while the DRM session was paused: `screens.json` is
+    /// set at the next `rescan_screens` (the resume).
+    pub reload_pending: bool,
 }
+
+/// Why a layout is not set while the session is paused.
+const PAUSED: &str = "the session is paused (another VT is shown): the outputs are not changed now";
 
 /// The JSON of `monitor` for `outputs/list`.
 fn _monitor_json(monitor: &Monitor) -> Value {
@@ -294,7 +349,7 @@ impl State {
     /// now (`layout`, for outputs the backend already made), and reads the
     /// monitors (an error is logged and the list stays empty).
     pub fn set_output_backend(&mut self, mut backend: Box<dyn OutputBackend>, layout: Layout) {
-        match backend.monitors() {
+        match backend.monitors(true) {
             Ok(monitors) => self.screens.monitors = monitors,
             Err(e) => opusdm_ipc::err_log!(LOG_TAG, "screens: the monitors cannot be read: {e}"),
         }
@@ -313,7 +368,10 @@ impl State {
     /// usable first (`sanitise_layout`); `what` names the caller in the
     /// logs. Returns the problems, each logged; at least one output stays
     /// on whatever the layout asks.
+    /// Refused while the session is paused (nothing is changed, the
+    /// problem is returned and logged).
     pub fn apply_layout(&mut self, layout: Layout, what: &str) -> Vec<String> {
+        if !self.session_active { return _refused(what, PAUSED); }
         let (layout, mut errors) = sanitise_layout(layout, &self.screens.monitors);
         errors.extend(self._set_layout(layout));
         _log_errors(what, &errors);
@@ -325,12 +383,21 @@ impl State {
     /// for them is set (`saved_layout`, sanitised); with no such profile
     /// the layout is kept as it is. A `screens.json` that cannot be read
     /// or parsed is a problem (returned, logged), and the layout is kept.
+    /// The monitors are read without a forced probe (a `reload` comes with
+    /// every save of the desktop settings). While the session is paused
+    /// nothing is done: it is done at the resume (`reload_pending`), a
+    /// problem says so.
     pub fn reload_screens(&mut self) -> Vec<String> {
         if self.screens.backend.is_none() {
             opusdm_ipc::debug_log!(LOG_TAG, "screens: this state has no output backend, screens.json not read");
             return Vec::new();
         }
-        if let Err(e) = self._read_monitors() {
+        if !self.session_active {
+            self.screens.reload_pending = true;
+            return _refused("screens.json", &format!("{PAUSED}; screens.json is set at the resume"));
+        }
+        self.screens.reload_pending = false;
+        if let Err(e) = self._read_monitors(false) {
             _log_errors("screens.json", std::slice::from_ref(&e));
             return vec![e];
         }
@@ -354,23 +421,38 @@ impl State {
     /// connector change, a session resume): they are read again and, when
     /// they differ from the last read (always with `force`), the layout of
     /// `choose_layout` is set: the saved profile, else every monitor side
-    /// by side. Returns the problems, each logged.
+    /// by side (`choose_layout`; a hot plug or a resume keeps the order and
+    /// the primary of the layout set now: `choose_layout_from`). A `reload`
+    /// left for the resume (`reload_pending`) is done when the monitors did
+    /// not change (else the saved profile is set anyway). Refused while the
+    /// session is paused (nothing read). Returns the problems, each logged.
     pub fn rescan_screens(&mut self, force: bool) -> Vec<String> {
+        if !self.session_active { return _refused("screens", PAUSED); }
         let before = self.screens.monitors.clone();
-        if let Err(e) = self._read_monitors() {
+        if let Err(e) = self._read_monitors(true) {
             _log_errors("screens", std::slice::from_ref(&e));
             return vec![e];
         }
         if !force && self.screens.monitors == before {
+            if self.screens.reload_pending {
+                opusdm_ipc::debug_log!(LOG_TAG, "screens: the reload asked while the session was paused is done now");
+                return self.reload_screens();
+            }
             opusdm_ipc::debug_log!(LOG_TAG, "screens: the connected monitors did not change");
             return Vec::new();
         }
+        self.screens.reload_pending = false;
         let mut errors = Vec::new();
         let profiles = read_profiles(&profiles_path()).unwrap_or_else(|e| {
             errors.push(e);
             None
         });
-        let (layout, choose_errors) = choose_layout(&self.screens.monitors, profiles.as_ref());
+        // At startup (`force`) the layout set is only the first connector opened: not kept.
+        let (layout, choose_errors) = if force {
+            choose_layout(&self.screens.monitors, profiles.as_ref())
+        } else {
+            choose_layout_from(&self.screens.monitors, profiles.as_ref(), &self.screens.layout)
+        };
         errors.extend(choose_errors);
         opusdm_ipc::debug_log!(LOG_TAG, "screens: {} monitors connected, setting {layout:?}", self.screens.monitors.len());
         errors.extend(self._set_layout(layout));
@@ -382,7 +464,7 @@ impl State {
     /// window was resized): the monitors are read again and the layout
     /// takes the new mode.
     pub fn screens_follow_output(&mut self, name: &str) {
-        if let Err(e) = self._read_monitors() {
+        if let Err(e) = self._read_monitors(false) {
             opusdm_ipc::err_log!(LOG_TAG, "screens: {e}");
         }
         let Some(mode) = self.outputs.get(name).and_then(Output::current_mode) else {
@@ -393,14 +475,14 @@ impl State {
             opusdm_ipc::err_log!(LOG_TAG, "screens: output {name} is not in the layout, not updated");
             return;
         };
-        config.mode = (u32::try_from(mode.size.w).unwrap_or(0), u32::try_from(mode.size.h).unwrap_or(0));
+        config.mode = mode_size(mode);
     }
 
     /// Reads the connected monitors into `screens.monitors` (kept as they
-    /// were on an error).
-    fn _read_monitors(&mut self) -> Result<(), String> {
+    /// were on an error), with a forced probe when `probe`.
+    fn _read_monitors(&mut self, probe: bool) -> Result<(), String> {
         let backend = self.screens.backend.as_mut().ok_or("this backend cannot list its monitors")?;
-        self.screens.monitors = backend.monitors().map_err(|e| format!("the monitors cannot be read: {e}"))?;
+        self.screens.monitors = backend.monitors(probe).map_err(|e| format!("the monitors cannot be read: {e}"))?;
         Ok(())
     }
 
@@ -422,10 +504,14 @@ impl State {
     /// keeps its previous setting, a new one stays off); (2) the existing
     /// outputs move / change at once (`change_outputs`), the new ones are
     /// added (`add_layout_output`); (3) the primary monitor of the layout
-    /// becomes the primary output; (4) the outputs of monitors that are now
-    /// off or gone leave the state (`remove_output`: their windows go to
-    /// the primary output) and the backend turns them off; the last output
-    /// is never removed. `screens.layout` becomes what was really set.
+    /// becomes the primary output (when it could not be turned on, another
+    /// monitor that is on); (4) the outputs of monitors that are now off
+    /// or gone leave the state (`remove_output`: their windows go to the
+    /// primary output) and the backend turns them off; the last output is
+    /// never removed. A refused mode change keeps the mode the output had
+    /// but takes the new position. When no connected monitor is on in the
+    /// end, "nothing is visible" is a problem. `screens.layout` becomes
+    /// what was really set.
     fn _set_layout_with(&mut self, backend: &mut dyn OutputBackend, mut layout: Layout) -> Vec<String> {
         let mut errors = Vec::new();
         let previous = self.screens.layout.clone();
@@ -439,8 +525,8 @@ impl State {
             };
             let Err(e) = result else { continue };
             errors.push(e);
-            match (self.outputs.get(&config.name), previous.get(&config.name)) {
-                (Some(_), Some(old)) => *config = old.clone(),
+            match (self.outputs.get(&config.name).cloned(), previous.get(&config.name)) {
+                (Some(output), Some(old)) => changes.extend(_kept_mode(&output, config, old)),
                 (Some(_), None) => opusdm_ipc::err_log!(LOG_TAG, "screens: {} is on but not in the previous layout", config.name),
                 (None, _) => config.enabled = false,
             }
@@ -454,9 +540,7 @@ impl State {
                 if let Some(config) = layout.get_mut(&name) { config.enabled = false; }
             }
         }
-        if let Some(primary) = layout.enabled().find(|c| c.primary).map(|c| c.name.clone()) {
-            if let Err(e) = self.set_primary_output(&primary) { errors.push(format!("{primary} cannot be the primary output: {e}")); }
-        }
+        self._set_layout_primary(&mut layout, &mut errors);
         let managed: Vec<String> = previous.monitors.iter().map(|c| c.name.clone()).chain(self.screens.monitors.iter().map(|m| m.name.clone())).collect();
         let off: Vec<String> = self.outputs.iter().map(Output::name).filter(|n| managed.contains(n) && !layout.enabled().any(|c| &c.name == n)).collect();
         for name in off {
@@ -468,10 +552,41 @@ impl State {
                 }
             }
         }
+        self._set_layout_primary(&mut layout, &mut errors);
+        if !self.outputs.iter().any(|o| self.screens.monitors.iter().any(|m| m.name == o.name())) {
+            let left: Vec<String> = self.outputs.iter().map(Output::name).collect();
+            errors.push(format!("nothing is visible: no connected monitor could be turned on, {left:?} kept (Ctrl+Alt+BackSpace ends the session)"));
+        }
         opusdm_ipc::debug_log!(LOG_TAG, "screens: layout set {layout:?}, outputs {:?}, {} problems", self.output_rects(), errors.len());
         self.screens.layout = layout;
         errors
     }
+
+    /// Exactly one monitor on in `layout` is primary (`_one_primary`: the
+    /// one asked, else the first one on, when the one asked could not be
+    /// turned on), and it is the primary output; a refusal goes to
+    /// `errors`. Nothing when no monitor of `layout` is on.
+    fn _set_layout_primary(&mut self, layout: &mut Layout, errors: &mut Vec<String>) {
+        _one_primary(layout);
+        let Some(primary) = layout.enabled().find(|c| c.primary).map(|c| c.name.clone()) else { return };
+        if self.outputs.primary().name() == primary { return; }
+        if let Err(e) = self.set_primary_output(&primary) { errors.push(format!("{primary} cannot be the primary output: {e}")); }
+    }
+}
+
+/// The existing `output` whose new mode in `config` was refused keeps the
+/// mode, rate and rotation of `old` (what it has now) but still goes to
+/// the new position of `config`: the change for that (`None`, logged,
+/// when the output has no mode).
+fn _kept_mode(output: &Output, config: &mut MonitorConfig, old: &MonitorConfig) -> Option<OutputChange> {
+    config.mode = old.mode;
+    config.rate = old.rate;
+    config.rotation = old.rotation;
+    let Some(mode) = output.current_mode() else {
+        opusdm_ipc::err_log!(LOG_TAG, "screens: {} has no mode, it is not moved", config.name);
+        return None;
+    };
+    Some(OutputChange { output: output.clone(), mode, transform: transform_of(config.rotation), loc: config.pos })
 }
 
 /// The change of the existing `output` to `config` (its mode set by the
@@ -511,7 +626,7 @@ fn _enable(backend: &mut dyn OutputBackend, output: &Output, config: &mut Monito
     if let Some(note) = note {
         errors.push(format!("{}: {note}", config.name));
     }
-    config.mode = (u32::try_from(mode.size.w).unwrap_or(0), u32::try_from(mode.size.h).unwrap_or(0));
+    config.mode = mode_size(mode);
     Ok(mode)
 }
 
@@ -523,6 +638,14 @@ fn _keep_on(layout: &mut Layout, previous: &Layout, name: &str) {
         Some(old) => *config = old.clone(),
         None => config.enabled = true,
     }
+}
+
+/// The problem `why` of a layout refused for `what`, logged, as the
+/// problems returned.
+fn _refused(what: &str, why: &str) -> Vec<String> {
+    let errors = vec![why.to_string()];
+    _log_errors(what, &errors);
+    errors
 }
 
 /// Logs every problem of `errors`, prefixed with `what`.
@@ -642,15 +765,191 @@ mod tests {
     }
 
     #[test]
-    fn a_scale_other_than_one_is_treated_as_one() {
+    fn a_scale_other_than_one_is_treated_as_one_and_the_gap_it_leaves_is_closed() {
         let mut scaled = owner_layout();
         scaled.monitors[1].scale = 2.0;
         scaled.monitors[0].pos = (5120, 0);
         let (layout, errors) = choose_layout(&two_monitors(), Some(&saved(scaled)));
-        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors[0].contains("HDMI-1") && errors[0].contains("scale"), "{errors:?}");
+        assert!(errors[1].contains("do not touch") && errors[1].contains("left to right"), "{errors:?}");
         assert_eq!(get(&layout, "HDMI-1").scale, 1.0);
-        assert_eq!(get(&layout, "eDP-1").pos, (5120, 0));
+        assert_eq!(get(&layout, "HDMI-1").pos, (0, 0));
+        assert_eq!(get(&layout, "eDP-1").pos, (2560, 0), "next to HDMI-1, reachable");
+    }
+
+    #[test]
+    fn monitors_that_do_not_touch_are_laid_out_left_to_right() {
+        let mut gap = owner_layout();
+        gap.monitors[0].pos = (3000, 0);
+        let (layout, errors) = choose_layout(&two_monitors(), Some(&saved(gap)));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("do not touch"), "{errors:?}");
+        assert_eq!(get(&layout, "HDMI-1").pos, (0, 0));
+        assert_eq!(get(&layout, "eDP-1").pos, (2560, 0));
+    }
+
+    #[test]
+    fn monitors_that_touch_by_an_edge_or_a_corner_keep_their_positions() {
+        let mut below = owner_layout();
+        below.monitors[0].pos = (1000, 1440);
+        let (layout, errors) = choose_layout(&two_monitors(), Some(&saved(below.clone())));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(layout, below);
+        let mut corner = owner_layout();
+        corner.monitors[0].pos = (2560, 1440);
+        let (layout, errors) = choose_layout(&two_monitors(), Some(&saved(corner.clone())));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(layout, corner);
+    }
+
+    #[test]
+    fn a_hot_plug_with_no_profile_keeps_the_order_and_the_primary_of_the_current_layout() {
+        let monitors = two_monitors();
+        let reversed = vec![monitors[1].clone(), monitors[0].clone()];
+        let current = Layout { monitors: vec![config("eDP-1", "aaaa", (2560, 1600), (0, 0), true)] };
+        let (layout, errors) = choose_layout_from(&reversed, None, &current);
+        assert_eq!(errors, Vec::<String>::new());
+        let edp = get(&layout, "eDP-1");
+        let hdmi = get(&layout, "HDMI-1");
+        assert_eq!((edp.pos, edp.primary), ((0, 0), true), "eDP-1 does not move and stays primary");
+        assert_eq!((hdmi.pos, hdmi.primary, hdmi.enabled), ((2560, 0), false, true), "the new monitor goes on the right");
+    }
+
+    #[test]
+    fn an_unplug_with_no_profile_moves_the_rest_to_the_origin_and_keeps_the_primary() {
+        let monitors = two_monitors();
+        let current = Layout { monitors: vec![config("HDMI-1", "bbbb", (2560, 1440), (0, 0), false), config("eDP-1", "aaaa", (2560, 1600), (2560, 0), true)] };
+        let (layout, errors) = choose_layout_from(&monitors[..1], None, &current);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(layout.monitors.len(), 1, "{layout:?}");
+        let edp = get(&layout, "eDP-1");
+        assert_eq!((edp.pos, edp.primary, edp.enabled), ((0, 0), true, true));
+    }
+
+    /// What the fake backend was asked, shared with the test.
+    type Calls = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// An `OutputBackend` with fixed monitors that refuses to turn on the
+    /// monitors of `failing` and records every call.
+    struct FakeOutputs {
+        monitors: Vec<Monitor>,
+        failing: Vec<String>,
+        calls: Calls,
+    }
+
+    impl OutputBackend for FakeOutputs {
+        fn monitors(&mut self, probe: bool) -> Result<Vec<Monitor>, String> {
+            self.calls.borrow_mut().push(format!("monitors {probe}"));
+            Ok(self.monitors.clone())
+        }
+
+        fn new_output(&mut self, name: &str) -> Result<Output, String> {
+            self.calls.borrow_mut().push(format!("new {name}"));
+            Ok(test_output(name, (1, 1)))
+        }
+
+        fn enable(&mut self, _output: &Output, config: &mut MonitorConfig) -> Result<(OutputMode, Option<String>), String> {
+            self.calls.borrow_mut().push(format!("enable {}", config.name));
+            if self.failing.contains(&config.name) { return Err("refused".to_string()); }
+            let size = (i32::try_from(config.mode.0).unwrap(), i32::try_from(config.mode.1).unwrap());
+            Ok((OutputMode { size: size.into(), refresh: 60_000 }, None))
+        }
+
+        fn disable(&mut self, name: &str) {
+            self.calls.borrow_mut().push(format!("disable {name}"));
+        }
+    }
+
+    /// An output named `name` at `size`, at the origin.
+    fn test_output(name: &str, size: (i32, i32)) -> Output {
+        let props = smithay::output::PhysicalProperties { size: (0, 0).into(), subpixel: smithay::output::Subpixel::Unknown, make: "t".into(), model: "t".into() };
+        let output = Output::new(name.into(), props);
+        output.change_current_state(Some(OutputMode { size: size.into(), refresh: 60_000 }), None, None, Some((0, 0).into()));
+        output
+    }
+
+    /// The monitors `A` (1920x1080 or 1280x720), `B` (1280x1024) and `C` (1024x768).
+    fn abc() -> Vec<Monitor> {
+        vec![
+            monitor_from_connector("A", None, &[(1920, 1080, 60.0), (1280, 720, 60.0)], Some((1920, 1080))),
+            monitor_from_connector("B", None, &[(1280, 1024, 60.0)], Some((1280, 1024))),
+            monitor_from_connector("C", None, &[(1024, 768, 60.0)], Some((1024, 768))),
+        ]
+    }
+
+    /// A state with the output `A` (1920x1080, primary) and a fake backend
+    /// with `monitors`, refusing `failing`; its calls.
+    fn state_with(monitors: Vec<Monitor>, failing: &[&str]) -> (smithay::reexports::wayland_server::Display<State>, State, Calls) {
+        let display = smithay::reexports::wayland_server::Display::<State>::new().expect("display");
+        let mut state = State::new(&display.handle(), test_output("A", (1920, 1080)), 1);
+        let calls = Calls::default();
+        let backend = FakeOutputs { monitors, failing: failing.iter().map(|s| s.to_string()).collect(), calls: calls.clone() };
+        state.set_output_backend(Box::new(backend), Layout { monitors: vec![config("A", "A", (1920, 1080), (0, 0), true)] });
+        (display, state, calls)
+    }
+
+    #[test]
+    fn a_refused_mode_change_keeps_the_old_mode_but_takes_the_new_position() {
+        let (_display, mut state, _) = state_with(abc(), &["A"]);
+        let mut off = config("C", "C", (1024, 768), (0, 0), false);
+        off.enabled = false;
+        let layout = Layout { monitors: vec![config("A", "A", (1280, 720), (1280, 0), false), config("B", "B", (1280, 1024), (0, 0), true), off] };
+        let errors = state.apply_layout(layout, "test");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("refused"), "{errors:?}");
+        let a = state.outputs.get("A").cloned().expect("A stays");
+        let rect = state.output_rect(&a);
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (1280, 0, 1920, 1080), "old mode, new place");
+        let config_a = get(&state.screens.layout, "A");
+        assert_eq!((config_a.mode, config_a.pos), ((1920, 1080), (1280, 0)));
+    }
+
+    #[test]
+    fn a_primary_that_cannot_be_turned_on_leaves_another_output_primary() {
+        let (_display, mut state, _) = state_with(abc(), &["C"]);
+        let layout = Layout {
+            monitors: vec![config("A", "A", (1920, 1080), (0, 0), false), config("B", "B", (1280, 1024), (1920, 0), false), config("C", "C", (1024, 768), (3200, 0), true)],
+        };
+        let errors = state.apply_layout(layout, "test");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let primaries: Vec<&MonitorConfig> = state.screens.layout.enabled().filter(|c| c.primary).collect();
+        assert_eq!(primaries.len(), 1, "{:?}", state.screens.layout);
+        assert_eq!(primaries[0].name, state.outputs.primary().name());
+        assert!(!get(&state.screens.layout, "C").enabled);
+    }
+
+    #[test]
+    fn an_unplugged_last_output_with_nothing_else_on_says_nothing_is_visible() {
+        let monitors = abc();
+        let (_display, mut state, _) = state_with(vec![monitors[1].clone()], &["B"]);
+        let errors = state.apply_layout(Layout { monitors: vec![config("B", "B", (1280, 1024), (0, 0), true)] }, "test");
+        assert!(errors.iter().any(|e| e.contains("nothing is visible")), "{errors:?}");
+        assert!(state.outputs.get("A").is_some(), "the last output is kept");
+    }
+
+    #[test]
+    fn a_layout_is_refused_while_the_session_is_paused_and_a_reload_waits_for_the_resume() {
+        let (_display, mut state, calls) = state_with(abc(), &[]);
+        calls.borrow_mut().clear();
+        state.session_active = false;
+        let errors = state.apply_layout(Layout { monitors: vec![config("A", "A", (1920, 1080), (0, 0), true)] }, "test");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("paused"), "{errors:?}");
+        let errors = state.reload_screens();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("paused") && errors[0].contains("resume"), "{errors:?}");
+        assert!(state.screens.reload_pending);
+        assert!(state.rescan_screens(false).iter().any(|e| e.contains("paused")));
+        assert_eq!(*calls.borrow(), Vec::<String>::new(), "the backend is not touched while paused");
+    }
+
+    #[test]
+    fn a_reload_reads_the_monitors_without_a_forced_probe() {
+        let (_display, mut state, calls) = state_with(abc(), &[]);
+        calls.borrow_mut().clear();
+        let _ = state.reload_screens();
+        assert_eq!(calls.borrow().first().map(String::as_str), Some("monitors false"), "{:?}", calls.borrow());
     }
 
     #[test]

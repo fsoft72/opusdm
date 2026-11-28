@@ -16,13 +16,13 @@ use smithay::reexports::calloop::{
     LoopSignal,
 };
 
-use opusdm_screen::{Layout, Monitor, MonitorConfig, Rotation};
+use opusdm_screen::{Layout, Monitor, MonitorConfig};
 use smithay::output::{Mode as OutputMode, Output};
 
 use super::{announce, housekeeping, new_output, setup_common, stop_on_quit, LoopData, REFRESH_MHZ};
 use crate::args::{Args, OutputSpec};
 use crate::geometry::Rect;
-use crate::layout::{monitor_from_connector, OutputBackend};
+use crate::layout::{monitor_from_connector, startup_config, OutputBackend};
 use crate::state::{State, LOG_TAG};
 
 /// Prefix of the names of the headless outputs (`HEADLESS-1`, ...).
@@ -78,17 +78,7 @@ fn _monitors_and_layout(specs: &[OutputSpec]) -> (Vec<Monitor>, Layout) {
         let name = format!("{OUTPUT_PREFIX}{}", index + 1);
         let size = (u32::try_from(spec.size.0).unwrap_or(0), u32::try_from(spec.size.1).unwrap_or(0));
         let monitor = monitor_from_connector(&name, None, &[(size.0, size.1, f64::from(REFRESH_MHZ) / 1000.0)], Some(size));
-        layout.monitors.push(MonitorConfig {
-            name: name.clone(),
-            edid_id: monitor.edid_id.clone(),
-            enabled: true,
-            mode: size,
-            rate: None,
-            pos: spec.position,
-            rotation: Rotation::Normal,
-            scale: 1.0,
-            primary: index == 0,
-        });
+        layout.monitors.push(startup_config(&name, &monitor.edid_id, size, spec.position, index == 0));
         monitors.push(monitor);
     }
     (monitors, layout)
@@ -104,8 +94,8 @@ struct HeadlessScreens {
 }
 
 impl OutputBackend for HeadlessScreens {
-    /// The monitors of `--outputs`.
-    fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+    /// The monitors of `--outputs` (nothing to probe).
+    fn monitors(&mut self, _probe: bool) -> Result<Vec<Monitor>, String> {
         Ok(self.monitors.clone())
     }
 
