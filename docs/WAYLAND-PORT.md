@@ -372,8 +372,8 @@ the compositor's debug log.
 `--hub` is the startup command, run inside the compositor (so
 `WAYLAND_DISPLAY`, `DISPLAY` and `OPUSDM_COMPOSITOR_SOCKET` are set): it hands
 `WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE OPUSDM_COMPOSITOR_SOCKET`
-to D-Bus and systemd, restarts the portals (`xdg-desktop-portal-gtk`,
-`xdg-desktop-portal-wlr`, `xdg-desktop-portal`; a unit that is not installed
+to D-Bus and systemd, restarts the portals (`xdg-desktop-portal-gtk` and
+`xdg-desktop-portal` in one call, `xdg-desktop-portal-wlr` in its own; a failure
 is only logged), then becomes `opusdm-hub`. `DISPLAY` is not
 set when Xwayland is missing: that is logged and the hub starts anyway.
 `dist/opusdm-native.desktop` is the login entry (`Name=OpusDM (native)`,
@@ -407,7 +407,9 @@ without the redirect: it never ends in a black screen before the `exec`.
 ### Screen sharing in the native session (portal-wlr)
 
 Only the native session shares the screen. `XDG_CURRENT_DESKTOP` is
-`OpusDMNative:OpusDM`: `xdg-desktop-portal` tries the names in order, so it
+`OpusDMNative:OpusDM`: `xdg-desktop-portal` tries the names in order (checked with 1.21.1: with both
+files in `~/.config/xdg-desktop-portal/` it logs `Using portal configuration
+file '.../opusdmnative-portals.conf' for desktop 'opusdmnative'`), so it
 finds `~/.config/xdg-desktop-portal/opusdmnative-portals.conf` (the content of
 `opusdm-portals.conf` plus `org.freedesktop.impl.portal.ScreenCast=wlr`) before
 `opusdm-portals.conf`, and `xdg-desktop-portal-wlr` reads
@@ -432,6 +434,11 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   in `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`, the portals file in
   `/opt/opusdm/config/`, and `Recommends: xdg-desktop-portal-wlr`. The `opusdm`
   package only gains `opusdm-share-chooser`.
+- `opusdmnative-portals.conf` is a full copy of `opusdm-portals.conf` plus the
+  ScreenCast line: later edits of the user's `opusdm-portals.conf` are not
+  mirrored. `install.sh` and the `opusdm-compositor` .deb both write
+  `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`: mixing them can give a
+  conffile prompt, and `install.sh` overwrites local edits.
 - `XDPW_PERSIST_MODE` is never set by OpusDM.
 - portal-wlr 0.8.4 needs the compositor's `zwp_linux_dmabuf_v1` global
   (`wlr-screencopy` is only used together with it). The nested backend offers it

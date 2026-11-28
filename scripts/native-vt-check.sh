@@ -175,6 +175,7 @@ if [ "$SESSION_MODE" = 1 ]; then
     [ -x "$SESSION_BIN" ] || _fail "native-vt-check: $SESSION_BIN missing: run scripts/build-release.sh first"
     [ -d "$DIST_DIR/bin" ] || _fail "native-vt-check: $DIST_DIR/bin missing: run scripts/build-release.sh first"
     [ -f "$DIST_DIR/config/opusdm-portals.conf" ] || _fail "native-vt-check: $DIST_DIR/config/opusdm-portals.conf missing: run scripts/build-release.sh first"
+    [ -f "$DIST_DIR/config/opusdmnative-portals.conf" ] || _fail "native-vt-check: $DIST_DIR/config/opusdmnative-portals.conf missing: run scripts/build-release.sh first"
     [ -x "$DIST_DIR/bin/opusdm-hub" ] || _fail "native-vt-check: $DIST_DIR/bin/opusdm-hub missing: run scripts/build-release.sh first"
     if [ -x "$DIST_DIR/bin/opusdm-hub" ] && [ "$DIST_DIR/bin/opusdm-hub" -ot "$HUB_BIN" ]; then
         _fail "native-vt-check: $DIST_DIR/bin/opusdm-hub is older than $HUB_BIN: dist/ is stale, run scripts/build-release.sh first"

@@ -291,8 +291,11 @@ if [ "${1:-}" = "--hub" ]; then
     [ -n "${DISPLAY:-}" ] || echo "opusdm-session-native: DISPLAY is not set (no XWayland): X11 apps will not start" >&2
     dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE OPUSDM_COMPOSITOR_SOCKET \
         || echo "opusdm-session-native: cannot update the D-Bus activation environment" >&2
-    systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal-wlr.service xdg-desktop-portal.service \
+    systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service \
         || echo "opusdm-session-native: cannot restart the portals" >&2
+    # Its own call: a wlr unit that is not installed must never stop the restart above
+    systemctl --user try-restart xdg-desktop-portal-wlr.service \
+        || echo "opusdm-session-native: cannot restart xdg-desktop-portal-wlr (screen sharing needs it)" >&2
     exec "$HERE/bin/opusdm-hub"
 fi
 
@@ -320,8 +323,10 @@ unset GDK_BACKEND
 # the first time and then left to the user. opusdm-portals.conf is not touched.
 PORTALS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/opusdmnative-portals.conf"
 if [ ! -f "$PORTALS_CONF" ]; then
-    mkdir -p "$(dirname "$PORTALS_CONF")"
-    cp "$HERE/config/opusdmnative-portals.conf" "$PORTALS_CONF"
+    # A failed copy must not stop the login: say so (stderr, which the session
+    # log of the login manager keeps) and go on, without screen sharing.
+    { mkdir -p "$(dirname "$PORTALS_CONF")" && cp "$HERE/config/opusdmnative-portals.conf" "$PORTALS_CONF"; } \
+        || echo "opusdm-session-native: cannot copy opusdmnative-portals.conf to $PORTALS_CONF: screen sharing will not work" >&2
 fi
 
 # The compositor's output goes to its own log (the previous run's is kept as
@@ -468,8 +473,10 @@ if [ -x "$HERE/bin/opusdm-compositor" ] && [ -f "$HERE/opusdm-session-native" ];
     echo "Session \"OpusDM (native)\": /usr/share/wayland-sessions/opusdm-native.desktop"
     # portal-wlr settings for the native session (screen sharing), named after
     # XDG_CURRENT_DESKTOP
-    $SUDO mkdir -p /etc/xdg/xdg-desktop-portal-wlr
-    sed "s|@PREFIX@|$PREFIX|" "$HERE/config/xdg-desktop-portal-wlr-opusdm.conf" | $SUDO tee /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative >/dev/null
+    # Not fatal (the rest is installed), but said: without it screen sharing has no chooser
+    { $SUDO mkdir -p /etc/xdg/xdg-desktop-portal-wlr \
+        && sed "s|@PREFIX@|$PREFIX|" "$HERE/config/xdg-desktop-portal-wlr-opusdm.conf" | $SUDO tee /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative >/dev/null; } \
+        || echo "install: warning: cannot write /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative: screen sharing will not work" >&2
     command -v xdg-desktop-portal-wlr >/dev/null 2>&1 || [ -x /usr/libexec/xdg-desktop-portal-wlr ] || echo "install: warning: xdg-desktop-portal-wlr is not installed, screen sharing in the native session needs it (package: xdg-desktop-portal-wlr)" >&2
 fi
 echo "Folders open in OpusDM by default: opusdm-hub sets opusdm-lister.desktop for inode/directory at every start"
