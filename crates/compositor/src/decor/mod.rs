@@ -20,7 +20,7 @@ pub mod theme;
 use smithay::{
     delegate_xdg_decoration,
     reexports::{
-        wayland_protocols::xdg::{decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel},
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
         wayland_server::{protocol::wl_surface::WlSurface, Resource},
     },
     wayland::{
@@ -32,6 +32,7 @@ use smithay::{
 use crate::geometry::Rect;
 use crate::state::{State, LOG_TAG};
 use crate::wm::WindowId;
+use crate::xwayland::{window_activated, window_wl};
 use geometry::{client_rect, frame_rect, insets, Insets};
 use render::TitleState;
 
@@ -84,19 +85,26 @@ impl State {
         self.space.elements().filter_map(|window| self._decor_view(window)).collect()
     }
 
-    /// The frame of `window` (see `decor_views`); `None` without one.
+    /// The frame of `window` (see `decor_views`); `None` without one. An
+    /// X11 window shows its X title and is active with
+    /// `_NET_WM_STATE_FOCUSED`.
     fn _decor_view(&self, window: &smithay::desktop::Window) -> Option<DecorView> {
-        let wl = window.toplevel()?.wl_surface();
+        let wl = window_wl(window)?;
+        let wl = &wl;
         let info = self.windows.get(wl)?;
         let insets = self.insets_of(wl);
         if insets == Insets::default() { return None; }
         let loc = self.space.element_location(window)?;
         let size = window.geometry().size;
         let frame = frame_rect(Rect { x: loc.x, y: loc.y, w: size.w, h: size.h }, insets);
-        let active = window.toplevel().is_some_and(|t| t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Activated)));
+        let active = window_activated(window);
         let hovered = self.frame_pointer.hovered.filter(|(id, _)| *id == info.id).map(|(_, b)| b);
         let pressed = self.frame_pointer.pressed.filter(|(id, _)| *id == info.id).map(|(_, b)| b).filter(|b| hovered == Some(*b));
-        let title = TitleState { title: _title_of(wl), active, width: frame.w, hovered, pressed };
+        let text = match window.x11_surface() {
+            Some(x11) => x11.title(),
+            None => _title_of(wl),
+        };
+        let title = TitleState { title: text, active, width: frame.w, hovered, pressed };
         let alpha = f32::from(self.effective_opacity(info)) / 100.0;
         Some(DecorView { id: info.id, frame, insets, title, alpha })
     }

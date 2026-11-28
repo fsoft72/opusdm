@@ -73,12 +73,13 @@ pub struct Common {
     pub socket_name: String,
 }
 
-/// Runs the selected backend until it quits.
-pub fn run(args: &Args) -> Result<(), String> {
+/// Runs the selected backend until it quits; `xwayland` false
+/// (`--no-xwayland`) keeps XWayland from starting.
+pub fn run(args: &Args, xwayland: bool) -> Result<(), String> {
     match args.backend {
-        BackendKind::Headless => headless::run(args),
-        BackendKind::Nested => nested::run(args),
-        BackendKind::Drm => drm::run(args),
+        BackendKind::Headless => headless::run(args, xwayland),
+        BackendKind::Nested => nested::run(args, xwayland),
+        BackendKind::Drm => drm::run(args, xwayland),
     }
 }
 
@@ -86,8 +87,10 @@ pub fn run(args: &Args) -> Result<(), String> {
 /// `output` and the desktop count of `DesktopSettings.virtual_screens`,
 /// the window manager settings of `desktop.json`, the built-in bindings of
 /// `compositor.json`, the SIGTERM / SIGINT flag, keyboard and pointer, the Wayland socket
-/// with its client sources and the private IPC socket next to it.
-fn setup_common(output: Output) -> Result<Common, String> {
+/// with its client sources, the private IPC socket next to it and, with
+/// `xwayland`, the XWayland server (`xwayland::start`: a failure is logged
+/// and the compositor goes on without X11).
+fn setup_common(output: Output, xwayland: bool) -> Result<Common, String> {
     let event_loop: EventLoop<'static, LoopData> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let mut display: Display<State> = Display::new().map_err(|e| format!("wayland display: {e}"))?;
     let settings = opusdm_ipc::settings::load_desktop_settings(LOG_TAG);
@@ -102,6 +105,11 @@ fn setup_common(output: Output) -> Result<Common, String> {
     let socket_name = init_wayland(&event_loop, &mut display)?;
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("ipc: XDG_RUNTIME_DIR is not set")?;
     state.ipc = IpcServer::bind(event_loop.handle(), &socket_path(std::path::Path::new(&runtime_dir), &socket_name))?;
+    if xwayland {
+        crate::xwayland::start(&event_loop.handle(), &mut state);
+    } else {
+        opusdm_ipc::debug_log!(LOG_TAG, "xwayland: not started (--no-xwayland)");
+    }
     Ok(Common { event_loop, display, state, socket_name })
 }
 
@@ -257,11 +265,13 @@ fn init_wayland(event_loop: &EventLoop<'static, LoopData>, display: &mut Display
 }
 
 /// Starts the `--startup` command, if any, on the socket `socket_name`
-/// with the IPC socket `ipc_socket` (`own_group`: see `spawn_startup`); a
-/// failed start is logged and the compositor goes on without it.
+/// with the IPC socket `ipc_socket` and the `DISPLAY` of the XWayland
+/// started (none when it is not running) (`own_group`: see
+/// `spawn_startup`); a failed start is logged and the compositor goes on
+/// without it.
 fn start_startup(state: &mut State, args: &Args, socket_name: &str, ipc_socket: &str, own_group: bool) {
     let Some(command) = args.startup.as_deref() else { return };
-    match spawn_startup(command, socket_name, ipc_socket, own_group) {
+    match spawn_startup(command, socket_name, ipc_socket, state.xwayland.display(), own_group) {
         Ok(child) => state.startup = Some(child),
         Err(e) => opusdm_ipc::err_log!(LOG_TAG, "startup command '{command}' failed to start: {e}"),
     }

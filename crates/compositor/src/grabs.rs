@@ -22,12 +22,12 @@ use smithay::{
         wayland_server::{protocol::wl_surface::WlSurface, Resource},
     },
     utils::{IsAlive, Logical, Point, Serial},
-    wayland::shell::xdg::ToplevelSurface,
 };
 
 use crate::decor::geometry::frame_rect;
 use crate::geometry::{resize_rect, Edges, Rect, MIN_WINDOW_SIZE};
 use crate::state::{State, LOG_TAG};
+use crate::xwayland::{configure_x11, is_override_redirect, window_wl};
 
 /// Where a window is in an interactive resize; kept in `WindowInfo` so the
 /// commits of the client can move the window when it is resized by its top
@@ -331,8 +331,9 @@ impl PointerGrab<State> for MoveGrab {
 impl PointerGrab<State> for ResizeGrab {
     /// Computes the new geometry from the pointer delta (never under
     /// `MIN_WINDOW_SIZE`) and sends its size with the `Resizing` state; the
-    /// commits place the window (`handle_commit`). A dead or unmapped window
-    /// ends the grab.
+    /// commits place the window (`handle_commit`). An X11 window is
+    /// configured to the new geometry and placed at once (X has no
+    /// configure ack). A dead or unmapped window ends the grab.
     fn motion(
         &mut self,
         data: &mut State,
@@ -341,6 +342,21 @@ impl PointerGrab<State> for ResizeGrab {
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
+        if let Some(x11) = self.window.x11_surface().cloned() {
+            if !self.window.alive() || data.space.element_location(&self.window).is_none() {
+                opusdm_ipc::debug_log!(LOG_TAG, "resize grab: the X11 window is gone or not mapped, grab ended");
+                handle.unset_grab(self, data, event.serial, event.time, true);
+                return;
+            }
+            let delta = (event.location - self.start_data.location).to_i32_round();
+            let r = resize_rect(self.initial, self.edges, delta.x, delta.y, MIN_WINDOW_SIZE);
+            self.last_size = (r.w, r.h);
+            configure_x11(&x11, r);
+            if data.space.element_location(&self.window).map(|p| (p.x, p.y)) != Some((r.x, r.y)) {
+                data.move_window(&self.window, (r.x, r.y));
+            }
+            return;
+        }
         let Some(toplevel) = self.window.toplevel().filter(|t| t.alive()).cloned() else {
             opusdm_ipc::debug_log!(LOG_TAG, "resize grab: the window is gone, grab ended");
             handle.unset_grab(self, data, event.serial, event.time, true);
@@ -441,6 +457,11 @@ impl PointerGrab<State> for ResizeGrab {
     /// pending `Resizing` state (its next initial configure carries it) and
     /// its track goes back to `Idle`.
     fn unset(&mut self, data: &mut State) {
+        if self.window.is_x11() {
+            // Every motion configured the X11 window already: no final configure.
+            opusdm_ipc::debug_log!(LOG_TAG, "resize grab of an X11 window ended at {:?}", self.last_size);
+            return;
+        }
         let Some(toplevel) = self.window.toplevel().filter(|t| t.alive()).cloned() else {
             opusdm_ipc::debug_log!(LOG_TAG, "resize grab ended: the window is gone");
             return;
@@ -478,22 +499,26 @@ impl State {
     /// Starts a `MoveGrab` of the mapped `window`. Nothing changes until the
     /// pointer is dragged past `MOVE_DRAG_THRESHOLD` (`MoveGrab::motion`).
     /// Refused with a log when the seat has no pointer or the window is not
-    /// a mapped toplevel.
+    /// a mapped toplevel (xdg, or an X11 window that is not override-redirect).
     pub fn start_move_grab(&mut self, window: Window, start_data: GrabStartData<State>, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else {
             opusdm_ipc::err_log!(LOG_TAG, "move grab refused: the seat has no pointer");
             return;
         };
-        let Some(toplevel) = window.toplevel().cloned() else {
+        if is_override_redirect(&window) {
+            opusdm_ipc::debug_log!(LOG_TAG, "move grab refused: an override-redirect X11 window is not moved");
+            return;
+        }
+        let Some(wl) = window_wl(&window) else {
             opusdm_ipc::err_log!(LOG_TAG, "move grab refused: the window has no toplevel");
             return;
         };
         let Some(loc) = self.space.element_location(&window) else {
-            opusdm_ipc::err_log!(LOG_TAG, "move grab refused: toplevel {} is not mapped", toplevel.wl_surface().id());
+            opusdm_ipc::err_log!(LOG_TAG, "move grab refused: toplevel {} is not mapped", wl.id());
             return;
         };
         let geo = window.geometry().size;
-        opusdm_ipc::debug_log!(LOG_TAG, "move grab of {} from {},{}", toplevel.wl_surface().id(), loc.x, loc.y);
+        opusdm_ipc::debug_log!(LOG_TAG, "move grab of {} from {},{}", wl.id(), loc.x, loc.y);
         let grab = MoveGrab { start_data, window, initial_loc: loc, size: (geo.w, geo.h), dragging: false };
         pointer.set_grab(self, grab, serial, Focus::Clear);
     }
@@ -507,11 +532,11 @@ impl State {
     /// normal state or was restored to no stored size (the client decides),
     /// or is not a mapped toplevel in the table (logged).
     pub fn restore_for_drag(&mut self, window: &Window, press: Point<f64, Logical>) -> Option<(Point<i32, Logical>, (i32, i32))> {
-        let Some(toplevel) = window.toplevel().cloned() else {
+        let Some(wl) = window_wl(window) else {
             opusdm_ipc::err_log!(LOG_TAG, "move drag: the window has no toplevel, not restored");
             return None;
         };
-        let wl = toplevel.wl_surface();
+        let wl = &wl;
         let Some(info) = self.windows.get(wl) else {
             opusdm_ipc::err_log!(LOG_TAG, "move drag: toplevel {} has no window entry, not restored", wl.id());
             return None;
@@ -525,7 +550,7 @@ impl State {
         let geo = window.geometry().size;
         // The frame now (a fullscreen window has none), then the insets of the normal state.
         let current = self.frame_rect_of(wl, Rect { x: loc.x, y: loc.y, w: geo.w, h: geo.h });
-        self._leave_fill(&toplevel, restore);
+        self._leave_fill(window, restore);
         let restored = restore?;
         let insets = self.insets_of(wl);
         let restored_frame = frame_rect(Rect { x: 0, y: 0, w: restored.0, h: restored.1 }, insets);
@@ -551,11 +576,14 @@ impl State {
             opusdm_ipc::err_log!(LOG_TAG, "resize grab refused: the seat has no pointer");
             return;
         };
-        let Some(toplevel) = window.toplevel().cloned() else {
+        if is_override_redirect(&window) {
+            opusdm_ipc::debug_log!(LOG_TAG, "resize grab refused: an override-redirect X11 window is not resized");
+            return;
+        }
+        let Some(wl) = window_wl(&window) else {
             opusdm_ipc::err_log!(LOG_TAG, "resize grab refused: the window has no toplevel");
             return;
         };
-        let wl = toplevel.wl_surface().clone();
         let Some(loc) = self.space.element_location(&window) else {
             opusdm_ipc::err_log!(LOG_TAG, "resize grab refused: toplevel {} is not mapped", wl.id());
             return;
@@ -566,25 +594,37 @@ impl State {
             opusdm_ipc::err_log!(LOG_TAG, "resize grab refused: toplevel {} has no window entry", wl.id());
             return;
         };
-        info.resize = ResizeTrack::Resizing { edges, initial };
+        // An X11 window is placed by the grab itself: its commits have nothing to place.
+        if !window.is_x11() {
+            info.resize = ResizeTrack::Resizing { edges, initial };
+        }
         if info.snapped.take().is_some() {
             info.restore = None;
             opusdm_ipc::debug_log!(LOG_TAG, "resize of {}: no longer snapped", wl.id());
         }
         let filled = info.maximized || info.fullscreen;
         if filled {
-            self._leave_fill(&toplevel, Some((initial.w, initial.h)));
+            self._leave_fill(&window, Some((initial.w, initial.h)));
         }
         opusdm_ipc::debug_log!(LOG_TAG, "resize grab of {} {edges:?} from {initial:?}", wl.id());
         let grab = ResizeGrab { start_data, window, edges, initial, last_size: (initial.w, initial.h) };
         pointer.set_grab(self, grab, serial, Focus::Clear);
     }
 
-    /// Takes the toplevel out of maximized, fullscreen and snapped for an
+    /// Takes the window out of maximized, fullscreen and snapped for an
     /// interactive move or resize: clears the three and the stored restore
     /// geometry, unsets both states and configures `size` (`None`: the
-    /// client decides).
-    fn _leave_fill(&mut self, toplevel: &ToplevelSurface, size: Option<(i32, i32)>) {
+    /// client decides; an X11 window then keeps its size). An X11 window
+    /// loses the two `_NET_WM_STATE`s and is configured in X.
+    fn _leave_fill(&mut self, window: &Window, size: Option<(i32, i32)>) {
+        if let Some(x11) = window.x11_surface() {
+            self._leave_x11_fill(window, x11, size);
+            return;
+        }
+        let Some(toplevel) = window.toplevel() else {
+            opusdm_ipc::err_log!(LOG_TAG, "leave fill: the window has no toplevel");
+            return;
+        };
         let wl = toplevel.wl_surface();
         match self.windows.get_mut(wl) {
             Some(info) => {
@@ -604,6 +644,25 @@ impl State {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
+    }
+
+    /// The X11 part of `_leave_fill` for `window` (the X11 window `x11`).
+    fn _leave_x11_fill(&mut self, window: &Window, x11: &smithay::xwayland::X11Surface, size: Option<(i32, i32)>) {
+        if let Some(info) = window_wl(window).and_then(|wl| self.windows.get_mut(&wl)) {
+            info.maximized = false;
+            info.fullscreen = false;
+            info.snapped = None;
+            info.restore = None;
+        } else {
+            opusdm_ipc::err_log!(LOG_TAG, "leave fill: X11 window {:#x} has no window entry", x11.window_id());
+        }
+        if let Err(e) = x11.set_maximized(false).and_then(|()| x11.set_fullscreen(false)) {
+            opusdm_ipc::err_log!(LOG_TAG, "leave fill: _NET_WM_STATE of X11 window {:#x}: {e}", x11.window_id());
+        }
+        let geo = x11.geometry();
+        let (w, h) = size.unwrap_or((geo.size.w, geo.size.h));
+        configure_x11(x11, Rect { x: geo.loc.x, y: geo.loc.y, w, h });
+        opusdm_ipc::debug_log!(LOG_TAG, "X11 window {:#x} restored to {w}x{h} for a grab", x11.window_id());
     }
 }
 

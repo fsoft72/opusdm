@@ -106,6 +106,10 @@ pub const CAPTURE_FILL: u8 = 0x55;
 /// How long `TestClient::activation_token` waits for the token.
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long `x11_display` waits for XWayland, and `Drop` for a
+/// compositor with XWayland to exit after SIGTERM.
+const XWAYLAND_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Size of the output the harness asks for.
 const OUTPUT_SIZE: &str = "1920x1080";
 
@@ -133,6 +137,10 @@ pub struct Compositor {
     _runtime: TempDir,
     /// Every stderr line of the compositor so far (also echoed to stderr).
     log: Arc<std::sync::Mutex<Vec<String>>>,
+    /// True when the compositor runs XWayland (`start_xwayland`): `Drop`
+    /// ends it with SIGTERM first, so it stops Xwayland and removes its
+    /// X11 lock and sockets.
+    xwayland: bool,
 }
 
 impl Compositor {
@@ -162,18 +170,54 @@ impl Compositor {
     /// Starts the compositor as `start_debug` does, with the headless
     /// outputs `spec` (`--outputs WxH+X+Y,...`, no `--size`).
     pub fn start_outputs(spec: &str) -> Compositor {
-        Compositor::_start_args(true, &[], &["--outputs", spec])
+        Compositor::_start_args(true, &[], &["--outputs", spec, "--no-xwayland"])
+    }
+
+    /// Starts the compositor as `start_debug` does, with XWayland (every
+    /// other start passes `--no-xwayland`); `x11_display` gives its
+    /// `DISPLAY` once it is ready.
+    pub fn start_xwayland() -> Compositor {
+        Compositor::start_xwayland_with(&[])
+    }
+
+    /// Starts the compositor as `start_xwayland` does, with the extra
+    /// arguments `args` (e.g. `--startup`).
+    pub fn start_xwayland_with(args: &[&str]) -> Compositor {
+        let mut all = vec!["--size", OUTPUT_SIZE];
+        all.extend_from_slice(args);
+        let mut comp = Compositor::_start_args(true, &[], &all);
+        comp.xwayland = true;
+        comp
+    }
+
+    /// Path of the file `name` in the compositor's temp runtime directory
+    /// (also its `HOME`), for files a `--startup` command writes.
+    pub fn runtime_path(&self, name: &str) -> PathBuf {
+        self._runtime.path().join(name)
+    }
+
+    /// The `DISPLAY` (`:N`) of the XWayland of a `start_xwayland`
+    /// compositor, from its `xwayland: ready on DISPLAY=:N` line; panics
+    /// when it is not ready within `XWAYLAND_TIMEOUT`.
+    pub fn x11_display(&self) -> String {
+        const PREFIX: &str = "xwayland: ready on DISPLAY=";
+        assert!(self.wait_log(PREFIX, XWAYLAND_TIMEOUT), "XWayland not ready within {XWAYLAND_TIMEOUT:?}");
+        let log = self.log.lock().expect("log lock");
+        let line = log.iter().find(|l| l.contains(PREFIX)).expect("the ready line");
+        let at = line.find(PREFIX).expect("prefix in the line") + PREFIX.len();
+        line[at..].split_whitespace().next().expect("a display after the prefix").to_string()
     }
 
     /// Starts the compositor (see `start`); `debug` sets `OPUSDM_DEBUG`,
     /// `files` are written into the config directory first.
     fn _start(debug: bool, files: &[(&str, &str)]) -> Compositor {
-        Compositor::_start_args(debug, files, &["--size", OUTPUT_SIZE])
+        Compositor::_start_args(debug, files, &["--size", OUTPUT_SIZE, "--no-xwayland"])
     }
 
     /// Starts the compositor (see `start`) with `--headless` and `args`;
     /// `debug` sets `OPUSDM_DEBUG`, `files` are written into the config
-    /// directory first.
+    /// directory first. The compositor never sees the `DISPLAY` of the
+    /// test run.
     fn _start_args(debug: bool, files: &[(&str, &str)], args: &[&str]) -> Compositor {
         let runtime = tempfile::tempdir().expect("temp XDG_RUNTIME_DIR");
         if !files.is_empty() {
@@ -196,6 +240,7 @@ impl Compositor {
             .env("HOME", runtime.path())
             .env("XDG_CONFIG_HOME", runtime.path().join("config"))
             .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
             .env_remove("OPUSDM_COMPOSITOR_CONFIG")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -226,7 +271,7 @@ impl Compositor {
         let name = _read_announce(&mut child, &rx, "WAYLAND_DISPLAY=");
         let ipc = _read_announce(&mut child, &rx, "OPUSDM_COMPOSITOR_SOCKET=");
         let socket = runtime.path().join(name);
-        Compositor { socket, ipc_socket: PathBuf::from(ipc), child, _runtime: runtime, log }
+        Compositor { socket, ipc_socket: PathBuf::from(ipc), child, _runtime: runtime, log, xwayland: false }
     }
 
     /// Waits at most `timeout` for a stderr line of the compositor that
@@ -315,8 +360,14 @@ fn _read_announce(child: &mut Child, rx: &mpsc::Receiver<std::io::Result<String>
 }
 
 impl Drop for Compositor {
-    /// Kills the compositor and reaps it.
+    /// Kills the compositor and reaps it; one with XWayland gets SIGTERM
+    /// first (at most `XWAYLAND_TIMEOUT` to exit), so Xwayland goes with it
+    /// and its X11 lock and sockets are removed.
     fn drop(&mut self) {
+        if self.xwayland && self.is_running() {
+            self.signal(libc::SIGTERM);
+            let _ = self.wait_exit(XWAYLAND_TIMEOUT);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -2125,3 +2176,137 @@ delegate_xdg_popup!(ClientApp);
 delegate_xdg_window!(ClientApp);
 delegate_layer!(ClientApp);
 delegate_registry!(ClientApp);
+
+/// An X11 client of the compositor's XWayland (`x11rb`, its own connection).
+pub struct X11Client {
+    /// The connection to XWayland.
+    pub conn: x11rb::rust_connection::RustConnection,
+    /// The root window of screen 0.
+    pub root: u32,
+    /// `WM_PROTOCOLS`.
+    pub wm_protocols: u32,
+    /// `WM_DELETE_WINDOW`.
+    pub wm_delete_window: u32,
+}
+
+/// What `X11Client::create_window` makes.
+#[derive(Debug, Clone, Copy)]
+pub struct X11WindowSpec<'a> {
+    /// Size of the window.
+    pub size: (u16, u16),
+    /// Position it asks for (an override-redirect window gets it).
+    pub position: (i16, i16),
+    /// Its `WM_NAME` / `_NET_WM_NAME`.
+    pub title: &'a str,
+    /// True when it lists `WM_DELETE_WINDOW` in `WM_PROTOCOLS`.
+    pub delete_window: bool,
+    /// True for an override-redirect window (a menu, a tooltip).
+    pub override_redirect: bool,
+}
+
+impl X11Client {
+    /// Connects to the X display `display` (`:N`); panics when it cannot.
+    pub fn connect(display: &str) -> X11Client {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let (conn, screen) = x11rb::connect(Some(display)).unwrap_or_else(|e| panic!("connect to X display {display}: {e}"));
+        let root = conn.setup().roots[screen].root;
+        let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).expect("intern atom").reply().expect("atom reply").atom;
+        let wm_protocols = atom("WM_PROTOCOLS");
+        let wm_delete_window = atom("WM_DELETE_WINDOW");
+        X11Client { conn, root, wm_protocols, wm_delete_window }
+    }
+
+    /// Creates and maps a window of `spec` (white background, focus,
+    /// structure and key events selected) and returns its id.
+    pub fn create_window(&self, spec: X11WindowSpec<'_>) -> u32 {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let screen = &self.conn.setup().roots[0];
+        let win = self.conn.generate_id().expect("window id");
+        let aux = CreateWindowAux::new()
+            .background_pixel(screen.white_pixel)
+            .override_redirect(u32::from(spec.override_redirect))
+            .event_mask(EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY | EventMask::KEY_PRESS);
+        self.conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                self.root,
+                spec.position.0,
+                spec.position.1,
+                spec.size.0,
+                spec.size.1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &aux,
+            )
+            .expect("create window");
+        self.conn
+            .change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, spec.title.as_bytes())
+            .expect("WM_NAME");
+        if spec.delete_window {
+            self.conn
+                .change_property32(PropMode::REPLACE, win, self.wm_protocols, AtomEnum::ATOM, &[self.wm_delete_window])
+                .expect("WM_PROTOCOLS");
+        }
+        self.conn.map_window(win).expect("map window");
+        self.conn.flush().expect("flush");
+        win
+    }
+
+    /// Waits at most `timeout` for an event `pick` accepts; `Err` when the
+    /// connection broke (the client was killed), `Ok(None)` on a timeout.
+    pub fn wait_event<T>(
+        &self,
+        timeout: Duration,
+        mut pick: impl FnMut(&x11rb::protocol::Event) -> Option<T>,
+    ) -> Result<Option<T>, x11rb::errors::ConnectionError> {
+        use x11rb::connection::Connection as _;
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Some(event) = self.conn.poll_for_event()? {
+                if let Some(found) = pick(&event) { return Ok(Some(found)); }
+            }
+            if Instant::now() >= deadline { return Ok(None); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// True when `win` gets a `FocusIn` within `timeout`.
+    pub fn wait_focus_in(&self, win: u32, timeout: Duration) -> bool {
+        let found = self.wait_event(timeout, |e| match e {
+            x11rb::protocol::Event::FocusIn(f) if f.event == win => Some(()),
+            _ => None,
+        });
+        matches!(found, Ok(Some(())))
+    }
+
+    /// The window that has the X input focus now.
+    pub fn input_focus(&self) -> u32 {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        self.conn.get_input_focus().expect("get input focus").reply().expect("input focus reply").focus
+    }
+
+    /// `(x, y, width, height)` of `win`, its position on the root window.
+    pub fn root_geometry(&self, win: u32) -> (i32, i32, i32, i32) {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let geo = self.conn.get_geometry(win).expect("get geometry").reply().expect("geometry reply");
+        let at = self.conn.translate_coordinates(win, self.root, 0, 0).expect("translate").reply().expect("translate reply");
+        (i32::from(at.dst_x), i32::from(at.dst_y), i32::from(geo.width), i32::from(geo.height))
+    }
+
+    /// Waits at most `timeout` until `root_geometry(win)` satisfies `ok`;
+    /// returns the last geometry seen and whether it did.
+    pub fn wait_geometry(&self, win: u32, timeout: Duration, ok: impl Fn((i32, i32, i32, i32)) -> bool) -> ((i32, i32, i32, i32), bool) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let geo = self.root_geometry(win);
+            if ok(geo) { return (geo, true); }
+            if Instant::now() >= deadline { return (geo, false); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

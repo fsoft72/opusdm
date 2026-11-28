@@ -17,6 +17,7 @@ use smithay::{
         compositor::{get_parent, is_sync_subsurface, CompositorClientState, CompositorHandler, CompositorState},
         shm::{ShmHandler, ShmState},
     },
+    xwayland::XWaylandClientData,
 };
 
 use crate::state::{ClientState, State, LOG_TAG};
@@ -36,23 +37,30 @@ impl CompositorHandler for State {
         &mut self.compositor_state
     }
 
-    /// The per-client compositor state; a client without `ClientState` (never
-    /// expected: every client is inserted with one) gets a shared fallback.
+    /// The per-client compositor state: the one of `ClientState`, or for
+    /// Xwayland the one of Smithay's `XWaylandClientData`; any other client
+    /// (never expected: every client is inserted with one) gets a shared fallback.
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         static FALLBACK: OnceLock<CompositorClientState> = OnceLock::new();
         if let Some(data) = client.get_data::<ClientState>() {
+            return &data.compositor_state;
+        }
+        if let Some(data) = client.get_data::<XWaylandClientData>() {
             return &data.compositor_state;
         }
         opusdm_ipc::err_log!(LOG_TAG, "client {:?} has no ClientState", client.id());
         FALLBACK.get_or_init(CompositorClientState::default)
     }
 
-    /// Imports the buffer, unmaps a toplevel that committed a null buffer,
+    /// Imports the buffer, maps an X11 window on its first buffer (the xdg
+    /// null-buffer unmap does not apply to X11 surfaces, `xwayland::handle_commit`),
+    /// unmaps a toplevel that committed a null buffer,
     /// updates the window of the surface tree, sends the initial configure of a popup, sends the initial configure or
     /// maps a toplevel, places a toplevel in an interactive resize, arranges the layer map for a layer surface, and refreshes the space.
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        if xdg::unmap_if_bufferless(self, surface) {
+        let x11 = crate::xwayland::handle_commit(self, surface);
+        if !x11 && xdg::unmap_if_bufferless(self, surface) {
             self.space.refresh();
             return;
         }

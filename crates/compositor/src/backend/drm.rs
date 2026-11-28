@@ -260,7 +260,7 @@ struct Opened {
 /// Runs the compositor on the DRM device of the seat until the quit
 /// binding, `session/quit`, SIGTERM or SIGINT. Every error after the
 /// session is opened returns through the drops of `run` (VT given back).
-pub fn run(args: &Args) -> Result<(), String> {
+pub fn run(args: &Args, xwayland: bool) -> Result<(), String> {
     let (mut session, session_notifier) =
         LibSeatSession::new().map_err(|e| format!("drm: cannot open a seat session (libseat): {e}"))?;
     opusdm_ipc::debug_log!(LOG_TAG, "drm: seat {} opened, active {}", session.seat(), session.is_active());
@@ -271,7 +271,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     let Opened { mut gpu, notifier: drm_notifier, output } = _open_output(&mut session, libinput.clone())?;
     let gpu_id = gpu.device.device_id();
     let initial_layout = _initial_layout(&output);
-    let common = setup_common(output)?;
+    let common = setup_common(output, xwayland)?;
     let mut event_loop = common.event_loop;
     let mut state = common.state;
     state.vt = Some(Box::new(SeatVt(session.clone())));
@@ -327,6 +327,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     let mut data = LoopData { state, display: common.display };
     let result = event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("drm: event loop: {e}"));
     opusdm_ipc::debug_log!(LOG_TAG, "drm exit: loop ended");
+    // Xwayland goes first, while the clients and the seat are still there (`stop_xwayland`).
+    data.state.stop_xwayland();
     drop(children);
     drop(data);
     opusdm_ipc::debug_log!(LOG_TAG, "drm exit: clients disconnected");

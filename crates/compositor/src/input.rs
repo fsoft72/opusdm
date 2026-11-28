@@ -26,6 +26,7 @@ use crate::switcher::SwitcherKey;
 use opusdm_ipc::bindings::{KeyCombo, Mods};
 use crate::state::{State, LOG_TAG};
 use crate::wm::WindowId;
+use crate::xwayland::window_wl;
 
 /// Linux input code of the left mouse button (`BTN_LEFT`).
 pub const BTN_LEFT: u32 = 0x110;
@@ -473,8 +474,8 @@ impl State {
 
     /// The id of the toplevel `window` in the table; `None` when it is not there.
     fn _toplevel_id(&self, window: &Window) -> Option<WindowId> {
-        let wl = window.toplevel()?.wl_surface();
-        self.windows.get(wl).map(|info| info.id)
+        let wl = window_wl(window)?;
+        self.windows.get(&wl).map(|info| info.id)
     }
 
     /// A scroll frame: sent to the surface with the pointer focus; while
@@ -752,9 +753,9 @@ impl State {
     /// above TOP on that output (`scene::_fullscreen_top`).
     fn _fullscreen_hit(&self, pos: Point<f64, Logical>) -> Option<Hit> {
         let output = self.output_under(pos)?;
-        let top = self.space.elements().rev().find(|w| w.toplevel().is_some_and(|t| self.output_of_window(t.wl_surface()) == output))?;
-        let wl = top.toplevel()?.wl_surface();
-        if !self.windows.get(wl).is_some_and(|i| i.fullscreen) { return None; }
+        let top = self.space.elements().rev().find(|w| window_wl(w).is_some_and(|wl| self.windows.contains_key(&wl) && self.output_of_window(&wl) == output))?;
+        let wl = window_wl(top)?;
+        if !self.windows.get(&wl).is_some_and(|i| i.fullscreen) { return None; }
         let loc = self.space.element_location(top)?;
         _window_hit(top, loc - top.geometry().loc, pos)
     }
@@ -780,7 +781,7 @@ impl State {
     /// The part of the frame of `window` (client at `loc`) under `pos`;
     /// `None` when it has no frame, `pos` is outside it or in its client area.
     fn _frame_zone_at(&self, window: &Window, loc: Point<i32, Logical>, pos: Point<f64, Logical>) -> Option<FrameZone> {
-        let insets = self.insets_of(window.toplevel()?.wl_surface());
+        let insets = self.insets_of(&window_wl(window)?);
         if insets == Insets::default() { return None; }
         let size = window.geometry().size;
         let frame = frame_rect(Rect { x: loc.x, y: loc.y, w: size.w, h: size.h }, insets);

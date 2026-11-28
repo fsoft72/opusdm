@@ -32,7 +32,7 @@ use smithay::{
         },
         wayland_server::{
             backend::{ClientId, GlobalId, ObjectId},
-            protocol::wl_output::WlOutput,
+            protocol::{wl_output::WlOutput, wl_surface::WlSurface},
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
         },
     },
@@ -332,7 +332,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
     /// minimizes it, `close` asks it to close, maximize / fullscreen go
     /// through the xdg request paths. `set_rectangle` is not used (no
     /// minimize animation). A request on a closed handle or for a window
-    /// that is gone is ignored with a debug line.
+    /// that is gone is ignored with a debug line. An X11 window goes
+    /// through `_x11_request`.
     fn request(
         state: &mut State,
         _client: &Client,
@@ -351,6 +352,13 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
         }
         if !state.foreign_toplevels.is_live_handle(resource) {
             opusdm_ipc::debug_log!(LOG_TAG, "foreign toplevel: {request:?} on closed handle {} (window {}) ignored", resource.id(), id.0);
+            return;
+        }
+        let x11 = state.window_by_id(id).filter(|(_, info)| info.window.is_x11()).map(|(wl, _)| wl.clone());
+        if let Some(wl) = x11 {
+            if let Err(e) = _x11_request(state, id, &wl, request) {
+                opusdm_ipc::err_log!(LOG_TAG, "foreign toplevel: X11 window {}: {e}", id.0);
+            }
             return;
         }
         let Some(toplevel) = state.window_by_id(id).and_then(|(_, info)| info.window.toplevel().cloned()) else {
@@ -388,6 +396,37 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
     /// leaves the table.
     fn destroyed(state: &mut State, _client: ClientId, resource: &ZwlrForeignToplevelHandleV1, _data: &WindowId) {
         state.foreign_toplevels.handles.retain(|h| &h.handle != resource);
+    }
+}
+
+/// A handle request on the X11 window `id` (surface `wl`): activate,
+/// minimize and close as for xdg; maximize and fullscreen through
+/// `x11_set_fill` (fullscreen on its own output: the output asked is not
+/// used). An unknown request is an error.
+fn _x11_request(state: &mut State, id: WindowId, wl: &WlSurface, request: zwlr_foreign_toplevel_handle_v1::Request) -> Result<(), String> {
+    use crate::xwayland::X11Fill;
+    use zwlr_foreign_toplevel_handle_v1::Request;
+    match request {
+        Request::Activate { .. } | Request::UnsetMinimized => state.activate_window(id),
+        Request::SetMinimized => state.set_minimized(id, true),
+        Request::Close => state.close_window(id),
+        Request::SetMaximized => {
+            state.x11_set_fill(wl, X11Fill::Maximized, true);
+            Ok(())
+        }
+        Request::UnsetMaximized => {
+            state.x11_set_fill(wl, X11Fill::Maximized, false);
+            Ok(())
+        }
+        Request::SetFullscreen { .. } => {
+            state.x11_set_fill(wl, X11Fill::Fullscreen, true);
+            Ok(())
+        }
+        Request::UnsetFullscreen => {
+            state.x11_set_fill(wl, X11Fill::Fullscreen, false);
+            Ok(())
+        }
+        other => Err(format!("unknown request {other:?}")),
     }
 }
 

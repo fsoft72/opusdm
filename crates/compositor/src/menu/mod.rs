@@ -310,8 +310,14 @@ impl State {
     /// Maximizes the window `id`, or restores it when it is maximized,
     /// through the same path as a client request (stage 1 `fill_window`);
     /// the window menu and the title bar (maximize button, double click).
+    /// An X11 window goes through `x11_set_fill`.
     pub fn toggle_maximize(&mut self, id: WindowId) -> Result<(), String> {
-        let (_, info) = self.window_by_id(id).ok_or_else(|| format!("unknown window {}", id.0))?;
+        let (wl, info) = self.window_by_id(id).ok_or_else(|| format!("unknown window {}", id.0))?;
+        if info.window.is_x11() {
+            let (wl, on) = (wl.clone(), !info.maximized);
+            self.x11_set_fill(&wl, crate::xwayland::X11Fill::Maximized, on);
+            return Ok(());
+        }
         let toplevel = info.window.toplevel().cloned().ok_or_else(|| format!("window {} has no toplevel", id.0))?;
         if info.maximized {
             self.unmaximize_request(toplevel);

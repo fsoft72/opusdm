@@ -95,7 +95,7 @@ struct Frame {
 
 /// Runs the compositor in a window of the host session until the window is
 /// closed, SIGTERM or SIGINT.
-pub fn run(args: &Args) -> Result<(), String> {
+pub fn run(args: &Args, xwayland: bool) -> Result<(), String> {
     let attributes = WinitWindow::default_attributes()
         .with_inner_size(PhysicalSize::new(args.size.0, args.size.1))
         .with_title(WINDOW_TITLE)
@@ -104,7 +104,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("nested backend: cannot open the host window with GLES: {e}"))?;
     let size = backend.window_size();
     let output = new_output(OUTPUT_NAME, "Nested", (size.w, size.h));
-    let common = setup_common(output.clone())?;
+    let common = setup_common(output.clone(), xwayland)?;
     let mut event_loop = common.event_loop;
     let mut state = common.state;
     let screens = NestedScreens { output };
@@ -137,9 +137,11 @@ pub fn run(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("frame timer: {e}"))?;
     announce(&mut state, args, &common.socket_name, false)?;
     let mut data = LoopData { state, display: common.display };
-    event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"))?;
+    let result = event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"));
+    // Xwayland goes while the clients are still connected (`stop_xwayland`).
+    data.state.stop_xwayland();
     opusdm_ipc::debug_log!(LOG_TAG, "nested loop ended, disconnecting the clients");
-    Ok(())
+    result
 }
 
 /// The one monitor of the nested backend: the host window, `NESTED-1`.

@@ -3554,3 +3554,183 @@ fn a_maximized_window_whose_restore_reaches_into_a_removed_output_comes_back_ins
     let (rect, maximized) = window_rect(&comp, 1);
     assert!(!maximized && inside(rect, FIRST), "restored inside the remaining output: {rect:?}");
 }
+
+// XWayland: X11 windows in the same window table as the xdg ones.
+
+/// How long the XWayland tests wait for an X11 window to show, move or go.
+const X11_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A plain X11 window spec: `title`, 400x300, with `WM_DELETE_WINDOW`.
+fn x11_spec(title: &str) -> common::X11WindowSpec<'_> {
+    common::X11WindowSpec { size: (400, 300), position: (0, 0), title, delete_window: true, override_redirect: false }
+}
+
+/// Waits at most `X11_TIMEOUT` for the window titled `title` in
+/// `windows/list` and returns its entry.
+fn wait_listed(comp: &Compositor, title: &str) -> serde_json::Value {
+    let deadline = Instant::now() + X11_TIMEOUT;
+    loop {
+        let reply = ipc_request(comp, "windows/list", json!({}));
+        let found = reply["windows"].as_array().and_then(|ws| ws.iter().find(|w| w["title"] == title).cloned());
+        if let Some(window) = found { return window; }
+        assert!(Instant::now() < deadline, "window {title:?} not listed: {reply}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Number of windows `windows/list` shows.
+fn listed_count(comp: &Compositor) -> usize {
+    ipc_request(comp, "windows/list", json!({}))["windows"].as_array().map_or(0, Vec::len)
+}
+
+/// `(x, y, w, h)` of the `geometry` of a `windows/list` entry.
+fn geometry_of(window: &serde_json::Value) -> (i64, i64, i64, i64) {
+    let g = &window["geometry"];
+    (g["x"].as_i64().expect("x"), g["y"].as_i64().expect("y"), g["width"].as_i64().expect("w"), g["height"].as_i64().expect("h"))
+}
+
+#[test]
+fn an_x11_window_is_listed_with_its_title_and_gets_the_keyboard() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("x11 window"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT), "the X11 window got no FocusIn");
+    let listed = wait_listed(&comp, "x11 window");
+    assert_eq!(listed["activated"], true, "{listed}");
+    assert_eq!(x.input_focus(), win);
+    let (_, _, w, h) = x.root_geometry(win);
+    assert_eq!((w, h), (400, 300));
+    let (_, _, fw, fh) = geometry_of(&listed);
+    assert!(fw >= 400 && fh > 300, "the frame is around the client: {listed}");
+}
+
+#[test]
+fn the_startup_command_gets_the_xwayland_display() {
+    let comp = Compositor::start_xwayland_with(&["--startup", "echo \"DISPLAY=$DISPLAY\" > \"$HOME/display.txt\""]);
+    let display = comp.x11_display();
+    let path = comp.runtime_path("display.txt");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = std::fs::read_to_string(&path).expect("the startup command wrote its DISPLAY");
+    assert_eq!(text.trim(), format!("DISPLAY={display}"));
+}
+
+#[test]
+fn an_override_redirect_window_does_not_take_the_focus() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("main"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let spec = common::X11WindowSpec { size: (100, 80), position: (50, 60), title: "menu", delete_window: false, override_redirect: true };
+    let menu = x.create_window(spec);
+    assert!(comp.wait_log("override-redirect window", X11_TIMEOUT), "the override-redirect window was not shown");
+    let focus_in = x.wait_event(Duration::from_millis(500), |e| match e {
+        x11rb::protocol::Event::FocusIn(f) if f.event == menu => Some(()),
+        _ => None,
+    });
+    assert!(matches!(focus_in, Ok(None)), "the menu got the focus: {focus_in:?}");
+    assert_eq!(x.input_focus(), win);
+    assert_eq!(listed_count(&comp), 1, "an override-redirect window is not listed");
+    assert_eq!(x.root_geometry(menu), (50, 60, 100, 80), "placed where it asked");
+}
+
+#[test]
+fn window_close_sends_wm_delete_window_to_an_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let _win = x.create_window(x11_spec("closable"));
+    let listed = wait_listed(&comp, "closable");
+    let reply = ipc_request(&comp, "window/close", json!({"id": listed["id"]}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let delete = x.wm_delete_window;
+    let got = x.wait_event(X11_TIMEOUT, |e| match e {
+        x11rb::protocol::Event::ClientMessage(m) if m.data.as_data32()[0] == delete => Some(()),
+        _ => None,
+    });
+    assert!(matches!(got, Ok(Some(()))), "no WM_DELETE_WINDOW: {got:?}");
+}
+
+#[test]
+fn window_close_kills_an_x11_client_without_wm_delete_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let _win = x.create_window(common::X11WindowSpec { delete_window: false, ..x11_spec("unclosable") });
+    let listed = wait_listed(&comp, "unclosable");
+    let reply = ipc_request(&comp, "window/close", json!({"id": listed["id"]}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let got = x.wait_event(X11_TIMEOUT, |_| None::<()>);
+    assert!(got.is_err(), "the client was not killed: {got:?}");
+    let deadline = Instant::now() + X11_TIMEOUT;
+    while listed_count(&comp) != 0 {
+        assert!(Instant::now() < deadline, "the killed window is still listed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_alt_drag_moves_an_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("movable"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "movable");
+    let (fx, fy, fw, fh) = geometry_of(&listed);
+    let (cx, cy, _, _) = x.root_geometry(win);
+    alt_drag(&comp, (i64::from(cx) + 100, i64::from(cy) + 100), (i64::from(cx) + 300, i64::from(cy) + 200));
+    let moved = wait_listed(&comp, "movable");
+    assert_eq!(geometry_of(&moved), (fx + 200, fy + 100, fw, fh), "{moved}");
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| (g.0, g.1) == (cx + 200, cy + 100));
+    assert!(ok, "the X11 window is at {geo:?}, not moved by (200, 100) from ({cx}, {cy})");
+}
+
+#[test]
+fn an_alt_right_drag_resizes_an_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("resizable"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let _ = wait_listed(&comp, "resizable");
+    let (cx, cy, _, _) = x.root_geometry(win);
+    // Bottom right quadrant: the right and bottom edges follow the pointer.
+    let from = (i64::from(cx) + 300, i64::from(cy) + 200);
+    pointer_to(&comp, from.0, from.1);
+    key_state(&comp, "Alt_L", "press");
+    button(&comp, "right", "press");
+    pointer_to(&comp, from.0 + 50, from.1 + 30);
+    pointer_to(&comp, from.0 + 100, from.1 + 60);
+    button(&comp, "right", "release");
+    key_state(&comp, "Alt_L", "release");
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g == (cx, cy, 500, 360));
+    assert!(ok, "the X11 window is {geo:?}, not ({cx}, {cy}, 500, 360)");
+}
+
+#[test]
+fn a_double_click_on_the_title_maximizes_an_x11_window() {
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let win = x.create_window(x11_spec("maximizable"));
+    assert!(x.wait_focus_in(win, X11_TIMEOUT));
+    let listed = wait_listed(&comp, "maximizable");
+    let (fx, fy, _, _) = geometry_of(&listed);
+    let (_, cy, _, _) = x.root_geometry(win);
+    // The middle of the title bar: between the frame top and the client.
+    let title = (fx + 60, (fy + i64::from(cy)) / 2);
+    for _ in 0..2 {
+        let reply = ipc_request(&comp, "debug/click", json!({"x": title.0, "y": title.1}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    let deadline = Instant::now() + X11_TIMEOUT;
+    loop {
+        let w = wait_listed(&comp, "maximizable");
+        if w["maximized"] == true {
+            assert_eq!(geometry_of(&w), (0, 0, 1920, 1080), "{w}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not maximized: {w}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (geo, ok) = x.wait_geometry(win, X11_TIMEOUT, |g| g.2 > 1800 && g.3 > 1000);
+    assert!(ok, "the X11 window is {geo:?}, not maximized");
+}

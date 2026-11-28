@@ -5,8 +5,9 @@ use std::process::{Child, Command};
 
 /// Environment changes for the children: `Some` sets a variable, `None` removes it.
 ///
-/// Children see only this compositor: `DISPLAY` is removed because stage 1 has
-/// no XWayland (an X11 app must fail, not open on the host desktop), and the
+/// Children see only this compositor: `DISPLAY` is the display of its own
+/// XWayland (`x11_display`, `:N`) when that one runs, else it is removed (an
+/// X11 app must fail, not open on the host desktop), and the
 /// labwc / Wayfire variables are removed so the hub does not take their paths.
 /// The OpusDM overrides of a live session are removed too: with
 /// `OPUSDM_PICOM_BASE` a hub started here would rewrite the user's picom.conf
@@ -14,12 +15,12 @@ use std::process::{Child, Command};
 /// hub, dock and applets. That list must stay the same as
 /// `LIVE_SESSION_VARS` in `run-native.sh`. `OPUSDM_COMPOSITOR_SOCKET` is the
 /// private IPC socket of this compositor (`ipc_socket`).
-pub fn child_env(socket_name: &str, ipc_socket: &str) -> Vec<(&'static str, Option<String>)> {
+pub fn child_env(socket_name: &str, ipc_socket: &str, x11_display: Option<u32>) -> Vec<(&'static str, Option<String>)> {
     vec![
         ("WAYLAND_DISPLAY", Some(socket_name.to_string())),
         ("OPUSDM_COMPOSITOR_SOCKET", Some(ipc_socket.to_string())),
         ("XDG_SESSION_TYPE", Some("wayland".to_string())),
-        ("DISPLAY", None),
+        ("DISPLAY", x11_display.map(|n| format!(":{n}"))),
         ("GDK_BACKEND", None),
         ("LABWC_PID", None),
         ("WAYFIRE_SOCKET", None),
@@ -32,14 +33,15 @@ pub fn child_env(socket_name: &str, ipc_socket: &str) -> Vec<(&'static str, Opti
     ]
 }
 
-/// Starts `sh -c command` with the `child_env` changes applied. With
+/// Starts `sh -c command` with the `child_env` changes applied (`DISPLAY`
+/// from `x11_display`). With
 /// `own_group` the child leads a new process group (its pid is the group
 /// id), which everything it starts inherits, so `terminate_group` reaches
 /// them all; without it the child stays in the compositor's group.
-pub fn spawn_startup(command: &str, socket_name: &str, ipc_socket: &str, own_group: bool) -> std::io::Result<Child> {
+pub fn spawn_startup(command: &str, socket_name: &str, ipc_socket: &str, x11_display: Option<u32>, own_group: bool) -> std::io::Result<Child> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
-    _apply_child_env(&mut cmd, socket_name, ipc_socket);
+    _apply_child_env(&mut cmd, socket_name, ipc_socket, x11_display);
     if own_group {
         cmd.process_group(0);
     }
@@ -63,8 +65,8 @@ pub fn terminate_group(pgid: u32) -> Result<bool, String> {
 
 /// Applies the `child_env` changes to `cmd`, after any variable `cmd`
 /// already sets (so a test can give it a parent environment of its own).
-fn _apply_child_env(cmd: &mut Command, socket_name: &str, ipc_socket: &str) {
-    for (key, value) in child_env(socket_name, ipc_socket) {
+fn _apply_child_env(cmd: &mut Command, socket_name: &str, ipc_socket: &str, x11_display: Option<u32>) {
+    for (key, value) in child_env(socket_name, ipc_socket, x11_display) {
         match value {
             Some(v) => cmd.env(key, v),
             None => cmd.env_remove(key),
@@ -135,7 +137,7 @@ mod tests {
 
     #[test]
     fn children_see_only_this_compositor() {
-        let env = child_env("wayland-3", "/run/user/1/opusdm-compositor-wayland-3.sock");
+        let env = child_env("wayland-3", "/run/user/1/opusdm-compositor-wayland-3.sock", None);
         assert!(env.contains(&("WAYLAND_DISPLAY", Some("wayland-3".into()))));
         assert!(env.contains(&("OPUSDM_COMPOSITOR_SOCKET", Some("/run/user/1/opusdm-compositor-wayland-3.sock".into()))));
         assert!(env.contains(&("XDG_SESSION_TYPE", Some("wayland".into()))));
@@ -146,11 +148,23 @@ mod tests {
     }
 
     #[test]
+    fn children_get_the_display_of_this_compositors_xwayland() {
+        let env = child_env("wayland-3", "/x.sock", Some(7));
+        assert!(env.contains(&("DISPLAY", Some(":7".into()))));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("test \"$DISPLAY\" = :7");
+        cmd.env("DISPLAY", ":0");
+        _apply_child_env(&mut cmd, "wayland-9", "/tmp/ipc-9.sock", Some(7));
+        let status = cmd.status().unwrap();
+        assert!(status.success(), "the child did not get the XWayland display: {status}");
+    }
+
+    #[test]
     fn the_live_session_list_matches_run_native_sh() {
         let script = include_str!("../../../run-native.sh");
         let line = script.lines().find_map(|l| l.strip_prefix("LIVE_SESSION_VARS=(")).unwrap();
         let script_vars: Vec<&str> = line.trim_end_matches(')').split_whitespace().collect();
-        let env = child_env("wayland-3", "/x.sock");
+        let env = child_env("wayland-3", "/x.sock", None);
         let removed: Vec<&str> = env.iter().filter(|(k, v)| v.is_none() && k.starts_with("OPUSDM_")).map(|(k, _)| *k).collect();
         assert_eq!(removed, script_vars);
     }
@@ -169,20 +183,20 @@ mod tests {
         cmd.arg("-c").arg(CHECK_ENV);
         cmd.env("DISPLAY", ":99").env("OPUSDM_PICOM_BASE", "/opt/opusdm/config/picom.conf");
         cmd.env("OPUSDM_HUB_SOCK", "/tmp/live-hub.sock");
-        _apply_child_env(&mut cmd, "wayland-9", "/tmp/ipc-9.sock");
+        _apply_child_env(&mut cmd, "wayland-9", "/tmp/ipc-9.sock", None);
         let status = cmd.status().unwrap();
         assert!(status.success(), "the child saw the host session: {status}");
     }
 
     #[test]
     fn spawn_startup_applies_the_child_environment() {
-        let status = spawn_startup(CHECK_ENV, "wayland-9", "/tmp/ipc-9.sock", false).unwrap().wait().unwrap();
+        let status = spawn_startup(CHECK_ENV, "wayland-9", "/tmp/ipc-9.sock", None, false).unwrap().wait().unwrap();
         assert!(status.success(), "the startup command saw the host session: {status}");
     }
 
     #[test]
     fn reap_clears_the_slot_once_the_child_has_exited() {
-        let mut child = Some(spawn_startup("exit 3", "wayland-9", "/tmp/ipc-9.sock", false).unwrap());
+        let mut child = Some(spawn_startup("exit 3", "wayland-9", "/tmp/ipc-9.sock", None, false).unwrap());
         for _ in 0..200 {
             reap(&mut child);
             if child.is_none() {
@@ -198,7 +212,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("grandchild.pid");
         let script = format!("sleep 30 & echo $! > {}; wait", marker.display());
-        let mut child = spawn_startup(&script, "wayland-9", "/tmp/ipc-9.sock", true).unwrap();
+        let mut child = spawn_startup(&script, "wayland-9", "/tmp/ipc-9.sock", None, true).unwrap();
         let pgid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !marker.exists() && std::time::Instant::now() < deadline {
@@ -225,7 +239,7 @@ mod tests {
     fn group_with_grandchild(dir: &std::path::Path) -> (Child, u32, i32) {
         let marker = dir.join("grandchild.pid");
         let script = format!("sleep 30 & echo $! > {}; wait", marker.display());
-        let child = spawn_startup(&script, "wayland-9", "/tmp/ipc-9.sock", true).unwrap();
+        let child = spawn_startup(&script, "wayland-9", "/tmp/ipc-9.sock", None, true).unwrap();
         let pgid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !marker.exists() && std::time::Instant::now() < deadline {

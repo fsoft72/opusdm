@@ -39,12 +39,12 @@ const TICK: Duration = Duration::from_millis(16);
 pub const HEADLESS_CAPTURE_PIXEL: [u8; 4] = [0x20, 0x20, 0x20, 0xff];
 
 /// Runs the headless compositor until SIGTERM or SIGINT.
-pub fn run(args: &Args) -> Result<(), String> {
+pub fn run(args: &Args, xwayland: bool) -> Result<(), String> {
     let specs = args.outputs.clone().unwrap_or_else(|| vec![OutputSpec { size: args.size, position: (0, 0) }]);
     let (monitors, layout) = _monitors_and_layout(&specs);
     let mut specs = specs.into_iter().enumerate();
     let Some((_, first)) = specs.next() else { return Err("--outputs gave no output".to_string()) };
-    let common = setup_common(_output(1, first))?;
+    let common = setup_common(_output(1, first), xwayland)?;
     let mut event_loop = common.event_loop;
     let mut state = common.state;
     for (index, spec) in specs {
@@ -64,8 +64,10 @@ pub fn run(args: &Args) -> Result<(), String> {
     state.virtual_output = Some(new_headless_output);
     announce(&mut state, args, &common.socket_name, false)?;
     let mut data = LoopData { state, display: common.display };
-    event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"))?;
-    Ok(())
+    let result = event_loop.run(None, &mut data, |_| {}).map_err(|e| format!("event loop: {e}"));
+    // Xwayland goes while the clients are still connected (`stop_xwayland`).
+    data.state.stop_xwayland();
+    result
 }
 
 /// The monitors of the headless outputs of `specs` (`HEADLESS-1`, ...: one

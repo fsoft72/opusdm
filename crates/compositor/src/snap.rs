@@ -24,6 +24,7 @@ use smithay::{
 use crate::geometry::Rect;
 use crate::outputs::rehome;
 use crate::state::{State, LOG_TAG};
+use crate::xwayland::{configure_x11, window_wl, X11Fill};
 
 /// A zone a dragged window snaps to when it is released there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,12 +121,12 @@ impl State {
     /// now, `size`) is kept in `restore`, so a later drag (or unmaximize)
     /// gives the size back. A window that is gone, not mapped, not in the
     /// table, or maximized / fullscreen meanwhile is not snapped (logged).
+    /// An X11 window is configured in X (`configure_x11`, `x11_set_fill`).
     pub fn snap_window(&mut self, window: &Window, zone: SnapZone, size: (i32, i32)) {
-        let Some(toplevel) = window.toplevel().cloned() else {
+        let Some(wl) = window_wl(window) else {
             opusdm_ipc::err_log!(LOG_TAG, "snap {zone:?} refused: the window has no toplevel");
             return;
         };
-        let wl = toplevel.wl_surface().clone();
         let Some(loc) = self.space.element_location(window) else {
             opusdm_ipc::debug_log!(LOG_TAG, "snap {zone:?} of {}: the window is not mapped, not snapped", wl.id());
             return;
@@ -149,7 +150,10 @@ impl State {
                 opusdm_ipc::debug_log!(LOG_TAG, "snap Top of {}: moved onto output {} first", wl.id(), output.name());
                 self.move_window(window, (pre_snap.x, pre_snap.y));
             }
-            self.maximize_request(toplevel);
+            match window.toplevel().cloned() {
+                Some(toplevel) => self.maximize_request(toplevel),
+                None => self.x11_set_fill(&wl, X11Fill::Maximized, true),
+            }
             // `fill_window` stored the committed size, which may still be the size before the drag.
             match self.windows.get_mut(&wl) {
                 Some(info) => info.restore = Some(pre_snap),
@@ -161,10 +165,19 @@ impl State {
         }
         info.snapped = Some(zone);
         info.restore = Some(pre_snap);
-        toplevel.with_pending_state(|state| state.size = Some((target.w, target.h).into()));
-        self.move_window(window, (target.x, target.y));
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+        match (window.toplevel().cloned(), window.x11_surface()) {
+            (Some(toplevel), _) => {
+                toplevel.with_pending_state(|state| state.size = Some((target.w, target.h).into()));
+                self.move_window(window, (target.x, target.y));
+                if toplevel.is_initial_configure_sent() {
+                    toplevel.send_pending_configure();
+                }
+            }
+            (None, Some(x11)) => {
+                configure_x11(x11, target);
+                self.move_window(window, (target.x, target.y));
+            }
+            (None, None) => opusdm_ipc::err_log!(LOG_TAG, "snap {zone:?} of {}: neither xdg nor X11, not configured", wl.id()),
         }
         opusdm_ipc::debug_log!(LOG_TAG, "toplevel {} snapped {zone:?} to {target:?}, restore {pre_snap:?}", wl.id());
         self.notify_watchers();

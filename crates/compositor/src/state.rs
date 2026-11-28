@@ -34,6 +34,7 @@ use smithay::{
         },
         shm::ShmState,
         xdg_activation::XdgActivationState,
+        xwayland_shell::XWaylandShellState,
     },
 };
 
@@ -60,6 +61,7 @@ use crate::switcher::WindowSwitcher;
 use crate::wm::desktops::Desktops;
 use crate::wm::settings::WmSettings;
 use crate::wm::{WindowId, HIDDEN_FRAME_INTERVAL};
+use crate::xwayland::{is_override_redirect, window_wl, XWaylandState};
 
 /// Log tag of the compositor.
 pub const LOG_TAG: &str = "opusdm-compositor";
@@ -335,6 +337,13 @@ pub struct State {
     /// The input settings applied last and the libinput devices of the DRM
     /// backend (`input_config.rs`), owned here for the whole run.
     pub input: crate::input_config::InputConfig,
+    /// `xwayland_shell_v1`: Xwayland tells which `wl_surface` is which X11
+    /// window (`xwayland.rs`).
+    pub xwayland_shell_state: XWaylandShellState,
+    /// XWayland: its event source token, the X11 window manager, the focus
+    /// connection and the X11 windows not in the table yet (`xwayland.rs`,
+    /// which says who owns what); empty when XWayland is not running.
+    pub xwayland: XWaylandState,
 }
 
 impl State {
@@ -357,6 +366,7 @@ impl State {
         let foreign_toplevels = ForeignToplevels::new(display);
         let workspaces = Workspaces::new(display);
         let screencopy = Screencopy::new(display);
+        let xwayland_shell_state = XWaylandShellState::new::<State>(display);
         let mut space = Space::default();
         space.map_output(&output, output.current_location());
         State {
@@ -420,6 +430,8 @@ impl State {
             snap_output: std::cell::Cell::new(None),
             last_input: HashMap::new(),
             input: crate::input_config::InputConfig::default(),
+            xwayland_shell_state,
+            xwayland: XWaylandState::default(),
         }
     }
 
@@ -606,12 +618,22 @@ impl State {
     /// Raises `window`, gives it the keyboard and the `Activated` state;
     /// `None` takes the focus away from every window. While an exclusive
     /// keyboard layer is mapped the window is only raised: the layer keeps
-    /// the keyboard.
+    /// the keyboard. An X11 window is raised in X too; an override-redirect
+    /// X11 window (a menu) is never focused nor raised (nothing changes);
+    /// the shown override-redirect windows stay on top.
     pub fn focus_window(&mut self, window: Option<Window>) {
+        if window.as_ref().is_some_and(is_override_redirect) {
+            opusdm_ipc::debug_log!(LOG_TAG, "focus: an override-redirect X11 window never takes the focus");
+            return;
+        }
+        if let Some(w) = &window {
+            self.x11_raise(w);
+        }
         if let Some(layer) = self.exclusive_layer.clone() {
             if let Some(w) = &window {
                 self.raise_in_stack(w);
                 self.space.raise_element(w, false);
+                self.raise_override_redirect();
             }
             opusdm_ipc::debug_log!(LOG_TAG, "focus: exclusive layer {} keeps the keyboard", layer.id());
             // A window mapped meanwhile may have been activated by `map_element`: undo it.
@@ -628,6 +650,7 @@ impl State {
         match &window {
             Some(w) => {
                 self.space.raise_element(w, true);
+                self.raise_override_redirect();
                 self.active_window = _window_id_of(&self.windows, w);
                 match self.active_window {
                     Some(id) => self.remember_active(id),
@@ -641,7 +664,7 @@ impl State {
                 });
             }
         }
-        let target = window.as_ref().and_then(|w| w.toplevel()).map(|t| t.wl_surface().clone());
+        let target = window.as_ref().and_then(window_wl);
         if let Some(target) = &target {
             self._end_foreign_popup_grab(&keyboard, target);
         }
@@ -673,7 +696,7 @@ impl State {
             self.focus_layer(&layer);
             return;
         }
-        let top = self.space.elements().next_back().cloned();
+        let top = self.space.elements().rev().find(|w| !is_override_redirect(w)).cloned();
         self.focus_window(top);
     }
 
@@ -724,9 +747,11 @@ impl State {
     /// input serials of disconnected clients (`prune_last_input`), drops
     /// the switcher entries of the windows that are gone (closing it under an
     /// exclusive keyboard layer) and moves a dead keyboard focus to the top
-    /// window.
+    /// window. Shown X11 windows moved in the space are configured in X
+    /// (`x11_sync_geometry`).
     pub fn refresh(&mut self) {
         self.space.refresh();
+        self.x11_sync_geometry();
         self.windows.retain(|surface, _| surface.alive());
         let windows = &self.windows;
         self.stack.retain(|id| windows.values().any(|i| i.id == *id));
@@ -790,7 +815,7 @@ pub fn read_desktop_settings(path: &Path) -> Result<DesktopSettings, String> {
 
 /// Id of the toplevel `window` in `windows`, when it is in the table.
 fn _window_id_of(windows: &HashMap<WlSurface, WindowInfo>, window: &Window) -> Option<WindowId> {
-    windows.get(window.toplevel()?.wl_surface()).map(|info| info.id)
+    windows.get(&window_wl(window)?).map(|info| info.id)
 }
 
 /// Pid of the client that owns `surface`, from its socket credentials;
@@ -820,10 +845,11 @@ pub fn client_pid(dh: &DisplayHandle, surface: &WlSurface) -> Option<u32> {
     }
 }
 
-/// True when the toplevel surface of `window` has a buffer attached.
+/// True when the surface of `window` (xdg toplevel, or the `wl_surface`
+/// Xwayland associated with an X11 window) has a buffer attached.
 pub fn has_buffer(window: &Window) -> bool {
-    let Some(toplevel) = window.toplevel() else { return false };
-    with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false)
+    let Some(surface) = window_wl(window) else { return false };
+    with_renderer_surface_state(&surface, |s| s.buffer().is_some()).unwrap_or(false)
 }
 
 impl SeatHandler for State {
@@ -839,9 +865,11 @@ impl SeatHandler for State {
     /// The one choke point of every keyboard focus change to a surface:
     /// the clipboard and primary selection focus follow it, and the
     /// keyboard enter just sent counts as input of the focused client
-    /// (`note_client_input`, for the strict xdg-activation policy).
+    /// (`note_client_input`, for the strict xdg-activation policy), and an
+    /// X11 window gets the X input focus (`x11_focus_changed`).
     fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
         self.set_selection_focus(focused);
+        self.x11_focus_changed(focused);
         let Some(surface) = focused else { return };
         self.note_keyboard_enter(surface);
     }

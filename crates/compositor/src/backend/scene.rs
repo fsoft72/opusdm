@@ -41,6 +41,7 @@ use crate::menu::{render::MenuImages, MenuLayout};
 use crate::state::{State, LOG_TAG};
 use crate::switcher::render::{switcher_rect, switcher_size};
 use crate::wm::WindowId;
+use crate::xwayland::window_wl;
 
 /// Colour of the output where nothing is drawn (RGBA), on the screen and in
 /// the screen captures.
@@ -343,16 +344,16 @@ where
 /// The topmost window of `output` (the one that contains its centre) when
 /// it is fullscreen: drawn above TOP there, as hit.
 fn _fullscreen_top(state: &State, output: &Output) -> Option<Window> {
-    let top = state.space.elements().rev().find(|w| w.toplevel().is_some_and(|t| state.output_of_window(t.wl_surface()) == *output))?;
-    let wl = top.toplevel()?.wl_surface();
-    state.windows.get(wl).is_some_and(|i| i.fullscreen).then(|| top.clone())
+    let top = state.space.elements().rev().find(|w| window_wl(w).is_some_and(|wl| state.windows.contains_key(&wl) && state.output_of_window(&wl) == *output))?;
+    let wl = window_wl(top)?;
+    state.windows.get(&wl).is_some_and(|i| i.fullscreen).then(|| top.clone())
 }
 
 /// True when `window` is fullscreen on an output other than `output`: it
 /// is drawn only on its own output.
 fn _fullscreen_elsewhere(state: &State, window: &Window, output: &Output) -> bool {
-    let Some(wl) = window.toplevel().map(|t| t.wl_surface()) else { return false };
-    state.windows.get(wl).is_some_and(|i| i.fullscreen) && state.output_of_window(wl) != *output
+    let Some(wl) = window_wl(window) else { return false };
+    state.windows.get(&wl).is_some_and(|i| i.fullscreen) && state.output_of_window(&wl) != *output
 }
 
 /// Elements of `window` with its popups and its frame, at its place in the
@@ -377,10 +378,11 @@ where
     // Every element of the space has a location: no per-frame log for the impossible case.
     let Some(loc) = state.space.element_location(window) else { return Vec::new() };
     let render_loc = (loc - window.geometry().loc - origin).to_physical(1);
-    let Some(toplevel) = window.toplevel() else {
+    // An xdg toplevel or an X11 window with its surface; else (an X11 window not associated yet) as Smithay draws it.
+    let Some(surface) = window_wl(window) else {
         return AsRenderElements::<R>::render_elements(window, renderer, render_loc, Scale::from(1.0), 1.0);
     };
-    let surface = toplevel.wl_surface();
+    let surface = &surface;
     let percent = state.windows.get(surface).map_or(100, |info| state.effective_opacity(info));
     let alpha = f32::from(percent) / 100.0;
     let mut elements: Vec<SceneElement<R>> = Vec::new();

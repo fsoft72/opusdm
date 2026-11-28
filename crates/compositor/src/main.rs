@@ -24,10 +24,14 @@ mod snap;
 mod state;
 mod switcher;
 mod wm;
+mod xwayland;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: opusdm-compositor --nested|--headless|--drm [--size WxH (not with --drm)] [--outputs WxH[+X+Y],... (--headless only)] [--startup COMMAND]";
+const USAGE: &str = "usage: opusdm-compositor --nested|--headless|--drm [--size WxH (not with --drm)] [--outputs WxH[+X+Y],... (--headless only)] [--startup COMMAND] [--no-xwayland]";
+
+/// The flag that keeps XWayland from starting (tests that need no X11).
+const NO_XWAYLAND: &str = "--no-xwayland";
 
 /// Initializes logging to stderr: `warn`, or `debug` when `OPUSDM_DEBUG` is set.
 fn init_logging() {
@@ -36,9 +40,13 @@ fn init_logging() {
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 }
 
-/// Parses the arguments, starts logging and runs the selected backend.
+/// Parses the arguments (`--no-xwayland` is taken out first: every
+/// backend starts XWayland without it), starts logging and runs the
+/// selected backend.
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let xwayland = !argv.iter().any(|a| a == NO_XWAYLAND);
+    argv.retain(|a| a != NO_XWAYLAND);
     let args = match args::parse_args(&argv) {
         Ok(a) => a,
         Err(e) => {
@@ -47,7 +55,7 @@ fn main() -> ExitCode {
         }
     };
     init_logging();
-    if let Err(e) = backend::run(&args) {
+    if let Err(e) = backend::run(&args, xwayland) {
         opusdm_ipc::err_log!("opusdm-compositor", "{e}");
         return ExitCode::from(1);
     }

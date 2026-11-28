@@ -21,7 +21,6 @@ use smithay::{
         wayland_server::{protocol::wl_surface::WlSurface, Resource},
     },
     utils::{IsAlive, SERIAL_COUNTER},
-    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
 use crate::decor::geometry::{client_rect, insets};
@@ -30,6 +29,7 @@ use crate::grabs::ResizeTrack;
 use crate::ipc::protocol::WindowView;
 use crate::opacity::{window_opacity, OPACITY_OVERRIDE_RANGE};
 use crate::state::{has_buffer, State, WindowInfo, LOG_TAG};
+use crate::xwayland::{configure_x11, is_override_redirect, window_activated, window_names, window_wl};
 use desktops::Desktops;
 
 /// Pace of the frame callbacks of the hidden windows that have a buffer
@@ -64,8 +64,10 @@ impl State {
     /// `Activated` state). When the window with the keyboard (or the root of
     /// the popup with it) is no longer shown, or nothing has the keyboard,
     /// the topmost shown window gets it; an exclusive keyboard layer keeps it.
+    /// Override-redirect X11 windows (menus, not in the table) stay where
+    /// they are, on top.
     pub fn sync_space(&mut self) {
-        let in_space: Vec<Window> = self.space.elements().cloned().collect();
+        let in_space: Vec<Window> = self.space.elements().filter(|w| !is_override_redirect(w)).cloned().collect();
         for window in in_space {
             let shown = self._info_of(&window).is_some_and(|i| Self::is_shown(i, &self.desktops));
             if !shown {
@@ -92,6 +94,7 @@ impl State {
             // In stack order: each `map_element` puts the window on top.
             self.space.map_element(window, loc, false);
         }
+        self.raise_override_redirect();
         self._refocus_if_hidden();
     }
 
@@ -180,7 +183,7 @@ impl State {
     /// exclusive keyboard layer is mapped it only becomes the active window
     /// (the layer keeps the keyboard). Nothing when no window is shown.
     fn _focus_desktop_top(&mut self) {
-        let Some(top) = self.space.elements().next_back().cloned() else {
+        let Some(top) = self.space.elements().rev().find(|w| !is_override_redirect(w)).cloned() else {
             opusdm_ipc::debug_log!(LOG_TAG, "desktop switch: no window shown, focus unchanged");
             return;
         };
@@ -241,13 +244,10 @@ impl State {
 
     /// Opacity in percent the toplevel of `info` is drawn with
     /// (`window_opacity`): from `State::wm` as it is now (a `reload` applies
-    /// at the next frame), active when it has the `Activated` state (the
-    /// same flag `windows/list` reports).
+    /// at the next frame), active when it has the `Activated` state (X11:
+    /// `_NET_WM_STATE_FOCUSED`; the same flag `windows/list` reports).
     pub fn effective_opacity(&self, info: &WindowInfo) -> u8 {
-        let active = info
-            .window
-            .toplevel()
-            .is_some_and(|t| t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Activated)));
+        let active = window_activated(&info.window);
         window_opacity(&self.wm, active, info.opacity_override)
     }
 
@@ -280,6 +280,9 @@ impl State {
             info.resize = ResizeTrack::Idle;
         }
         let window = info.window.clone();
+        if let Some(x11) = window.x11_surface().cloned() {
+            return self._set_x11_geometry(id, &window, &x11, client);
+        }
         let toplevel = window.toplevel().cloned().ok_or_else(|| format!("set geometry: window {} has no toplevel", id.0))?;
         toplevel.with_pending_state(|state| {
             state.states.unset(xdg_toplevel::State::Maximized);
@@ -299,9 +302,33 @@ impl State {
         Ok(())
     }
 
-    /// Asks the window `id` to close (`xdg_toplevel.close`).
+    /// The X11 part of `set_window_geometry` (the state flags are already
+    /// cleared): the X11 window `x11` of `window` is configured to `client`
+    /// and moved there (a hidden one shows there), `_NET_WM_STATE` loses
+    /// maximized and fullscreen.
+    fn _set_x11_geometry(&mut self, id: WindowId, window: &Window, x11: &smithay::xwayland::X11Surface, client: Rect) -> Result<(), String> {
+        if let Err(e) = x11.set_maximized(false).and_then(|()| x11.set_fullscreen(false)) {
+            opusdm_ipc::err_log!(LOG_TAG, "set geometry: _NET_WM_STATE of X11 window {}: {e}", id.0);
+        }
+        configure_x11(x11, client);
+        if self.space.element_location(window).is_some() {
+            self.move_window(window, (client.x, client.y));
+        } else if let Some(info) = self._info_by_id_mut(id) {
+            info.last_position = Some((client.x, client.y));
+        }
+        opusdm_ipc::debug_log!(LOG_TAG, "X11 window {} set to client {client:?}", id.0);
+        self.notify_watchers();
+        Ok(())
+    }
+
+    /// Asks the window `id` to close (`xdg_toplevel.close`; an X11 window:
+    /// `WM_DELETE_WINDOW`, or its client is killed, `x11_close`).
     pub fn close_window(&mut self, id: WindowId) -> Result<(), String> {
         let (_, info) = self.window_by_id(id).ok_or_else(|| format!("close: unknown window {}", id.0))?;
+        if info.window.is_x11() {
+            let window = info.window.clone();
+            return self.x11_close(&window);
+        }
         let toplevel = info.window.toplevel().ok_or_else(|| format!("close: window {} has no toplevel", id.0))?;
         toplevel.send_close();
         Ok(())
@@ -348,22 +375,10 @@ impl State {
     /// geometry is the frame (the client rectangle when it has none), the
     /// one the foreign-toplevel and workspace clients see too.
     fn _window_view(&self, wl: &WlSurface, info: &WindowInfo) -> WindowView {
-        let (app_id, title) = with_states(wl, |states| {
-            let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return (String::new(), String::new()) };
-            match data.lock() {
-                Ok(attrs) => (attrs.app_id.clone().unwrap_or_default(), attrs.title.clone().unwrap_or_default()),
-                Err(_) => {
-                    opusdm_ipc::err_log!(LOG_TAG, "window {}: toplevel data lock poisoned, no title", info.id.0);
-                    (String::new(), String::new())
-                }
-            }
-        });
+        let (app_id, title) = window_names(&info.window, wl);
         let (x, y) = self.space.element_location(&info.window).map(|p| (p.x, p.y)).or(info.last_position).unwrap_or_default();
         let size = info.window.geometry().size;
-        let activated = info
-            .window
-            .toplevel()
-            .is_some_and(|t| t.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Activated)));
+        let activated = window_activated(&info.window);
         WindowView {
             id: info.id.0,
             app_id,
@@ -439,7 +454,7 @@ impl State {
 
     /// The info of the toplevel `window`, if it is in the table.
     fn _info_of(&self, window: &Window) -> Option<&WindowInfo> {
-        self.windows.get(window.toplevel()?.wl_surface())
+        self.windows.get(&window_wl(window)?)
     }
 
     /// The mutable info of the window `id`, if it exists.
@@ -454,11 +469,11 @@ impl State {
         let position = self.space.element_location(window).map(|p| (p.x, p.y));
         self.space.unmap_elem(window);
         window.set_activated(false);
-        let Some(toplevel) = window.toplevel().cloned() else {
-            opusdm_ipc::err_log!(LOG_TAG, "hide: a window of the space has no toplevel, unmapped");
+        let Some(wl) = window_wl(window) else {
+            opusdm_ipc::err_log!(LOG_TAG, "hide: a window of the space has no surface, unmapped");
             return;
         };
-        let wl = toplevel.wl_surface();
+        let wl = &wl;
         match self.windows.get_mut(wl) {
             Some(info) => {
                 info.last_position = position;
@@ -468,7 +483,7 @@ impl State {
             None => opusdm_ipc::err_log!(LOG_TAG, "hide: toplevel {} has no window entry", wl.id()),
         }
         self.dismiss_popups_and_grabs(wl);
-        if toplevel.is_initial_configure_sent() {
+        if let Some(toplevel) = window.toplevel().filter(|t| t.is_initial_configure_sent()) {
             toplevel.send_pending_configure();
         }
         opusdm_ipc::debug_log!(LOG_TAG, "toplevel {} hidden at {position:?}", wl.id());
