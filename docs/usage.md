@@ -1346,6 +1346,40 @@ Without a tray, `opusdm-keyring-watch --unlock` opens the password window direct
 unlocked by the login itself the system needs the PAM module (`libpam-gnome-keyring` on Debian and
 Ubuntu) and the login password must be the one of the `login` keyring.
 
+### 3.43 Screen lock (`opusdm-lock`)
+The screen locks on **Ctrl+Shift+L**, after 10 minutes without input, before a suspend (lid close
+or any suspend) and on `loginctl lock-session`. The lock screen shows the darkened wallpaper, the
+time and date, your name and a password field. The password is your login password.
+
+- **Dim:** 30 seconds before the lock (at 9:30 by default) the screen dims; any input undims it
+  without a password. Under X11 the dim works only on a laptop backlight; with an external
+  monitor only, nothing dims (logged once). In the native session the compositor draws the dim.
+- **Monitors off:** after 30 seconds without input on the lock screen the monitors turn off; any
+  input turns them on again. On an external monitor under X11 this is DPMS, not the backlight.
+- **Busy screens:** a video player or browser playing video, and anything that inhibits the screen
+  saver (`org.freedesktop.ScreenSaver` or Wayland idle-inhibit), keeps the screen from dimming or
+  locking on idle. The hotkey and the suspend lock still work.
+- **Wrong passwords:** after 3 wrong ones you wait 5 seconds, doubling up to 60 seconds.
+- **Change the times:** Settings, Behavior: dim after, lock after (0 = never on idle), lock before
+  suspend, monitors off after. Press Save; the hub applies them at once.
+- **Change the hotkey:** it is the function `builtin-lock` in the hotkeys settings, like any
+  other hotkey. An existing `hotkeys.json` gets Ctrl+Shift+L once at the first start, only when
+  the key is free; if you removed or moved it, it is not added again.
+- **PAM:** the password is checked by the PAM service `opusdm-lock`, the file
+  `/etc/pam.d/opusdm-lock` (`@include common-auth` and `common-account`), installed by
+  `install.sh` and by the `opusdm` .deb. If the file is missing the locker uses the `login`
+  service and logs it. If `/etc/nologin` exists, `login` refuses everybody, so every password
+  looks wrong: remove the file or install `opusdm-lock`.
+- **Not locked, not hidden:** the lock hides the desktop, not what runs. Programs keep running
+  (music keeps playing, downloads go on); other VTs and SSH logins are separate sessions; in the
+  native session Ctrl+Alt+Fn switches VT while locked. Notifications are held, not shown, and
+  are in the history after the unlock. A screen share or a window cast is frozen while locked.
+  The lock protects against people at the keyboard, not against programs already running as you.
+- **X11 limits:** if the locker crashes the desktop shows for a moment until the hub restarts
+  it (the native session stays black). A window that raises itself faster than every 50 ms can
+  show above the locker for an instant. The dim needs a laptop backlight; an external
+  monitor only turns off (DPMS).
+
 ---
 
 ## 4. Keyboard Shortcuts Reference

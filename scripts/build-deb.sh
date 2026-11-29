@@ -12,7 +12,7 @@
 # interchangeable:
 #   /opt/opusdm/{bin,config,themes,opusdm-session}
 #   /usr/share/{themes,applications,icons}, the X11 session entry and a
-#   /usr/bin/opusdm-* link for every command.
+#   /usr/bin/opusdm-* link for every command, /etc/pam.d/opusdm-lock.
 # A second package, opusdm-compositor, carries the native session: the
 # opusdm-compositor binary, opusdm-session-native, the "OpusDM (native)"
 # login entry and the screen sharing portal files. It depends on opusdm (same
@@ -80,6 +80,10 @@ install -m 755 "$DIST/opusdm-session" "$ROOT$PREFIX/"
 for f in "$ROOT$PREFIX"/bin/opusdm-*; do
     ln -s "$PREFIX/bin/$(basename "$f")" "$ROOT/usr/bin/$(basename "$f")"
 done
+
+# PAM service of the screen locker (opusdm-lock), same file install.sh writes
+mkdir -p "$ROOT/etc/pam.d"
+install -m 644 "$DIST/opusdm-lock.pam" "$ROOT/etc/pam.d/opusdm-lock"
 
 # Openbox theme, icon and the hidden per-app desktop entries
 cp -r "$DIST/share/." "$ROOT/usr/share/"

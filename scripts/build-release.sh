@@ -5,7 +5,7 @@
 #   bin/      opusdm-hub, opusdm-lister, opusdm-settings, opusdm-dock, opusdm-run,
 #             opusdm-shot, opusdm-terminal, opusdm-player, opusdm-viewer, opusdm-input-config, opusdm-screen, opusdm-apps-editor,
 #             opusdm-network-manager, opusdm-printer-manager, opusdm-bluetooth-manager, opusdm-polkit, opusdm-notify, opusdm-keyring-watch,
-#             opusdm-applets, opusdm-applet-browser, opusdm-share-chooser,
+#             opusdm-applets, opusdm-applet-browser, opusdm-share-chooser, opusdm-lock,
 #             opusdm-compositor
 #             (the hub finds opusdm-lister next to itself, keep them together)
 #   config/   openbox-rc.xml, picom.conf, opusdmnative-portals.conf,
@@ -16,6 +16,8 @@
 #   opusdm-session            X11 session script (Openbox + picom + opusdm-hub)
 #   opusdm-session-native     native session script (opusdm-compositor --drm, started
 #                             on a VT, + opusdm-hub as its startup command)
+#   opusdm-lock.pam           PAM service of the screen locker (install.sh installs it as
+#                             /etc/pam.d/opusdm-lock)
 #   opusdm.desktop            "OpusDM (X11)" xsession entry template
 #   opusdm-native.desktop     "OpusDM (native)" wayland-session entry template
 #                             (install.sh installs it, with opusdm-session-native,
@@ -26,7 +28,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 DIST="$REPO_ROOT/dist"
-BINARIES="opusdm-hub opusdm-lister opusdm-settings opusdm-dock opusdm-run opusdm-shot opusdm-terminal opusdm-player opusdm-viewer opusdm-input-config opusdm-screen opusdm-apps-editor opusdm-network-manager opusdm-printer-manager opusdm-bluetooth-manager opusdm-polkit opusdm-notify opusdm-keyring-watch opusdm-applets opusdm-applet-browser opusdm-share-chooser"
+BINARIES="opusdm-hub opusdm-lister opusdm-settings opusdm-dock opusdm-run opusdm-shot opusdm-terminal opusdm-player opusdm-viewer opusdm-input-config opusdm-screen opusdm-apps-editor opusdm-network-manager opusdm-printer-manager opusdm-bluetooth-manager opusdm-polkit opusdm-notify opusdm-keyring-watch opusdm-applets opusdm-applet-browser opusdm-share-chooser opusdm-lock"
 
 cd "$REPO_ROOT"
 
@@ -57,6 +59,9 @@ if [ ! -x "$src" ]; then
     exit 1
 fi
 cp "$src" "$DIST/bin/opusdm-compositor"
+
+# PAM service of the screen locker (installed as /etc/pam.d/opusdm-lock)
+cp "$REPO_ROOT/opusdm-lock.pam" "$DIST/opusdm-lock.pam"
 
 # Folder opener behind the opusdm-lister.desktop entry (inode/directory)
 cp "$REPO_ROOT/scripts/opusdm-open-folder" "$DIST/bin/opusdm-open-folder"
@@ -341,6 +346,12 @@ $SUDO mkdir -p /usr/share/icons/hicolor/scalable/apps
 $SUDO cp "$HERE"/share/icons/hicolor/scalable/apps/*.svg /usr/share/icons/hicolor/scalable/apps/
 $SUDO gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 echo "Installed to $PREFIX"
+
+# PAM service of the screen locker: without it opusdm-lock falls back to the
+# "login" service (logged), so a failure here is not fatal but is said
+$SUDO mkdir -p /etc/pam.d
+$SUDO install -m 644 "$HERE/opusdm-lock.pam" /etc/pam.d/opusdm-lock \
+    || echo "install: warning: could not write /etc/pam.d/opusdm-lock, the screen lock will use the login PAM service" >&2
 
 # Session entries and script of the labwc and Wayfire sessions, removed from
 # OpusDM: take them away on every install, whatever the sessions chosen

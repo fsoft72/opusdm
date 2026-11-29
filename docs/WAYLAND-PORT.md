@@ -361,8 +361,8 @@ closes the window. Load a keymap whose F-keys are `ONE_LEVEL` first
 and `XDG_CURRENT_DESKTOP=OpusDMNative:OpusDM` (the X11
 session keeps `OpusDM`), unsets `GDK_BACKEND`, stops KDE's wallet
 daemons, copies `config/opusdmnative-portals.conf` to
-`~/.config/xdg-desktop-portal/` the first time (never touching the user's
-`opusdm-portals.conf`), then runs
+`~/.config/xdg-desktop-portal/` the first time (the native session has its own
+portals file; the removed `opusdm-portals.conf` is neither read nor copied), then runs
 `exec opusdm-compositor --drm --startup "<script> --hub"` with its output in
 `~/.local/state/opusdm/compositor.log` (the previous run's is kept as
 `compositor.log.1`). `OPUSDM_DEBUG=1`, or an empty file
@@ -421,9 +421,9 @@ Only the native session shares the screen. `XDG_CURRENT_DESKTOP` is
 `OpusDMNative:OpusDM`: `xdg-desktop-portal` tries the names in order (checked with 1.21.1: with both
 files in `~/.config/xdg-desktop-portal/` it logs `Using portal configuration
 file '.../opusdmnative-portals.conf' for desktop 'opusdmnative'`), so it
-finds `~/.config/xdg-desktop-portal/opusdmnative-portals.conf` (the content of
-`opusdm-portals.conf` plus `org.freedesktop.impl.portal.ScreenCast=wlr`) before
-`opusdm-portals.conf`, and `xdg-desktop-portal-wlr` reads
+finds `~/.config/xdg-desktop-portal/opusdmnative-portals.conf` (the session's own
+file, with `org.freedesktop.impl.portal.ScreenCast=wlr`), and
+`xdg-desktop-portal-wlr` reads
 `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`:
 
     [screencast]
@@ -445,9 +445,9 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   in `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`, the portals file in
   `/opt/opusdm/config/`, and `Recommends: xdg-desktop-portal-wlr`. The `opusdm`
   package only gains `opusdm-share-chooser`.
-- `opusdmnative-portals.conf` is a full copy of `opusdm-portals.conf` plus the
-  ScreenCast line: later edits of the user's `opusdm-portals.conf` are not
-  mirrored. `install.sh` and the `opusdm-compositor` .deb both write
+- `opusdmnative-portals.conf` is the native session's own portals file
+  (`opusdm-portals.conf` was removed with the labwc and Wayfire sessions and
+  nothing reads or copies it any more). `install.sh` and the `opusdm-compositor` .deb both write
   `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`. The .deb ships it as a plain
   file, NOT a conffile (there is no `DEBIAN/conffiles`): a package upgrade and
   `install.sh` both overwrite local edits, and nobody gets a conffile prompt.
@@ -489,3 +489,36 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   missing and portal-wlr stops with "Compositor supports neither
   ext_image_copy_capture or wlr_screencopy". A sandbox for screen sharing needs
   a host with a render node (for example a headless compositor).
+
+## Screen lock (native session)
+
+Design: `docs/superpowers/specs/2026-11-29-screen-lock-design.md`. The hub owns
+the lock controller (state Unlocked / Dimmed / Locked, triggers, the locker
+child); the compositor only enforces the lock.
+
+- `opusdm-lock` is the locker (a GTK4 program in the `opusdm` package). It
+  checks the password through PAM (service `opusdm-lock`, file
+  `/etc/pam.d/opusdm-lock`; `install.sh` and the `opusdm` .deb install it;
+  `login` is the fallback, logged).
+- Lock mode in the compositor (`lock/enter {"pid": ...}`, IPC from the hub
+  only): every output is solid black plus the surfaces of the locker's pid;
+  windows, layers (panel, dock, notifications), menus, the switcher and the
+  other clients' pointer are not drawn; keyboard and pointer go only to the
+  locker; hub hotkeys are not sent; new windows map hidden; xdg-activation and
+  foreign-toplevel requests that would raise or focus are refused (logged).
+  VT switching (Ctrl+Alt+Fn) and the compositor's quit still work.
+- The hub sends `lock/enter {"pid": null}` first (black at once, no locker
+  yet), then the pid when the locker is up, and again at every compositor
+  connection. The compositor sends `{"event":"lock","state":"black"}` when
+  every output drew a black frame (the safe point before a suspend), `shown`
+  when the locker is on screen, and `locker-gone {pid}` when it dies (the hub
+  restarts it; the screen stays black meanwhile).
+- Idle: the compositor dims, then asks the hub to lock (`idle/set`, values from
+  Settings, Behavior); Wayland idle-inhibit and the count of
+  `org.freedesktop.ScreenSaver` inhibitors the hub serves (`idle/inhibit
+  {"count"}`) hold the timers. Monitors turn off after a few seconds on the
+  lock screen (`outputs/power`) and any input wakes them.
+- Suspend: the hub takes a logind `delay` inhibitor for `sleep`, locks on
+  `PrepareForSleep(true)` and releases the inhibitor at the `black` event.
+- Verified in the nested sandbox only; the DRM paths (lock while paused or
+  powered off, lid, real suspend) are owner steps.

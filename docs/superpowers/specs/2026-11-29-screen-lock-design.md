@@ -101,6 +101,10 @@ Today OpusDM has no screen lock at all, in either session; closing the lid suspe
 - Sandbox: nested native and run-x11 in a private Xvfb: hotkey lock, wrong then right password, idle dim and lock with short timers, locker killed and restarted, screenshots opened. PAM in the sandbox uses a test service file pointing at a test module or the owner-free `pam_permit` only inside the sandbox (never the real service with a real password typed by an agent).
 - Owner steps (real hardware): lid close and open, suspend from the menu, idle 10 minutes, wrong / right password, external monitor, monitors off and on, VT switch while locked, a video playing (no dim), a shared window while locked; both sessions.
 
+## Trust model
+
+The lock protects against people at the keyboard, not against code already running as the user (the same as other lockers). Any process of the same user can connect to the compositor IPC socket and become the hub (and so send `lock/enter`, `lock/exit` or quit), or kill the locker; the hub then restarts the locker, but a hostile process of the user can also unlock by speaking the hub protocol. Same-user trust is the boundary: the socket lives in the user's `XDG_RUNTIME_DIR` (mode 0700) and the compositor does not tell programs of the same user apart.
+
 ## Builder check (done)
 
 A builder read this document; its three questions (hub death while locked, inhibitors from D-Bus in native, logind's 5 s suspend delay) are settled as Claude's calls below and folded into Design.
