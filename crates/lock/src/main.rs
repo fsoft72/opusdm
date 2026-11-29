@@ -35,15 +35,14 @@ const X11_RESTACK_EVERY: Duration = Duration::from_secs(1);
 const FOCUS_ERROR_AFTER: u32 = 3;
 /// After that, an error line every this many failed attempts.
 const FOCUS_ERROR_EVERY: u32 = 60;
-/// Shortest gap between two restacks caused by root events.
-const RESTACK_MIN_GAP: Duration = Duration::from_millis(50);
-/// A "keeps going above" line every this many event-driven restacks.
-const RAISE_WAR_LOG_EVERY: u32 = 100;
 /// After a map, the X11 placement is repeated at these delays (ms).
 const X11_PLACE_DELAYS_MS: [u64; 4] = [0, 50, 250, 1000];
 /// How long the sandbox-only fake authenticator takes to answer.
 #[cfg(debug_assertions)]
 const FAKE_CHECK_DELAY: Duration = Duration::from_secs(2);
+
+/// Time after the last locker window map before the lock counts as shown.
+const SHOWN_SETTLE: Duration = Duration::from_millis(250);
 
 /// Command line usage.
 const USAGE: &str = "usage: opusdm-lock --hub-sock <path>";
@@ -287,12 +286,16 @@ struct Controller {
     grabbed: Cell<bool>,
     /// Consecutive failed attempts to focus the X11 password window.
     focus_failures: Cell<u32>,
-    /// X11 event-driven restacks: when the last one ran, how many so far,
-    /// and whether a deferred one is queued.
-    last_event_restack: Cell<std::time::Instant>,
-    event_restacks: Cell<u32>,
-    restack_pending: Cell<bool>,
+    /// Rate limit and war counter of the X11 event-driven restacks.
+    restack_limiter: RefCell<x11grab::RestackLimiter>,
     shown_sent: Cell<bool>,
+    /// The current window set is mapped, painted and settled (reset by a
+    /// rebuild).
+    coverage_confirmed: Cell<bool>,
+    /// A delayed `maybe_shown` is queued.
+    shown_check_pending: Cell<bool>,
+    /// When a locker window was last mapped.
+    last_map: Cell<std::time::Instant>,
     unlocking: Cell<bool>,
     pid_file: Option<PathBuf>,
 }
@@ -396,11 +399,29 @@ impl Controller {
         self.main_loop.quit();
     }
 
-    /// Send `Shown` once the lock is complete: every window painted and, on
-    /// X11, both grabs held.
-    fn maybe_shown(&self) {
-        if self.shown_sent.get() || !self.painted.get() { return; }
+    /// Send `Shown` once the lock is complete: every window mapped and
+    /// painted, on X11 both grabs held, and `SHOWN_SETTLE` passed since the
+    /// last map (a compositor fade-in, picom's ~160 ms, has finished). After a
+    /// rebuild the same check confirms the coverage again (logged, no new
+    /// message).
+    fn maybe_shown(self: &Rc<Self>) {
+        if self.coverage_confirmed.get() || !self.painted.get() { return; }
         if self.x11.is_some() && !self.grabbed.get() { return; }
+        let since = self.last_map.get().elapsed();
+        if since < SHOWN_SETTLE {
+            if self.shown_check_pending.replace(true) { return; }
+            let c = self.clone();
+            glib::timeout_add_local_once(SHOWN_SETTLE - since, move || {
+                c.shown_check_pending.set(false);
+                c.maybe_shown();
+            });
+            return;
+        }
+        self.coverage_confirmed.set(true);
+        if self.shown_sent.get() {
+            err_log!(LOG_TAG, "the locker windows cover every monitor again (after a rebuild)");
+            return;
+        }
         self.shown_sent.set(true);
         err_log!(LOG_TAG, "lock shown{}", if self.x11.is_some() { " (keyboard and pointer grabbed)" } else { "" });
         if self.hub.send(LockerMsg::Shown).is_err() {
@@ -481,13 +502,16 @@ impl Controller {
                 if let Err(e) = cell.borrow_mut().set_root_size((w, h)) {
                     err_log!(LOG_TAG, "cannot resize the backstop: {e}");
                 }
-                restack = true;
+                // Always: the resize may have changed what is visible.
+                self.restack();
+                continue;
             }
             if !restack { return; }
             // Restacking only when something really is above the locker: a
             // window manager that reorders its own windows below us must not
             // start a raise loop.
-            match cell.borrow().ours_on_top(&ours) {
+            let windows: Vec<u32> = self.view.x11_windows().iter().map(|w| w.0).collect();
+            match cell.borrow().ours_on_top(&windows) {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(e) => err_log!(LOG_TAG, "cannot read the window stack ({e}): restacking anyway"),
@@ -502,25 +526,29 @@ impl Controller {
     /// `RESTACK_MIN_GAP` old, else one deferred restack. A window that keeps
     /// raising itself is logged (once per `RAISE_WAR_LOG_EVERY` restacks).
     fn _restack_allowed_now(self: &Rc<Self>) -> bool {
-        let now = std::time::Instant::now();
-        let since = now.duration_since(self.last_event_restack.get());
-        if since >= RESTACK_MIN_GAP {
-            self.last_event_restack.set(now);
-            let n = self.event_restacks.get().saturating_add(1);
-            self.event_restacks.set(n);
-            if n.is_multiple_of(RAISE_WAR_LOG_EVERY) {
-                err_log!(LOG_TAG, "another window keeps going above the locker ({n} restacks so far)");
+        let step = self.restack_limiter.borrow_mut().on_event(std::time::Instant::now());
+        match step {
+            x11grab::RestackStep::Now { log_war } => {
+                if log_war { self._log_raise_war(); }
+                true
             }
-            return true;
+            x11grab::RestackStep::Queued => false,
+            x11grab::RestackStep::Later(wait) => {
+                let c = self.clone();
+                glib::timeout_add_local_once(wait, move || {
+                    let log_war = c.restack_limiter.borrow_mut().on_deferred(std::time::Instant::now());
+                    if log_war { c._log_raise_war(); }
+                    c.restack();
+                });
+                false
+            }
         }
-        if self.restack_pending.replace(true) { return false; }
-        let c = self.clone();
-        glib::timeout_add_local_once(RESTACK_MIN_GAP - since, move || {
-            c.restack_pending.set(false);
-            c.last_event_restack.set(std::time::Instant::now());
-            c.restack();
-        });
-        false
+    }
+
+    /// The raise-war line (rule 3: a window fighting the locker is visible).
+    fn _log_raise_war(&self) {
+        let n = self.restack_limiter.borrow().count();
+        err_log!(LOG_TAG, "another window keeps going above the locker ({n} restacks so far)");
     }
 
     /// X11: put the backstop and then every locker window on top, focus the
@@ -565,6 +593,10 @@ impl Controller {
     /// Open the windows again for the current monitors.
     fn rebuild(&self, display: &gtk::gdk::Display) {
         let pointer = self.x11.as_ref().and_then(|x| x.placer.as_ref()).and_then(|p| p.borrow().pointer());
+        // The new windows must be painted and settled before the coverage
+        // counts again.
+        self.painted.set(false);
+        self.coverage_confirmed.set(false);
         self.view.rebuild(display, pointer);
     }
 }
@@ -679,6 +711,7 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
             let w = with_ctrl.clone();
             Rc::new(move || {
                 w(&|c| {
+                    c.last_map.set(std::time::Instant::now());
                     if c.x11.is_none() { return; }
                     for delay in X11_PLACE_DELAYS_MS {
                         let c = c.clone();
@@ -709,10 +742,11 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
         painted: Cell::new(false),
         grabbed: Cell::new(false),
         focus_failures: Cell::new(0),
-        last_event_restack: Cell::new(std::time::Instant::now()),
-        event_restacks: Cell::new(0),
-        restack_pending: Cell::new(false),
+        restack_limiter: RefCell::new(x11grab::RestackLimiter::default()),
         shown_sent: Cell::new(false),
+        coverage_confirmed: Cell::new(false),
+        shown_check_pending: Cell::new(false),
+        last_map: Cell::new(std::time::Instant::now()),
         unlocking: Cell::new(false),
         pid_file: write_pid_file(),
     });

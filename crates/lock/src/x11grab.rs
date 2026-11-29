@@ -276,6 +276,84 @@ pub enum RootEvent {
     Stacking(u32),
 }
 
+/// Whether `children` (the root's children, bottom to top, as `QueryTree`
+/// gives them) ends with the backstop (when there is one) and then only
+/// locker `windows`: nothing foreign above the locker, and the backstop
+/// below every locker window.
+pub fn stack_is_ours(children: &[u32], backstop: Option<u32>, windows: &[u32]) -> bool {
+    let n = windows.len() + usize::from(backstop.is_some());
+    if children.len() < n { return false; }
+    let top = &children[children.len() - n..];
+    let (lowest, rest) = match backstop {
+        Some(b) => match top.split_first() {
+            Some((first, rest)) if *first == b => (true, rest),
+            _ => (false, top),
+        },
+        None => (true, top),
+    };
+    lowest && rest.iter().all(|w| windows.contains(w))
+}
+
+/// Shortest gap between two restacks caused by root events.
+pub const RESTACK_MIN_GAP: Duration = Duration::from_millis(50);
+/// A "keeps going above" line every this many event-driven restacks.
+pub const RAISE_WAR_LOG_EVERY: u32 = 100;
+
+/// What to do with a root event that found a window above the locker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestackStep {
+    /// Restack now; `log_war` when this restack is a multiple of
+    /// `RAISE_WAR_LOG_EVERY`.
+    Now { log_war: bool },
+    /// Restack after this delay (one deferred restack is queued).
+    Later(Duration),
+    /// A deferred restack is already queued: nothing to do.
+    Queued,
+}
+
+/// Rate limit and war counter of the event-driven restacks: at most one per
+/// `RESTACK_MIN_GAP`, immediate or deferred, and every restack (both kinds)
+/// is counted.
+#[derive(Debug, Default)]
+pub struct RestackLimiter {
+    last: Option<std::time::Instant>,
+    count: u32,
+    pending: bool,
+}
+
+impl RestackLimiter {
+    /// A root event at `now` found a foreign window above the locker.
+    pub fn on_event(&mut self, now: std::time::Instant) -> RestackStep {
+        if self.pending { return RestackStep::Queued; }
+        let since = self.last.map(|l| now.saturating_duration_since(l));
+        match since {
+            Some(s) if s < RESTACK_MIN_GAP => {
+                self.pending = true;
+                RestackStep::Later(RESTACK_MIN_GAP - s)
+            }
+            _ => RestackStep::Now { log_war: self._record(now) },
+        }
+    }
+
+    /// The deferred restack runs at `now`. Returns `log_war`.
+    pub fn on_deferred(&mut self, now: std::time::Instant) -> bool {
+        self.pending = false;
+        self._record(now)
+    }
+
+    /// Restacks counted so far.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Count one restack at `now`; true on every `RAISE_WAR_LOG_EVERY`th.
+    fn _record(&mut self, now: std::time::Instant) -> bool {
+        self.last = Some(now);
+        self.count = self.count.saturating_add(1);
+        self.count.is_multiple_of(RAISE_WAR_LOG_EVERY)
+    }
+}
+
 /// A window side for an X request (at least 1).
 fn _dim(v: i32) -> u16 {
     u16::try_from(v.max(1)).unwrap_or(u16::MAX)
@@ -366,7 +444,9 @@ impl Placer {
     pub fn set_root_size(&mut self, size: (i32, i32)) -> Result<(), String> {
         self.size = size;
         let Some(wid) = self.backstop else { return Ok(()) };
-        self.place(wid, (0, 0, size.0, size.1))
+        // No stack mode: the caller restacks (backstop below the windows).
+        let aux = ConfigureWindowAux::new().x(0).y(0).width(u32::from(_dim(size.0))).height(u32::from(_dim(size.1)));
+        self.conn.configure_window(wid, &aux).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())
     }
 
     /// The pointer position in root coordinates, `None` when the query fails
@@ -394,13 +474,11 @@ impl Placer {
         self.conn.configure_window(xid, &aux).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())
     }
 
-    /// Whether the topmost children of the root are exactly the windows of
-    /// `ours` (in any order): nothing else is above the locker.
-    pub fn ours_on_top(&self, ours: &[u32]) -> Result<bool, String> {
+    /// Whether the locker is on top in the right order: see
+    /// [`stack_is_ours`].
+    pub fn ours_on_top(&self, windows: &[u32]) -> Result<bool, String> {
         let tree = self.conn.query_tree(self.root).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
-        let n = ours.len().min(tree.children.len());
-        let top = &tree.children[tree.children.len() - n..];
-        Ok(top.iter().all(|w| ours.contains(w)))
+        Ok(stack_is_ours(&tree.children, self.backstop, windows))
     }
 
     /// Mark window `xid` fully opaque (`_NET_WM_WINDOW_OPACITY` = max): a
@@ -463,6 +541,41 @@ mod tests {
         assert_eq!(secs, vec![5, 10, 15, 20], "error at 5 s, then every 5 s: it never gives up");
         assert!(retries >= 10, "about one retry line per second");
         assert_eq!(p.waited(), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn the_stack_check_wants_the_backstop_lowest_and_nothing_above() {
+        let (b, w1, w2, other) = (10, 20, 21, 99);
+        assert!(stack_is_ours(&[1, other, b, w1, w2], Some(b), &[w1, w2]));
+        assert!(stack_is_ours(&[1, other, b, w2, w1], Some(b), &[w1, w2]), "monitor windows in any order");
+        assert!(!stack_is_ours(&[1, b, w1, w2, other], Some(b), &[w1, w2]), "a foreign window on top");
+        assert!(!stack_is_ours(&[1, w1, w2, b], Some(b), &[w1, w2]), "backstop above the windows");
+        assert!(!stack_is_ours(&[1, w1, b, w2], Some(b), &[w1, w2]));
+        assert!(stack_is_ours(&[other, w1], None, &[w1]));
+        assert!(!stack_is_ours(&[w1], Some(b), &[w1]), "fewer children than ours");
+    }
+
+    #[test]
+    fn a_raise_war_is_counted_and_logged_on_the_deferred_path_too() {
+        use std::time::Instant;
+        let mut l = RestackLimiter::default();
+        let t0 = Instant::now();
+        assert_eq!(l.on_event(t0), RestackStep::Now { log_war: false });
+        // A window that raises itself 20 ms after every restack: always deferred.
+        let mut t = t0;
+        let mut logs = 0;
+        for _ in 0..250 {
+            let event = t + Duration::from_millis(20);
+            let RestackStep::Later(wait) = l.on_event(event) else { panic!("expected a deferred restack") };
+            assert_eq!(wait, Duration::from_millis(30));
+            assert_eq!(l.on_event(event + Duration::from_millis(1)), RestackStep::Queued);
+            t = event + wait;
+            if l.on_deferred(t) { logs += 1; }
+        }
+        assert_eq!(l.count(), 251);
+        assert_eq!(logs, 2, "logged at 100 and 200");
+        // A quiet gap: the next event restacks at once.
+        assert!(matches!(l.on_event(t + Duration::from_secs(1)), RestackStep::Now { .. }));
     }
 
     #[test]
