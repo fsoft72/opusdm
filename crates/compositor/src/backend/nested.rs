@@ -374,7 +374,10 @@ fn _render(frame: &mut Frame, state: &mut State) {
     }
     let Frame { backend, damage, errors, presented, scene, capture_arrow, .. } = frame;
     let parts = scene.parts(state, errors);
-    _render_window(backend, damage, presented, state, &parts, errors);
+    if _render_window(backend, damage, presented, state, &parts, errors) {
+        let output = state.outputs.primary().clone();
+        state.lock_frame_drawn(&output);
+    }
     service_captures(backend.renderer(), state, &parts, errors, capture_arrow.as_ref());
 }
 
@@ -393,7 +396,8 @@ fn _capture_arrow() -> Option<MemoryRenderBuffer> {
 /// Draws the scene `parts` and the client surfaces into the host window:
 /// binds, renders the elements in stacking order through the damage
 /// tracker and submits the damage. A failure is logged (rate limited) and
-/// the frame is skipped.
+/// the frame is skipped. Returns whether the window shows this scene (drawn
+/// and submitted, or nothing changed since the last frame).
 fn _render_window(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
     damage: &mut OutputDamageTracker,
@@ -401,7 +405,7 @@ fn _render_window(
     state: &State,
     parts: &SceneParts,
     errors: &mut ErrorThrottle,
-) {
+) -> bool {
     // The buffer age can only be asked while the window surface is current.
     // Smithay's `bind` does not make it current (only rendering does), and
     // an import or a frame with no damage may leave the context on no
@@ -409,27 +413,40 @@ fn _render_window(
     // ERROR. In that case the age is unknown, 0 (full redraw), without
     // asking.
     if let Err(e) = backend.bind() {
-        return errors.log("frame bind", &e.to_string());
+        errors.log("frame bind", &e.to_string());
+        return false;
     }
     let current = backend.egl_surface().is_current();
     let age = if *presented && current { backend.buffer_age().unwrap_or(0) } else { 0 };
     let rendered = {
         let (renderer, mut framebuffer) = match backend.bind() {
             Ok(bound) => bound,
-            Err(e) => return errors.log("frame bind", &e.to_string()),
+            Err(e) => {
+                errors.log("frame bind", &e.to_string());
+                return false;
+            }
         };
         let output = state.outputs.primary();
         let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, output, errors);
         elements.extend(scene_elements(renderer, state, output, parts, errors));
         match damage.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => result.damage.cloned(),
-            Err(e) => return errors.log("frame render_output", &format!("{e:?}")),
+            Err(e) => {
+                errors.log("frame render_output", &format!("{e:?}"));
+                return false;
+            }
         }
     };
-    let Some(rects) = rendered else { return };
+    let Some(rects) = rendered else { return true };
     match backend.submit(Some(&rects)) {
-        Ok(()) => *presented = true,
-        Err(e) => errors.log("frame submit", &e.to_string()),
+        Ok(()) => {
+            *presented = true;
+            true
+        }
+        Err(e) => {
+            errors.log("frame submit", &e.to_string());
+            false
+        }
     }
 }
 

@@ -205,4 +205,18 @@ impl IpcWatch {
             }
         }
     }
+
+    /// The next `lock` event other than `black` (the "every output drew
+    /// the lock" event, sent shortly after each first `lock/enter`), within
+    /// `timeout`.
+    pub fn wait_for_lock(&mut self, timeout: Duration) -> Option<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let value = self.wait_for_event("lock", left)?;
+            if value["state"] != "black" {
+                return Some(value);
+            }
+        }
+    }
 }

@@ -175,7 +175,13 @@ fn _run(state: &mut State, req: &Request, from_hub: bool) -> Result<Value, Strin
         "desktops/set-count" => Ok(json!({"count": state.set_desktop_count(_u32(data, "count")?)})),
         "lock/enter" => {
             _hub_only(from_hub, "lock/enter")?;
-            state.lock_enter(_u32(data, "pid")?).map(|_| json!({}))
+            // An explicit `"pid": null` = the lock with no locker yet; a
+            // missing pid is still an error.
+            let pid = match data.get("pid") {
+                Some(Value::Null) => None,
+                _ => Some(_u32(data, "pid")?),
+            };
+            state.lock_enter(pid).map(|_| json!({}))
         }
         "lock/exit" => {
             _hub_only(from_hub, "lock/exit")?;

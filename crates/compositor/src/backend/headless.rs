@@ -152,6 +152,10 @@ fn new_headless_output(name: &str, size: (i32, i32)) -> smithay::output::Output 
 fn _tick(data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
     if stop_on_quit(data, signal) { return TimeoutAction::Drop; }
     _service_captures(&mut data.state);
+    // Headless has no screen: each tick counts as a drawn frame of every
+    // output (the scene is what `debug/scene` reports).
+    let outputs: Vec<_> = data.state.outputs.iter().cloned().collect();
+    for output in &outputs { data.state.lock_frame_drawn(output); }
     data.state.send_frames();
     housekeeping(data);
     TimeoutAction::ToDuration(TICK)

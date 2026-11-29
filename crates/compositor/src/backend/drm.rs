@@ -751,15 +751,19 @@ fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
     }
     let parts = scene.parts(&mut data.state, errors);
     let mut primary_drawn = false;
+    let mut drawn = Vec::new();
     for out in outputs.iter_mut() {
         let wanted = match only {
             Some(crtc) => out.crtc == crtc,
             None => out.pending_since.is_none(),
         };
         if !wanted { continue; }
-        _render(out, renderer, &data.state, cursor.as_ref(), &parts, errors);
+        if _render(out, renderer, &data.state, cursor.as_ref(), &parts, errors) {
+            drawn.push(out.output.clone());
+        }
         primary_drawn |= out.output == primary;
     }
+    for output in &drawn { data.state.lock_frame_drawn(output); }
     if primary_drawn || !has_primary {
         service_captures(renderer, &mut data.state, &parts, errors, cursor.as_ref());
         data.state.send_frames();
@@ -770,7 +774,8 @@ fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
 /// Renders the scene of `out` with the cursor in front through its
 /// `DrmCompositor` and queues the frame when something changed (its vblank
 /// is then awaited). A failure is logged (rate limited) and the frame is
-/// skipped.
+/// skipped. Returns whether the output shows this scene (rendered, queued
+/// or unchanged).
 fn _render(
     out: &mut DrmOutput,
     renderer: &mut GlesRenderer,
@@ -778,20 +783,25 @@ fn _render(
     cursor: Option<&MemoryRenderBuffer>,
     parts: &super::scene::SceneParts,
     errors: &mut ErrorThrottle,
-) {
+) -> bool {
     let mut elements = _pointer_elements(renderer, state, &out.output, cursor, errors);
     elements.extend(scene_elements(renderer, state, &out.output, parts, errors));
     let changed = match out.compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::empty()) {
         Ok(result) => !result.is_empty,
         Err(e) => {
             errors.log("frame render", &e.to_string());
-            false
+            return false;
         }
     };
-    if changed {
-        match out.compositor.queue_frame(()) {
-            Ok(()) => out.pending_since = Some(Instant::now()),
-            Err(e) => errors.log("frame queue", &e.to_string()),
+    if !changed { return true; }
+    match out.compositor.queue_frame(()) {
+        Ok(()) => {
+            out.pending_since = Some(Instant::now());
+            true
+        }
+        Err(e) => {
+            errors.log("frame queue", &e.to_string());
+            false
         }
     }
 }

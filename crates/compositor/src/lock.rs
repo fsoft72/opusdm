@@ -22,7 +22,11 @@
 //! locker goes (every Wayland client of its pid seen so far disconnected,
 //! or its pid is dead or a zombie) the lock stays with
 //! black outputs and no input target, the pid is forgotten (a reused pid
-//! never becomes the locker) and the hub gets `locker-gone`; an output
+//! never becomes the locker) and the hub gets `locker-gone` (with that
+//! pid); `lock/enter {"pid": null}` is the same lock with no locker yet
+//! (the hub sends it before it starts one; `black` tells the hub when every
+//! output drew the lock, counted by the backends through
+//! `lock_frame_drawn`, plain output names); an output
 //! added while locked is black (the scene of every output asks the same
 //! state), an output removed takes nothing of the lock with it.
 //!
@@ -74,6 +78,13 @@ pub struct LockState {
     /// last `lock/enter`): the keyboard then stays on the locker window it
     /// is on, instead of following the pointer's output.
     user_input: bool,
+    /// Names of the outputs whose screen drew a frame since the lock went
+    /// on (every such frame is the black backdrop plus the locker).
+    black_drawn: Vec<String>,
+    /// True once `{"event":"lock","state":"black"}` was sent for this lock.
+    black_sent: bool,
+    /// True once the missing hub was logged for the pending `black`.
+    black_no_hub_logged: bool,
 }
 
 impl LockState {
@@ -129,17 +140,25 @@ impl State {
 
     /// `lock/enter {"pid"}` from the hub: turns the lock mode on with the
     /// locker `pid` (a second call while locked replaces the locker: the
-    /// hub restarted it or adopted the lock). The first call closes the
+    /// hub restarted it or adopted the lock). `pid` `None` (`"pid": null`)
+    /// is the lock with no locker: black on every output and no input
+    /// target (the VT keys and the quit binding still work); the hub sends
+    /// it before it starts the locker, and the locker comes later with its
+    /// own `lock/enter`. `{"event":"lock","state":"black"}` tells the hub
+    /// once every output drew a frame of the lock. The first call closes the
     /// window menu and the switcher, ends a drag and every grab, sets the
     /// default cursor and holds the captures; every call shows the locker
     /// windows (whatever their desktop), gives the locker the keyboard and
     /// the pointer (none when it has no window yet: the desktop has
     /// neither) and waits for its windows to send `shown` again.
-    pub fn lock_enter(&mut self, pid: u32) -> Result<(), String> {
-        let pid = check_locker_pid(pid, std::process::id())?;
+    pub fn lock_enter(&mut self, pid: Option<u32>) -> Result<(), String> {
+        let pid = match pid {
+            Some(pid) => Some(check_locker_pid(pid, std::process::id())?),
+            None => None,
+        };
         let first = !self.lock.on;
         self.lock.on = true;
-        self.lock.pid = Some(pid);
+        self.lock.pid = pid;
         self.lock.shown_sent = false;
         self.lock.no_hub_logged = false;
         self.lock.last_pid_check = None;
@@ -156,9 +175,12 @@ impl State {
             self.snap_preview = None;
             self.cursor_status = CursorImageStatus::default_named();
             self.set_capture_hold(CaptureHold::Lock, true);
-            opusdm_ipc::debug_log!(LOG_TAG, "lock: on, locker pid {pid}");
+            self.lock.black_drawn.clear();
+            self.lock.black_sent = false;
+            self.lock.black_no_hub_logged = false;
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: on, locker pid {pid:?}");
         } else {
-            opusdm_ipc::debug_log!(LOG_TAG, "lock: already on, the locker is now pid {pid}");
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: already on, the locker is now pid {pid:?}");
         }
         self.sync_space();
         self.focus_locker();
@@ -358,7 +380,34 @@ impl State {
         if !self.lock.on { return; }
         self._check_locker_alive();
         self._check_lock_focus();
+        self._check_lock_black();
         self._check_lock_shown();
+    }
+
+    /// The screen of `output` drew a frame (the backends call it after a
+    /// successful render): while locked that frame is the lock.
+    pub fn lock_frame_drawn(&mut self, output: &smithay::output::Output) {
+        if !self.lock.on { return; }
+        let name = output.name();
+        if self.lock.black_drawn.contains(&name) { return; }
+        self.lock.black_drawn.push(name);
+    }
+
+    /// Sends `{"event":"lock","state":"black"}` once every output drew a
+    /// frame since the lock went on (with or without a locker); without a
+    /// hub it is logged once and tried again next time.
+    fn _check_lock_black(&mut self) {
+        if self.lock.black_sent { return; }
+        if !self.outputs.iter().all(|o| self.lock.black_drawn.contains(&o.name())) { return; }
+        if !self.ipc.send_to_hub(&json!({"event": "lock", "state": "black"})) {
+            if !self.lock.black_no_hub_logged {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: every output is black but no hub is connected to tell");
+                self.lock.black_no_hub_logged = true;
+            }
+            return;
+        }
+        self.lock.black_sent = true;
+        opusdm_ipc::debug_log!(LOG_TAG, "lock: black drawn on each of {} outputs", self.outputs.iter().count());
     }
 
     /// Forgets a locker whose process is gone and tells the hub
@@ -379,7 +428,7 @@ impl State {
         self.lock.pid = None;
         self.lock.clients.clear();
         opusdm_ipc::err_log!(LOG_TAG, "lock: the locker (pid {pid}) is gone ({why}), the session stays locked (black, no input)");
-        if !self.ipc.send_to_hub(&json!({"event": "lock", "state": "locker-gone"})) {
+        if !self.ipc.send_to_hub(&json!({"event": "lock", "state": "locker-gone", "pid": pid})) {
             opusdm_ipc::err_log!(LOG_TAG, "lock: no hub connected to tell that the locker is gone");
         }
         self.focus_locker();

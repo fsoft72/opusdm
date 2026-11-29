@@ -6710,6 +6710,40 @@ fn while_locked_other_windows_and_layers_are_not_in_the_scene() {
 }
 
 #[test]
+fn a_lock_without_a_locker_is_black_takes_no_input_and_says_black() {
+    let comp = Compositor::start_outputs("1280x800,1280x800+1280+0");
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    let mut hub = lock_hub(&comp);
+    let reply = hub.request("lock/enter", json!({"pid": null}));
+    assert_eq!(reply["ok"], true, "lock/enter with no locker refused: {reply}");
+    let black = hub.wait_for_event("lock", Duration::from_secs(2)).expect("black once every output drew the lock");
+    assert_eq!(black["state"], "black", "{black}");
+    for name in ["HEADLESS-1", "HEADLESS-2"] {
+        let scene = scene_of(&comp, name);
+        assert_eq!((scene["black"].clone(), scene["windows"].clone(), scene["layers"].clone()), (json!(true), json!([]), json!([])), "{name}: {scene}");
+    }
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), None, "no input target without a locker");
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "a"}))["ok"], true);
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 0, "no key reaches the desktop");
+    assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "black is sent once, and no shown without a locker");
+    // The locker comes later: its windows are shown and get the keyboard.
+    let sleeper = NoWindowLocker::start();
+    lock_enter(&mut hub, sleeper.pid());
+    let scene = scene_of(&comp, "HEADLESS-1");
+    assert_eq!(scene["black"], true, "{scene}");
+    assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "no second black for the same lock");
+    lock_exit(&mut hub);
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)), "the window gets the keyboard back after lock/exit");
+    // A new lock sends black again.
+    assert_eq!(hub.request("lock/enter", json!({"pid": null}))["ok"], true);
+    assert_eq!(hub.wait_for_event("lock", Duration::from_secs(2)).expect("black again")["state"], "black");
+}
+
+#[test]
 fn a_new_window_while_locked_stays_hidden_and_unfocused() {
     let comp = Compositor::start();
     let mut c = TestClient::new(&comp);
@@ -6769,8 +6803,9 @@ fn the_locker_dying_keeps_the_lock_and_sends_locker_gone() {
     lock_enter(&mut hub, sleeper.pid());
     sleeper.0.kill().expect("kill the locker");
     sleeper.0.wait().expect("reap the locker");
-    let gone = hub.wait_for_event("lock", Duration::from_secs(3)).expect("a lock event");
+    let gone = hub.wait_for_lock(Duration::from_secs(3)).expect("a lock event");
     assert_eq!(gone["state"], "locker-gone", "{gone}");
+    assert_eq!(gone["pid"], sleeper.0.id(), "locker-gone names the pid: {gone}");
     let scene = scene_of(&comp, "HEADLESS-1");
     assert_eq!((scene["black"].clone(), scene["windows"].clone()), (json!(true), json!([])), "still locked: {scene}");
     assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "a"}))["ok"], true);
@@ -6786,15 +6821,15 @@ fn a_new_hub_connection_gets_locked() {
     lock_enter(&mut hub, sleeper.pid());
     drop(hub);
     let mut second = lock_hub(&comp);
-    let event = second.wait_for_event("lock", Duration::from_secs(2)).expect("a lock event for the new hub");
+    let event = second.wait_for_lock(Duration::from_secs(2)).expect("a lock event for the new hub");
     assert_eq!(event["state"], "locked", "{event}");
     // A plain watcher (the panel) never gets it.
     let mut panel = ipc_watch(&comp);
-    assert!(panel.wait_for_event("lock", LOCKED_QUIET).is_none(), "lock events go to the hub only");
+    assert!(panel.wait_for_lock(LOCKED_QUIET).is_none(), "lock events go to the hub only");
     lock_exit(&mut second);
     drop(second);
     let mut third = lock_hub(&comp);
-    assert!(third.wait_for_event("lock", LOCKED_QUIET).is_none(), "no locked event once unlocked");
+    assert!(third.wait_for_lock(LOCKED_QUIET).is_none(), "no locked event once unlocked");
 }
 
 #[test]
@@ -6886,12 +6921,12 @@ fn shown_is_sent_after_the_locker_has_a_buffer_on_every_output() {
     lock_enter(&mut hub, std::process::id());
     let mut c = TestClient::new(&comp);
     let _first = c.map_toplevel((400, 300));
-    assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "no shown with a locker window on one output of two");
+    assert!(hub.wait_for_lock(LOCKED_QUIET).is_none(), "no shown with a locker window on one output of two");
     // Locker windows cannot be moved while locked: the second one asks for HEADLESS-2 itself.
     let second = c.map_toplevel_fullscreen_on((400, 300), "HEADLESS-2");
-    let shown = hub.wait_for_event("lock", Duration::from_secs(2)).expect("shown once both outputs have a locker window");
+    let shown = hub.wait_for_lock(Duration::from_secs(2)).expect("shown once both outputs have a locker window");
     assert_eq!(shown["state"], "shown", "{shown}");
-    assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "shown is sent once");
+    assert!(hub.wait_for_lock(LOCKED_QUIET).is_none(), "shown is sent once");
     let scene = scene_of(&comp, "HEADLESS-2");
     assert_eq!(scene["black"], true, "{scene}");
     assert_eq!(scene["windows"].as_array().map(Vec::len), Some(2), "both locker windows are in the locked scene: {scene}");
@@ -7028,7 +7063,7 @@ fn a_locker_client_that_disconnects_is_forgotten_at_once() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let gone = loop {
         let left = deadline.checked_duration_since(Instant::now()).expect("locker-gone within 2 s");
-        let event = hub.wait_for_event("lock", left).expect("locker-gone");
+        let event = hub.wait_for_lock(left).expect("locker-gone");
         if event["state"] != "shown" { break event; }
     };
     assert_eq!(gone["state"], "locker-gone", "{gone}");
