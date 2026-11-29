@@ -40,6 +40,7 @@ fn run_tool(app_id: &str, open: fn(&gtk4::Application)) -> gtk4::glib::ExitCode 
     app.connect_activate(move |app| {
         let settings = opusdm_ipc::settings::load_settings("opusdm-lister");
         opusdm_ui::apply_theme_mode(settings.appearance.theme_mode);
+        opusdm_ui::apply_title_height(settings.appearance.title_height_px());
         let provider = gtk4::CssProvider::new();
         provider.load_from_data(&theme::generate_css(&settings));
         gtk4::style_context_add_provider_for_display(

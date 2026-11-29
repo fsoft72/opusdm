@@ -57,6 +57,7 @@ pub fn run(connected: Connected, start: PathBuf, select: Vec<String>) -> glib::E
         // not be called any earlier - it panics with "GTK has not been
         // initialized" before this point.
         opusdm_ui::apply_theme_mode(st.settings.appearance.theme_mode);
+        opusdm_ui::apply_title_height(st.settings.appearance.title_height_px());
         let ui = build_window(app, st.client.clone(), st.id, st.roles.clone(), st.settings.clone(), st.bindings.clone(), st.formats.clone(), st.functions.clone());
         // The widget handlers only hold a `Weak<Ui>`: this is the strong
         // reference that keeps the window alive until the app quits.
@@ -958,28 +959,6 @@ fn wire_icon_view(ui: &Rc<Ui>, view_toggle: &gtk::ToggleButton) {
     }
 }
 
-/// CSS class of the main Lister window, the scope of the compact title bar rules.
-const LISTER_WINDOW_CLASS: &str = "opus-lister-window";
-
-/// Title bar rules of the main Lister window: a header bar exactly 24 px
-/// high (the GTK default is 46 px). The children lose their vertical
-/// padding, margin and minimum height, otherwise they keep the bar at 30 px.
-const COMPACT_TITLEBAR_CSS: &str = "window.opus-lister-window headerbar { min-height: 24px; padding-top: 0; padding-bottom: 0; } \
-     window.opus-lister-window headerbar * { min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; }";
-
-/// Make the title bar of `window` lower, with a style provider of its own so
-/// the colour reloads of the Lister never drop it.
-fn _compact_titlebar(window: &gtk::ApplicationWindow) {
-    window.add_css_class(LISTER_WINDOW_CLASS);
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(COMPACT_TITLEBAR_CSS);
-    gtk::style_context_add_provider_for_display(
-        &gdk::Display::default().expect("no default GDK display: cannot run without one"),
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-}
-
 /// Build the Lister window: lay out the widgets, create the `Ui` and wire
 /// every signal to it.
 #[allow(clippy::too_many_arguments)]
@@ -999,7 +978,6 @@ fn build_window(
         .default_width(800)
         .default_height(600)
         .build();
-    _compact_titlebar(&window);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
     let stat = build_stat_bar();

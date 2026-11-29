@@ -371,7 +371,6 @@ pub enum ThemeMode {
 /// background) - those live in [`crate::theme::Theme`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[derive(Default)]
 pub struct Appearance {
     /// Append an `ls -F` style type character (`/ * @ = |`) to each name.
     pub type_indicators: bool,
@@ -382,6 +381,39 @@ pub struct Appearance {
     pub theme_window: bool,
     /// Dark or light GTK theme variant, applied application-wide.
     pub theme_mode: ThemeMode,
+    /// Height in pixels of the title bar of the OpusDM GTK windows. A
+    /// preference like `theme_mode` (a theme does not set it). Use
+    /// [`Appearance::title_height_px`], which clamps it into
+    /// [`TITLE_HEIGHT_RANGE`].
+    pub title_height: u32,
+}
+
+/// Title bar height until the user says otherwise (the height of the
+/// compositor's own title bar).
+pub const DEFAULT_TITLE_HEIGHT: u32 = 24;
+
+/// Smallest and largest title bar height, in pixels.
+pub const TITLE_HEIGHT_RANGE: (u32, u32) = (16, 48);
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            type_indicators: false,
+            monospace_list: false,
+            theme_window: false,
+            theme_mode: ThemeMode::default(),
+            title_height: DEFAULT_TITLE_HEIGHT,
+        }
+    }
+}
+
+impl Appearance {
+    /// The title bar height to actually use, clamped into
+    /// [`TITLE_HEIGHT_RANGE`] so a hand-edited settings file cannot make a
+    /// window unusable.
+    pub fn title_height_px(&self) -> u32 {
+        self.title_height.clamp(TITLE_HEIGHT_RANGE.0, TITLE_HEIGHT_RANGE.1)
+    }
 }
 
 
@@ -908,6 +940,20 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_edited_title_height_is_clamped() {
+        let at = |n| Appearance { title_height: n, ..Appearance::default() }.title_height_px();
+        assert_eq!(at(0), TITLE_HEIGHT_RANGE.0);
+        assert_eq!(at(30), 30);
+        assert_eq!(at(10_000), TITLE_HEIGHT_RANGE.1);
+    }
+
+    #[test]
+    fn an_appearance_json_without_title_height_gets_the_default() {
+        let a: Appearance = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
+        assert_eq!(a.title_height, DEFAULT_TITLE_HEIGHT);
+    }
+
+    #[test]
     fn auto_refresh_is_on_by_default() {
         assert!(Behavior::default().auto_refresh);
     }
@@ -924,6 +970,7 @@ mod tests {
     #[test]
     fn appearance_defaults_to_dark_theme_mode() {
         assert_eq!(Appearance::default().theme_mode, ThemeMode::Dark);
+        assert_eq!(Appearance::default().title_height, DEFAULT_TITLE_HEIGHT);
     }
 
     #[test]
@@ -983,6 +1030,7 @@ mod tests {
                 monospace_list: true,
                 theme_window: true,
                 theme_mode: ThemeMode::Light,
+                title_height: DEFAULT_TITLE_HEIGHT,
             },
             behavior: Behavior {
                 auto_refresh: false,

@@ -1,6 +1,7 @@
 //! GTK-wide dark/light theme preference.
 
 use gtk4 as gtk;
+use std::cell::RefCell;
 use opusdm_ipc::{Settings, ThemeMode};
 
 /// Force GTK's own built-in "Adwaita" theme (compiled into libgtk4 itself,
@@ -156,34 +157,52 @@ pub fn chrome_css(mode: ThemeMode) -> String {
          headerbar {{ background-color: {wbg}; background-image: none; color: {fg}; }} \
          notebook > header {{ background-color: {wbg}; background-image: none; }} \
          notebook > header tab {{ background-color: {sbg}; background-image: none; color: {fg}; border: 1px solid {border}; }} \
-         notebook > header tab:checked {{ background-color: {wbg}; background-image: none; }} {compact} ",
+         notebook > header tab:checked {{ background-color: {wbg}; background-image: none; }} ",
         wbg = p.window_bg,
         sbg = p.surface_bg,
         hover = p.surface_hover,
         border = p.surface_border,
         fg = p.text,
         accent = p.accent,
-        compact = COMPACT_TITLEBAR_CSS,
     )
 }
 
-/// Title bar rules of every OpusDM window: a header bar exactly 24 px high
-/// (the GTK default is 46 px, the height of the compositor's own title bar is
-/// 24 px too). The children lose their vertical padding, margin and minimum
+/// Title bar rules for a header bar `height` px high (the GTK default is
+/// 46 px). The children lose their vertical padding, margin and minimum
 /// height, otherwise they keep the bar at about 30 px.
-pub const COMPACT_TITLEBAR_CSS: &str = "headerbar { min-height: 24px; padding-top: 0; padding-bottom: 0; } \
-     headerbar * { min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; }";
+pub fn title_bar_css(height: u32) -> String {
+    format!(
+        "headerbar {{ min-height: {height}px; padding-top: 0; padding-bottom: 0; }} \
+         headerbar * {{ min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; }}"
+    )
+}
 
-/// Install [`COMPACT_TITLEBAR_CSS`] for the default display. For a program
-/// that does not install [`chrome_css`] (the hub and the windows it hosts).
-pub fn install_compact_titlebar() {
+thread_local! {
+    /// The one style provider of the title bar height, created on the first
+    /// [`apply_title_height`] and reloaded in place afterwards. It lives for
+    /// the whole run, on the GTK thread; nothing else holds it.
+    static TITLE_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+}
+
+/// Make the title bar of every window of this program `height` px high,
+/// now and for the windows opened later (a second call reloads the same
+/// provider, so a settings change applies live). The value is clamped into
+/// [`opusdm_ipc::TITLE_HEIGHT_RANGE`]. Call it after GTK is initialised.
+pub fn apply_title_height(height: u32) {
+    let height = height.clamp(opusdm_ipc::TITLE_HEIGHT_RANGE.0, opusdm_ipc::TITLE_HEIGHT_RANGE.1);
     let Some(display) = gtk::gdk::Display::default() else {
-        opusdm_ipc::err_log!("ui", "compact title bar: no default display, title bars keep their size");
+        opusdm_ipc::err_log!("ui", "title height: no default display, title bars keep their size");
         return;
     };
-    let provider = gtk::CssProvider::new();
-    provider.load_from_data(COMPACT_TITLEBAR_CSS);
-    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    TITLE_PROVIDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            provider
+        });
+        provider.load_from_data(&title_bar_css(height));
+    });
 }
 
 /// The full stylesheet of a stand-alone OpusDM program: the chrome for the
@@ -200,6 +219,7 @@ pub fn install_app_css(app_name: &str, extra_css: &str) {
     let settings = opusdm_ipc::settings::load_settings(app_name);
     apply_theme_mode(settings.appearance.theme_mode);
     let Some(display) = gtk::gdk::Display::default() else { return };
+    apply_title_height(settings.appearance.title_height_px());
     let provider = gtk::CssProvider::new();
     provider.load_from_data(&app_css(&settings, extra_css));
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -375,10 +395,9 @@ mod tests {
     }
 
     #[test]
-    fn the_chrome_css_makes_every_title_bar_24_px() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            assert!(chrome_css(mode).contains(COMPACT_TITLEBAR_CSS), "{mode:?} lacks the compact title bar rules");
-        }
-        assert!(COMPACT_TITLEBAR_CSS.contains("min-height: 24px"));
+    fn the_title_bar_css_follows_the_height() {
+        assert!(title_bar_css(24).contains("min-height: 24px"));
+        assert!(title_bar_css(32).contains("min-height: 32px"));
+        assert!(!title_bar_css(32).contains("24px"));
     }
 }
