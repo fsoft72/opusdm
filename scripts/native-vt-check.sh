@@ -128,7 +128,7 @@ cd "$REPO"
 
 # Variables of a running OpusDM session that would point the hub at the live
 # one. Same list as LIVE_SESSION_VARS in run-native.sh.
-LIVE_SESSION_VARS=(OPUSDM_PICOM_BASE OPUSDM_HUB_SOCK OPUSDM_DOCK_SOCK OPUSDM_APPLETS_SOCK OPUSDM_LABWC_RC)
+LIVE_SESSION_VARS=(OPUSDM_PICOM_BASE OPUSDM_HUB_SOCK OPUSDM_DOCK_SOCK OPUSDM_APPLETS_SOCK)
 unset "${LIVE_SESSION_VARS[@]}"
 
 # Seconds after which the compositor is ended (0: never).

@@ -1,5 +1,5 @@
 //! Framing of the private IPC: a 4-byte little-endian length, then that
-//! many bytes of JSON (the Wayfire IPC framing).
+//! many bytes of JSON (length-prefixed JSON).
 
 /// Size of the length header.
 pub const HEADER_LEN: usize = 4;

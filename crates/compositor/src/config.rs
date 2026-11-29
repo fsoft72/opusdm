@@ -48,13 +48,13 @@ pub const BUILTIN_DEFAULTS: [(&str, &str); 20] = [
     ("quit", DEFAULT_QUIT),
 ];
 
-/// Default snap threshold, in pixels (`labwc-rc.xml` `<range>`).
+/// Default snap threshold, in pixels (`<range>` of the native config).
 pub const DEFAULT_SNAP_THRESHOLD: u32 = 10;
 
 /// Accepted range of the snap threshold, in pixels, inclusive.
 pub const SNAP_THRESHOLD_RANGE: (u32, u32) = (0, 100);
 
-/// Default title bar layout (labwc syntax: the buttons left of `:` go on
+/// Default title bar layout (native config syntax: the buttons left of `:` go on
 /// the left, the ones right of it on the right).
 pub const DEFAULT_TITLE_LAYOUT: &str = "close,iconify,max:";
 
@@ -136,7 +136,7 @@ pub struct CompositorConfig {
     /// Distance in pixels from a screen edge where a dragged window snaps,
     /// inside `SNAP_THRESHOLD_RANGE`.
     pub snap_threshold: u32,
-    /// Buttons of the title bar, labwc syntax (`close,iconify,max:`).
+    /// Buttons of the title bar, native config syntax (`close,iconify,max:`).
     pub title_layout: String,
 }
 

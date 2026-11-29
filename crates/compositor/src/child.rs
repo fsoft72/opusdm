@@ -7,8 +7,8 @@ use std::process::{Child, Command};
 ///
 /// Children see only this compositor: `DISPLAY` is the display of its own
 /// XWayland (`x11_display`, `:N`) when that one runs, else it is removed (an
-/// X11 app must fail, not open on the host desktop), and the
-/// labwc / Wayfire variables are removed so the hub does not take their paths.
+/// X11 app must fail, not open on the host desktop), and
+/// the host `GDK_BACKEND` is removed too.
 /// The OpusDM overrides of a live session are removed too: with
 /// `OPUSDM_PICOM_BASE` a hub started here would rewrite the user's picom.conf
 /// and signal the live picom, the socket overrides would point it at the live
@@ -22,14 +22,11 @@ pub fn child_env(socket_name: &str, ipc_socket: &str, x11_display: Option<u32>) 
         ("XDG_SESSION_TYPE", Some("wayland".to_string())),
         ("DISPLAY", x11_display.map(|n| format!(":{n}"))),
         ("GDK_BACKEND", None),
-        ("LABWC_PID", None),
-        ("WAYFIRE_SOCKET", None),
         // Keep in sync with LIVE_SESSION_VARS in run-native.sh.
         ("OPUSDM_PICOM_BASE", None),
         ("OPUSDM_HUB_SOCK", None),
         ("OPUSDM_DOCK_SOCK", None),
         ("OPUSDM_APPLETS_SOCK", None),
-        ("OPUSDM_LABWC_RC", None),
     ]
 }
 
@@ -141,8 +138,8 @@ mod tests {
         assert!(env.contains(&("WAYLAND_DISPLAY", Some("wayland-3".into()))));
         assert!(env.contains(&("OPUSDM_COMPOSITOR_SOCKET", Some("/run/user/1/opusdm-compositor-wayland-3.sock".into()))));
         assert!(env.contains(&("XDG_SESSION_TYPE", Some("wayland".into()))));
-        let live_session = ["OPUSDM_PICOM_BASE", "OPUSDM_HUB_SOCK", "OPUSDM_DOCK_SOCK", "OPUSDM_APPLETS_SOCK", "OPUSDM_LABWC_RC"];
-        for gone in ["DISPLAY", "GDK_BACKEND", "LABWC_PID", "WAYFIRE_SOCKET"].into_iter().chain(live_session) {
+        let live_session = ["OPUSDM_PICOM_BASE", "OPUSDM_HUB_SOCK", "OPUSDM_DOCK_SOCK", "OPUSDM_APPLETS_SOCK"];
+        for gone in ["DISPLAY", "GDK_BACKEND"].into_iter().chain(live_session) {
             assert!(env.contains(&(gone, None)), "{gone} must be removed");
         }
     }

@@ -1,6 +1,6 @@
 //! Private IPC of the compositor: a Unix socket at
 //! `$XDG_RUNTIME_DIR/opusdm-compositor-<WAYLAND_DISPLAY>.sock` (exported to
-//! the children as `OPUSDM_COMPOSITOR_SOCKET`), Wayfire framing (4-byte
+//! the children as `OPUSDM_COMPOSITOR_SOCKET`), length-prefixed framing (4-byte
 //! little-endian length + JSON), one request `{"method", "data"}` and one
 //! reply object at a time; `watch` makes a connection an event stream.
 //!

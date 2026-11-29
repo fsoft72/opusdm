@@ -1,6 +1,6 @@
 //! Harness helpers for the private IPC of the compositor: requests, raw
 //! writes and `watch` event streams over its Unix socket (4-byte
-//! little-endian length + JSON, as Wayfire).
+//! little-endian length + JSON).
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;

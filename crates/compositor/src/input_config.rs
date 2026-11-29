@@ -166,7 +166,7 @@ impl PointerDevice for libinput::Device {
         format!("{} ({})", self.name(), self.sysname())
     }
 
-    /// A pointer with tap to click is a touchpad (as labwc and wlroots
+    /// A pointer with tap to click is a touchpad (as the usual wlroots-style
     /// tell them apart); another pointer is a mouse.
     fn pointer_kind(&self) -> Option<PointerKind> {
         if !self.has_capability(DeviceCapability::Pointer) { return None; }
