@@ -1,6 +1,6 @@
 # OpusDM screen lock (X11 and native) - design
 
-Status: draft for owner approval. Parent: `docs/superpowers/specs/2026-11-25-opusdm-compositor-design.md` (stage 5: screen lock). OpusDM runs only in the X11 session and in its own native compositor session (labwc / Wayfire removed 2026-11-29).
+Status: approved by the owner 2026-11-29. Parent: `docs/superpowers/specs/2026-11-25-opusdm-compositor-design.md` (stage 5: screen lock). OpusDM runs only in the X11 session and in its own native compositor session (labwc / Wayfire removed 2026-11-29).
 
 ## Intent
 
