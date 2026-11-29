@@ -818,7 +818,15 @@ impl Hub {
                     let _ = owner_tx.send(OwnerMsg::Lock(event));
                 });
                 let hub_sock = opusdm_ipc::sockpath::hub_sock_path();
-                let link = if opusdm_ipc::session::is_x11() {
+                // Native first: under opusdm-compositor the hub can look like
+                // an X11 client (`GDK_BACKEND=x11` on Xwayland), and the
+                // compositor owns the lock there.
+                let link = if crate::global_keys_wl::under_native() {
+                    opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: native session: the compositor draws the lock");
+                    let watch = self.wayland_keys.as_ref().and_then(|k| k.native_watch());
+                    crate::lock::locker::SessionLink::Native(crate::lock::native::NativeLink::new(watch))
+                } else if opusdm_ipc::session::is_x11() {
+                    opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: X11 session: the idle worker and the locker's grabs");
                     let worker = match crate::lock::x11::start(sink.clone()) {
                         Ok(link) => Some(link),
                         Err(e) => {
@@ -827,9 +835,6 @@ impl Hub {
                         }
                     };
                     crate::lock::locker::SessionLink::X11(worker)
-                } else if crate::global_keys_wl::under_native() {
-                    let watch = self.wayland_keys.as_ref().and_then(|k| k.native_watch());
-                    crate::lock::locker::SessionLink::Native(crate::lock::native::NativeLink::new(watch))
                 } else {
                     opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: this session is neither X11 nor opusdm-compositor: the screen lock is off");
                     return;
