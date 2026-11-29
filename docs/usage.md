@@ -379,8 +379,9 @@ a **Bash** command or an **Exec** program, see below) and a
 - A **Global** hotkey works while any window has focus. It needs at least one
   of Ctrl, Alt or Super. On X11 it uses a key grab; a key another program
   already owns cannot be grabbed and is logged. On Wayland no program may
-  grab keys: under the OpusDM native session the hub registers the global
-  hotkeys with the compositor, each running `opusdm-hub --run FUNCTION`. Under
+  grab keys: under the OpusDM native session the hub sends the global
+  hotkeys to the compositor (`hotkeys/set` on its private IPC) and the
+  compositor reports each press back to the hub, which runs the function. Under
   other compositors (KDE Plasma, GNOME 48+, Hyprland) they go through the
   GlobalShortcuts portal, which asks once to confirm them. `opusdm-hub --run FUNCTION` also works
   from any script or keybind of your own.
@@ -794,7 +795,8 @@ window is open, so you can try it.
   keyboard is plugged in or removed (it looks every 3 seconds; X resets the keymap when a keyboard
   is plugged in). With no file the system is left alone. A missing `xinput` is logged by the hub.
 - **Wayland:** under the OpusDM native session the settings are sent to the compositor, which
-  applies them and keeps them. Other Wayland compositors keep their own input settings: the window
+  applies them. The hub saves `input.json`, and the compositor applies it again at every start and
+  when a pointer device is plugged in. Other Wayland compositors keep their own input settings: the window
   only says so.
 - **Limits:** with no display the window only says so. The double
   click time is not an X setting and is not offered. There are no per-device settings: one group

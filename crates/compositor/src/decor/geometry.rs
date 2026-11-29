@@ -62,7 +62,7 @@ pub enum FrameZone {
     Client,
 }
 
-/// The buttons of the title bar, labwc syntax: the names before `:` on the
+/// The buttons of the title bar, native config syntax: the names before `:` on the
 /// left (left to right), the names after it on the right (left to right).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TitleLayout {

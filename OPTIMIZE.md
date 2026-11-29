@@ -7,6 +7,10 @@ and why it was kept.
 
 - RESOLVED (2026-11-29, labwc / Wayfire removal): the native request worker in `crates/panel/src/wl_windows.rs` no longer duplicates a Wayfire one (`WAYFIRE_JOBS`, `start_wayfire_worker`, `with_wayfire` were deleted with the Wayfire support). Nothing left to merge.
 
+## Packaging
+
+- `scripts/live-update.sh --config` reinstalls `opusdm-session` but never `opusdm-session-native`, so a changed native session script needs a real install (pre-existing gap, noted 2026-11-29, not fixed: live-update restarts the live session).
+
 ## Input settings
 
 - `crates/input-config/src/backend.rs` `NativeBackend`: with no `input.json` the Input window shows the model default keyboard (`us`, repeat 500 / 33), not the one the compositor has. Since the stage 4 final fix a pointer change no longer sends it, but a repeat-only change sends the shown layout too, and Save writes the shown keyboard to `input.json`. A read-back (an `input/current` IPC request answering the seat keyboard's XKB names and repeat) would fix both; kept for later (2026-11-28): it adds a request to the compositor contract and changes what the window shows on the daily desktop (CLAUDE.md rule 1).

@@ -118,7 +118,7 @@ if [ "$WITH_CONFIG" -eq 1 ]; then
     $SUDO cp -r "$DIST/share/themes/." /usr/share/themes/
     $SUDO install -m 755 "$DIST/opusdm-session" "$PREFIX/opusdm-session"
     if [ "$SESSION" = wayland ]; then
-        # The native compositor reads its config at start: nothing to reload.
+        # Nothing in PREFIX/config needs a reload under the native compositor.
         :
     elif command -v openbox >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
         openbox --reconfigure || echo "live-update: openbox --reconfigure failed" >&2

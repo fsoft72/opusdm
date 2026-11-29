@@ -175,17 +175,17 @@ Each step is one or more commits; X11 is tested after each one.
 ## What works where (2026-10-10)
 
 One binary, chosen at run time (`opusdm_ipc::session`). Build and run time
-need `libgtk4-layer-shell` (on X11 too); `wlr-randr` is needed on Wayland
+need `libgtk4-layer-shell` (on X11 too); `wlr-randr` is needed on other Wayland compositors
 for the screen settings.
 
 | Feature | X11 | Native compositor | KDE Plasma | GNOME |
 |---|---|---|---|---|
 | Desktop, panel, dock, Run window, device popup | EWMH | layer shell | layer shell | plain windows |
 | Borderless button banks (saved position) | EWMH | layer shell, Alt+drag | layer shell, Alt+drag | plain windows |
-| Tasklist, pager, desktop switch | EWMH | foreign-toplevel, ext-workspace | no (KDE protocols) | no |
-| Full screen pause, Start in Tray | EWMH | foreign-toplevel | no | no |
-| Global hotkeys | `XGrabKey` | compositor keybinds running `opusdm-hub --run` | GlobalShortcuts portal | GlobalShortcuts portal |
-| Screen settings, hot plug | `xrandr` | `wlr-randr` | no | no |
+| Tasklist, pager, desktop switch | EWMH | the compositor's private IPC (windows with pid, geometry and desktop, move to desktop) | no (KDE protocols) | no |
+| Full screen pause, Start in Tray | EWMH | the compositor's private IPC | no | no |
+| Global hotkeys | `XGrabKey` | the compositor's private IPC (`hotkeys/set`) | GlobalShortcuts portal | GlobalShortcuts portal |
+| Screen settings, hot plug | `xrandr` | the compositor's IPC (`crates/screen` `Kind::Native`) | no | no |
 | Input settings | `xinput`, `setxkbmap`, `xset` | the native compositor (IPC) | no | no |
 | Screenshots | `GetImage` | wlr-screencopy | no | no |
 | XEmbed tray | yes | no (SNI only) | no (SNI only) | no (SNI only) |
@@ -194,7 +194,9 @@ for the screen settings.
 | Number of virtual desktops | EWMH | compositor config | - | - |
 | Window opacity (picom) | yes | no | no | no |
 
-Known gaps on Wayland: the tasklist shows no window icons from the
+Known gaps on other Wayland compositors (generic wlroots path via foreign-toplevel,
+ext-workspace and `wlr-randr`, unsupported; not the native compositor, which
+answers pid, geometry, desktop and move to desktop on its IPC): the tasklist shows no window icons from the
 window itself (the desktop file of the app id instead), no Force kill
 (no pid) and no Move to desktop; the pager draws a cascaded placeholder box per window (no real position); a full
 screen window on another workspace also pauses the background.
