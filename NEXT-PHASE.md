@@ -44,3 +44,17 @@ the mute list. Left out on purpose:
 - a history saved across logins;
 - per-app rules beyond mute (custom time, drop, no sound);
 - a slide animation when the stack moves (popups only fade in).
+
+## Generic Wayland support: remove later (from the labwc / Wayfire removal, 2026-11-29)
+
+OpusDM runs only in X11 and in its own native compositor. labwc and Wayfire are
+being removed; the generic code for other Wayland desktops (KDE, GNOME,
+Hyprland) stays for now and should be removed in a later phase:
+
+- hub global hotkeys through the GlobalShortcuts portal (`crates/hub`,
+  `global_keys_wl.rs` `portal` module);
+- screen layout through `wlr-randr` (`crates/screen`, `WlrRandr` backend) and
+  `wlr-randr` in the package `Recommends`;
+- the panel's generic wlr-foreign-toplevel window list fallback
+  (`crates/panel/src/wl_windows.rs`, the non-native path), only if the native
+  worker covers every case.
