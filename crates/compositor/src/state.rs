@@ -186,7 +186,9 @@ pub struct WindowInfo {
     /// Name of the output an `xdg_toplevel.set_fullscreen` asked for before
     /// the window mapped: until it maps, the window's output
     /// (`output_of_window`) is that one, so its first fullscreen configure
-    /// and its map are there. Cleared when it maps or leaves fullscreen.
+    /// and its map are there (also after a null-buffer unmap, over its old
+    /// place). Set only while the window is unmapped; cleared when it maps,
+    /// leaves fullscreen or asks for fullscreen with no output.
     pub fullscreen_output: Option<String>,
 }
 

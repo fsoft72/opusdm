@@ -171,8 +171,14 @@ impl XdgShellHandler for State {
     /// output and maps there (`WindowInfo::fullscreen_output`); a requested
     /// output that is gone is ignored (logged).
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
-        if let Some(wl_output) = output {
-            self._move_to_requested_output(surface.wl_surface(), &wl_output);
+        match output {
+            Some(wl_output) => self._move_to_requested_output(surface.wl_surface(), &wl_output),
+            None => {
+                // A later request with no output replaces an early one with an output.
+                if let Some(info) = self.windows.get_mut(surface.wl_surface()) {
+                    info.fullscreen_output = None;
+                }
+            }
         }
         self.fill_window(&surface, Fill::Fullscreen);
     }
@@ -381,7 +387,12 @@ impl State {
             opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: requested output is gone, its own output is used", wl.id());
             return;
         };
+        let unmapped = self.unmapped.iter().any(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl));
         let Some(window) = self.mapped_window(wl) else {
+            if !unmapped {
+                opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: hidden (minimized or on another desktop), requested output {} ignored", wl.id(), output.name());
+                return;
+            }
             let Some(info) = self.windows.get_mut(wl) else {
                 opusdm_ipc::err_log!(LOG_TAG, "fullscreen {}: not mapped and not in the table, requested output {} ignored", wl.id(), output.name());
                 return;
@@ -641,9 +652,10 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     window.on_commit();
     let size = window.geometry().size;
     // A window that had a place maps on the output of that place, a new one on the output under the pointer.
+    // An early fullscreen request wins over the old place: the client asked for that output now.
     let output = match (last, requested.and_then(|name| state.outputs.get(&name).cloned())) {
-        (Some((x, y)), _) => state.output_at((x.saturating_add(size.w / 2), y.saturating_add(size.h / 2)).into()),
-        (None, Some(requested)) => requested,
+        (_, Some(requested)) => requested,
+        (Some((x, y)), None) => state.output_at((x.saturating_add(size.w / 2), y.saturating_add(size.h / 2)).into()),
         (None, None) => state.pointer_output(),
     };
     let (x, y) = match (fill, last) {

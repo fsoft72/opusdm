@@ -900,22 +900,30 @@ impl TestClient {
         TestWindow { window }
     }
 
+    /// The `wl_output` of this client named `name` (its `wl_output.name`).
+    pub fn output(&self, name: &str) -> wayland_client::protocol::wl_output::WlOutput {
+        let states = &self.app.output_state;
+        states.outputs().find(|o| states.info(o).and_then(|i| i.name).as_deref() == Some(name)).unwrap_or_else(|| panic!("no output named {name}"))
+    }
+
     /// Maps an xdg toplevel as `map_toplevel` does, asking for fullscreen
     /// on the output named `output` (its `wl_output.name`) before the
     /// initial commit, as a locker does for each of its windows; `size` is
     /// used only when a configure leaves the size to the client.
     pub fn map_toplevel_fullscreen_on(&mut self, size: (i32, i32), output: &str) -> TestWindow {
-        let states = &self.app.output_state;
-        let wl_output = states
-            .outputs()
-            .find(|o| states.info(o).and_then(|i| i.name).as_deref() == Some(output))
-            .unwrap_or_else(|| panic!("no output named {output}"));
+        let wl_output = self.output(output);
+        self.map_toplevel_prepared(size, |w| w.set_fullscreen(Some(&wl_output)))
+    }
+
+    /// Maps an xdg toplevel as `map_toplevel` does, calling `prepare` on it
+    /// before its initial commit (fullscreen requests and the like).
+    pub fn map_toplevel_prepared(&mut self, size: (i32, i32), prepare: impl FnOnce(&Window)) -> TestWindow {
         let surface = self.app.compositor.create_surface(&self.qh);
         let window = self.app.xdg.create_window(surface, WindowDecorations::None, &self.qh);
         window.set_title("opusdm-compositor test");
         let id = window.wl_surface().id();
         self.app.surfaces.insert(id.clone(), SurfaceInfo::new(size));
-        window.set_fullscreen(Some(&wl_output));
+        prepare(&window);
         window.commit();
         let ok = self.dispatch_until(CONFIGURE_TIMEOUT, |app| app.surfaces.get(&id).is_some_and(|s| s.configured));
         assert!(ok, "the toplevel got no configure");

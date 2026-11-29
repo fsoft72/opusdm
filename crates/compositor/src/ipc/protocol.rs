@@ -148,20 +148,27 @@ fn _run(state: &mut State, req: &Request, from_hub: bool) -> Result<Value, Strin
         "window/activate" => state.activate_window(_window_id(data)?).map(|_| json!({})),
         "window/minimize" => {
             let id = _window_id(data)?;
+            _not_a_locker_window(state, id, "window/minimize")?;
             state.set_minimized(id, _bool(data, "state")?).map(|_| json!({}))
         }
-        "window/close" => state.close_window(_window_id(data)?).map(|_| json!({})),
+        "window/close" => {
+            let id = _window_id(data)?;
+            _not_a_locker_window(state, id, "window/close")?;
+            state.close_window(id).map(|_| json!({}))
+        }
         "window/set-opacity" => {
             let id = _window_id(data)?;
             state.set_window_opacity(id, _opacity(data)?).map(|_| json!({}))
         }
         "window/set-geometry" => {
             let id = _window_id(data)?;
+            _not_a_locker_window(state, id, "window/set-geometry")?;
             state.set_window_geometry(id, _rect(data)?).map(|_| json!({}))
         }
         "window/kill" => state.kill_window_pid(_window_id(data)?, "window/kill").map(|pid| json!({"pid": pid})),
         "window/move-to-desktop" => {
             let id = _window_id(data)?;
+            _not_a_locker_window(state, id, "window/move-to-desktop")?;
             state.move_to_desktop(id, _u32(data, "desktop")?).map(|_| json!({}))
         }
         "desktops/switch" => state.switch_desktop(_u32(data, "index")?).map(|_| json!({})),
@@ -209,6 +216,16 @@ fn _run(state: &mut State, req: &Request, from_hub: bool) -> Result<Value, Strin
         }
         other => Err(format!("unknown method '{other}'")),
     }
+}
+
+/// Refuses `method` on the window `id` while locked when it is a locker
+/// window: no connection may close, move, resize, minimize or send away
+/// the lock screen (the refusal is logged by `handle_from`).
+fn _not_a_locker_window(state: &State, id: WindowId, method: &str) -> Result<(), String> {
+    if !state.locked() { return Ok(()); }
+    let locker = state.window_by_id(id).is_some_and(|(_, info)| state.is_locker_info(info));
+    if !locker { return Ok(()); }
+    Err(format!("{method}: window {} is the locker's, refused while the session is locked", id.0))
 }
 
 /// Refuses `method` unless it came on the hub connection.

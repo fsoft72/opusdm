@@ -6887,10 +6887,8 @@ fn shown_is_sent_after_the_locker_has_a_buffer_on_every_output() {
     let mut c = TestClient::new(&comp);
     let _first = c.map_toplevel((400, 300));
     assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "no shown with a locker window on one output of two");
-    let second = c.map_toplevel((400, 300));
-    let id = windows_of_pid(&comp, std::process::id()).iter().map(|w| w["id"].clone()).max_by_key(|v| v.as_u64()).expect("ids");
-    let geo = json!({"id": id, "x": 1400, "y": 10, "width": 400, "height": 300});
-    assert_eq!(ipc_request(&comp, "window/set-geometry", geo)["ok"], true);
+    // Locker windows cannot be moved while locked: the second one asks for HEADLESS-2 itself.
+    let second = c.map_toplevel_fullscreen_on((400, 300), "HEADLESS-2");
     let shown = hub.wait_for_event("lock", Duration::from_secs(2)).expect("shown once both outputs have a locker window");
     assert_eq!(shown["state"], "shown", "{shown}");
     assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "shown is sent once");
@@ -6915,4 +6913,159 @@ fn a_fullscreen_request_before_the_map_maps_on_the_requested_output() {
     let other = c.map_toplevel((300, 200));
     other.xdg().set_fullscreen(None);
     assert!(c.wait_configure(&other, (1280, 800), Duration::from_secs(2)), "fullscreen with no output: the pointer's output");
+}
+
+// Lock mode, fix round 1 (rulings R13 / R14).
+
+#[test]
+fn an_x11_window_with_the_locker_pid_is_never_the_locker() {
+    use x11rb::protocol::xproto::AtomEnum;
+    let comp = Compositor::start_xwayland();
+    let x = common::X11Client::connect(&comp.x11_display());
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    let pid = sleeper.pid();
+    // An X11 client claiming the locker's pid through _NET_WM_PID.
+    let win = x11_window_with(&x, x11_spec("fake-prompt"), |win| x11_set_prop32(&x, win, "_NET_WM_PID", AtomEnum::CARDINAL.into(), &[pid]));
+    let listed = wait_listed(&comp, "fake-prompt");
+    assert_eq!(listed["pid"], pid, "the X11 window claims the locker pid: {listed}");
+    std::thread::sleep(LOCKED_QUIET);
+    let scene = scene_of(&comp, "HEADLESS-1");
+    assert_eq!(scene["windows"], json!([]), "an X11 window is never drawn as the locker: {scene}");
+    assert!(!x.wait_focus_in(win, LOCKED_QUIET), "the X11 window never gets the keyboard");
+    let reply = ipc_request(&comp, "window/activate", json!({"id": listed["id"]}));
+    assert!(reply["error"].is_string(), "{reply}");
+    std::thread::sleep(LOCKED_QUIET);
+    assert!(comp.log_count("which is not the locker's") <= 1, "no focus fight loop: {:?}", comp.log_lines("which is not the locker's"));
+}
+
+#[test]
+fn the_keyboard_goes_to_the_locker_window_on_the_pointer_output_until_the_user_chooses() {
+    let comp = Compositor::start_outputs("1280x800,1280x800+1280+0");
+    let mut hub = lock_hub(&comp);
+    // The locker is this test process.
+    lock_enter(&mut hub, std::process::id());
+    assert_eq!(ipc_request(&comp, "debug/pointer", json!({"x": 1900.0, "y": 400.0}))["ok"], true);
+    let mut c = TestClient::new(&comp);
+    let left = c.map_toplevel_fullscreen_on((300, 200), "HEADLESS-1");
+    assert!(c.wait_keyboard_focus(&left, Duration::from_secs(2)), "the only locker window gets the keyboard");
+    let right = c.map_toplevel_fullscreen_on((300, 200), "HEADLESS-2");
+    assert!(c.wait_keyboard_focus(&right, Duration::from_secs(2)), "a locker window mapping on the pointer's output takes the keyboard");
+    // The user clicks the left window: from now on the keyboard stays there.
+    click(&comp, 600, 400);
+    assert!(c.wait_keyboard_focus(&left, Duration::from_secs(2)), "a click chooses the locker window");
+    assert_eq!(ipc_request(&comp, "debug/pointer", json!({"x": 1900.0, "y": 400.0}))["ok"], true);
+    let _third = c.map_toplevel_fullscreen_on((300, 200), "HEADLESS-2");
+    std::thread::sleep(LOCKED_QUIET);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(left.wl_surface().clone()), "after a user choice a new locker window does not take the keyboard");
+    assert!(comp.wait_log("lock: keyboard to locker window", Duration::from_secs(2)), "the choice is logged");
+}
+
+#[test]
+fn a_second_lock_enter_hands_the_lock_to_the_new_locker() {
+    let comp = Compositor::start();
+    let mut old = LockHelper::start(&comp);
+    let old_id = windows_of_pid(&comp, old.pid())[0]["id"].clone();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, old.pid());
+    assert!(old.wait_state("focus=true"));
+    // The hub restarted the locker: the new one is this test process.
+    let mut c = TestClient::new(&comp);
+    lock_enter(&mut hub, std::process::id());
+    let new = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&new, Duration::from_secs(2)), "the new locker gets the keyboard");
+    assert!(old.wait_state("focus=false"), "the old locker lost it");
+    let scene = scene_of(&comp, "HEADLESS-1");
+    let ids = scene["windows"].as_array().expect("windows").clone();
+    assert!(!ids.contains(&old_id) && ids.len() == 1, "only the new locker is drawn: {scene}");
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "a"}))["ok"], true);
+    assert!(c.wait_keys(2, Duration::from_secs(2)), "keys reach the new locker");
+    assert!(old.wait_line(|l| l.contains("keys=2"), LOCKED_QUIET).is_none(), "the old locker gets no key");
+}
+
+#[test]
+fn locker_windows_cannot_be_closed_moved_or_hidden_while_locked() {
+    let comp = Compositor::start_debug();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, std::process::id());
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let id = windows_of_pid(&comp, std::process::id())[0]["id"].clone();
+    for (method, data) in [
+        ("window/close", json!({"id": id})),
+        ("window/set-geometry", json!({"id": id, "x": 5, "y": 5, "width": 100, "height": 100})),
+        ("window/minimize", json!({"id": id, "state": true})),
+        ("window/move-to-desktop", json!({"id": id, "desktop": 2})),
+    ] {
+        let reply = ipc_request(&comp, method, data);
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("locker")), "{method}: {reply}");
+    }
+    let toplevels = c.toplevels();
+    for t in &toplevels {
+        t.handle.close();
+        t.handle.set_fullscreen(None);
+    }
+    c.roundtrip();
+    assert!(comp.wait_log("on locker window", Duration::from_secs(2)), "foreign requests on the locker refused");
+    assert!(!c.wait_close_request(&w, LOCKED_QUIET), "the locker window was never asked to close");
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["windows"], json!([id]), "still shown");
+}
+
+#[test]
+fn a_locker_client_that_disconnects_is_forgotten_at_once() {
+    let comp = Compositor::start_debug();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, std::process::id());
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["windows"].as_array().map(Vec::len), Some(1));
+    drop(_w);
+    drop(c);
+    // This process is alive: only the disconnect tells that the locker is gone
+    // (a `shown` for the window just mapped may come first).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let gone = loop {
+        let left = deadline.checked_duration_since(Instant::now()).expect("locker-gone within 2 s");
+        let event = hub.wait_for_event("lock", left).expect("locker-gone");
+        if event["state"] != "shown" { break event; }
+    };
+    assert_eq!(gone["state"], "locker-gone", "{gone}");
+    // A new client of the same pid (a reused pid) is not the locker.
+    let mut d = TestClient::new(&comp);
+    let _x = d.map_toplevel((400, 300));
+    std::thread::sleep(LOCKED_QUIET);
+    d.roundtrip();
+    assert_eq!(d.keyboard_focus(), None);
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["windows"], json!([]));
+}
+
+#[test]
+fn an_early_fullscreen_request_is_cleared_by_one_without_output() {
+    let comp = Compositor::start_outputs("1280x800,1024x768+1280+0");
+    let mut c = TestClient::new(&comp);
+    let out = c.output("HEADLESS-2");
+    let w = c.map_toplevel_prepared((300, 200), |w| {
+        w.set_fullscreen(Some(&out));
+        w.set_fullscreen(None);
+    });
+    assert_eq!(c.last_configure(&w), (1280, 800), "fullscreen on the pointer's output");
+    let list = ipc_request(&comp, "windows/list", json!({}));
+    assert_eq!(list["windows"][0]["geometry"]["x"], 0, "{list}");
+}
+
+#[test]
+fn a_window_unmapped_then_asking_for_fullscreen_on_an_output_maps_there() {
+    let comp = Compositor::start_outputs("1280x800,1024x768+1280+0");
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((300, 200));
+    c.unmap(&w);
+    let out = c.output("HEADLESS-2");
+    w.xdg().set_fullscreen(Some(&out));
+    assert!(c.remap(&w), "the window maps again");
+    assert_eq!(c.last_configure(&w), (1024, 768));
+    let list = ipc_request(&comp, "windows/list", json!({}));
+    let geo = &list["windows"][0]["geometry"];
+    assert_eq!((geo["x"].clone(), geo["y"].clone()), (json!(1280), json!(0)), "on the requested output, not at its old place: {list}");
 }

@@ -274,6 +274,8 @@ impl State {
     pub fn pointer_button(&mut self, button: u32, pressed: bool, time_msec: u32) {
         // User activity before anything can consume the event (`idle.rs`).
         self.idle_activity();
+        // While locked a press is the user's choice of locker window (`lock.rs`).
+        if pressed { self.lock_note_user_input(); }
         let Some(pointer) = self.seat.get_pointer() else {
             opusdm_ipc::err_log!(LOG_TAG, "pointer button: the seat has no pointer");
             return;
@@ -520,6 +522,8 @@ impl State {
     pub fn keyboard_key(&mut self, keycode: Keycode, pressed: bool, time_msec: u32) {
         // User activity before anything can consume the event (`idle.rs`).
         self.idle_activity();
+        // While locked a press is the user's choice of locker window (`lock.rs`).
+        if pressed { self.lock_note_user_input(); }
         let Some(keyboard) = self.seat.get_keyboard() else {
             opusdm_ipc::err_log!(LOG_TAG, "keyboard key: the seat has no keyboard");
             return;

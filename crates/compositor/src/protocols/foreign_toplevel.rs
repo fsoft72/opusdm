@@ -334,7 +334,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
     /// minimize animation). A request on a closed handle or for a window
     /// that is gone is ignored with a debug line. An X11 window goes
     /// through `_x11_request`. While locked `activate` and
-    /// `unset_minimized` (which activates) are refused with a log line.
+    /// `unset_minimized` (which activates) are refused with a log line, and
+    /// every request on a locker window (close, minimize, maximize,
+    /// fullscreen) too.
     fn request(
         state: &mut State,
         _client: &Client,
@@ -357,6 +359,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
         }
         if state.locked() && matches!(request, Request::Activate { .. } | Request::UnsetMinimized) {
             opusdm_ipc::err_log!(LOG_TAG, "foreign toplevel: activate of window {} refused: the session is locked", id.0);
+            return;
+        }
+        if state.locked() && state.window_by_id(id).is_some_and(|(_, info)| state.is_locker_info(info)) {
+            opusdm_ipc::err_log!(LOG_TAG, "foreign toplevel: {request:?} on locker window {} refused: the session is locked", id.0);
             return;
         }
         let x11 = state.window_by_id(id).filter(|(_, info)| info.window.is_x11()).map(|(wl, _)| wl.clone());

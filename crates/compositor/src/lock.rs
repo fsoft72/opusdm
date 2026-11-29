@@ -19,11 +19,18 @@
 //! run; it holds no client, surface or connection. Only `lock/exit` from
 //! the hub connection turns it off: when the hub goes the lock stays (a new
 //! hub connection is told `{"event":"lock","state":"locked"}`); when the
-//! locker process goes (its pid is dead or a zombie) the lock stays with
+//! locker goes (every Wayland client of its pid seen so far disconnected,
+//! or its pid is dead or a zombie) the lock stays with
 //! black outputs and no input target, the pid is forgotten (a reused pid
 //! never becomes the locker) and the hub gets `locker-gone`; an output
 //! added while locked is black (the scene of every output asks the same
 //! state), an output removed takes nothing of the lock with it.
+//!
+//! The locker is recognised by the socket credentials of a Wayland client
+//! only (`is_locker_surface`): never an X11 window (its `_NET_WM_PID` is set
+//! by the client itself), never `WindowInfo::pid` alone. The ids of the
+//! locker's Wayland clients are kept (plain `ClientId`s, no client object)
+//! to notice their disconnect.
 
 use std::time::{Duration, Instant};
 
@@ -31,7 +38,7 @@ use serde_json::json;
 use smithay::{
     desktop::Window,
     input::pointer::{CursorImageStatus, MotionEvent},
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
+    reexports::wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface, Resource},
     utils::SERIAL_COUNTER,
 };
 
@@ -60,6 +67,13 @@ pub struct LockState {
     no_hub_logged: bool,
     /// When the locker pid was last checked for life.
     last_pid_check: Option<Instant>,
+    /// The Wayland clients of the locker pid seen while locked (ids only):
+    /// when every one of them has disconnected the locker is gone.
+    clients: Vec<ClientId>,
+    /// True once the user pressed a key or a button while locked (since the
+    /// last `lock/enter`): the keyboard then stays on the locker window it
+    /// is on, instead of following the pointer's output.
+    user_input: bool,
 }
 
 impl LockState {
@@ -129,6 +143,8 @@ impl State {
         self.lock.shown_sent = false;
         self.lock.no_hub_logged = false;
         self.lock.last_pid_check = None;
+        self.lock.clients.clear();
+        self.lock.user_input = false;
         if first {
             self.close_window_menu(LOCKED);
             self.close_switcher(LOCKED);
@@ -172,25 +188,42 @@ impl State {
         opusdm_ipc::debug_log!(LOG_TAG, "lock: off (locker pid {locker:?})");
     }
 
-    /// True when the window `info` belongs to the locker (its client pid
-    /// is the locker pid while locked).
+    /// True when the window `info` belongs to the locker: a Wayland
+    /// toplevel whose client's socket credentials have the locker pid
+    /// while locked. An X11 window never is (its pid is client-set).
     pub fn is_locker_info(&self, info: &WindowInfo) -> bool {
-        self.lock.locker_pid().is_some_and(|pid| info.pid == Some(pid))
+        self.is_locker_window(&info.window)
     }
 
-    /// True when `window` is a toplevel of the locker.
+    /// True when `window` is a Wayland toplevel of the locker (see
+    /// `is_locker_info`).
     pub fn is_locker_window(&self, window: &Window) -> bool {
-        let Some(wl) = window_wl(window) else { return false };
-        self.windows.get(&wl).is_some_and(|info| self.is_locker_info(info))
+        if window.is_x11() { return false; }
+        window_wl(window).is_some_and(|wl| self.is_locker_surface(&wl))
     }
 
     /// True when the client of `surface` (any surface: a toplevel, a
     /// popup, a subsurface, a cursor) is the locker process. Quiet: asked
     /// for every focus change and frame while locked.
     pub fn is_locker_surface(&self, surface: &WlSurface) -> bool {
-        let Some(pid) = self.lock.locker_pid() else { return false };
-        let Ok(client) = self.display_handle.get_client(surface.id()) else { return false };
-        client.get_credentials(&self.display_handle).is_ok_and(|c| u32::try_from(c.pid).is_ok_and(|p| p == pid))
+        self._locker_client_of(surface).is_some()
+    }
+
+    /// The client of `surface` when it is the locker's (credentials pid =
+    /// locker pid while locked), quiet.
+    fn _locker_client_of(&self, surface: &WlSurface) -> Option<ClientId> {
+        let pid = self.lock.locker_pid()?;
+        let client = self.display_handle.get_client(surface.id()).ok()?;
+        let ok = client.get_credentials(&self.display_handle).is_ok_and(|c| u32::try_from(c.pid).is_ok_and(|p| p == pid));
+        ok.then(|| client.id())
+    }
+
+    /// While locked: a key or button press of the user (`input.rs`); from
+    /// now on the keyboard stays where the user put it (`focus_locker`).
+    pub fn lock_note_user_input(&mut self) {
+        if !self.lock.on || self.lock.user_input { return; }
+        self.lock.user_input = true;
+        opusdm_ipc::debug_log!(LOG_TAG, "lock: user input, the keyboard stays on the locker window it is on");
     }
 
     /// The locker windows in the space, bottom to top.
@@ -213,23 +246,39 @@ impl State {
         }
     }
 
-    /// While locked: gives the keyboard to the locker window the user is
-    /// most likely to type in: the one that has it already, else the one
-    /// on the primary output (the locker puts its password field on its
-    /// first monitor), else the one on the output under the pointer, else
+    /// While locked: gives the keyboard to a locker window (every native
+    /// locker window has a password prompt). Once the user typed or clicked
+    /// while locked (`lock_note_user_input`) the window that has it keeps
+    /// it; otherwise (at `lock/enter`, when a locker window maps) the one
+    /// on the output under the pointer, else on the primary output, else
     /// the topmost. With no locker window the keyboard goes to nothing.
+    /// The choice is a debug line. The locker's clients are recorded first
+    /// (`_note_locker_clients`).
     pub fn focus_locker(&mut self) {
+        // Every locker map comes here: its client is known before it can go.
+        self._note_locker_clients();
         let lockers = self.locker_windows();
         let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
         let current = focused.and_then(|f| lockers.iter().find(|w| window_wl(w).as_ref() == Some(&f)).cloned());
+        let kept = current.filter(|_| self.lock.user_input);
         let primary = self.outputs.primary().clone();
         let pointer = self.pointer_output();
         let on = |output: &smithay::output::Output| {
             lockers.iter().rev().find(|w| window_wl(w).is_some_and(|wl| self.output_of_window(&wl) == *output)).cloned()
         };
-        let target = current.or_else(|| on(&primary)).or_else(|| on(&pointer)).or_else(|| lockers.last().cloned());
-        if target.is_none() {
-            opusdm_ipc::debug_log!(LOG_TAG, "lock: the locker has no window yet, the keyboard goes to nothing");
+        let (target, why) = match kept {
+            Some(w) => (Some(w), "kept: the user chose it"),
+            None => match on(&pointer) {
+                Some(w) => (Some(w), "on the pointer's output"),
+                None => match on(&primary) {
+                    Some(w) => (Some(w), "on the primary output"),
+                    None => (lockers.last().cloned(), "the topmost"),
+                },
+            },
+        };
+        match target.as_ref().and_then(window_wl).and_then(|wl| self.windows.get(&wl)) {
+            Some(info) => opusdm_ipc::debug_log!(LOG_TAG, "lock: keyboard to locker window {} ({why})", info.id.0),
+            None => opusdm_ipc::debug_log!(LOG_TAG, "lock: the locker has no window yet, the keyboard goes to nothing"),
         }
         self._lock_set_focus(target);
     }
@@ -298,8 +347,9 @@ impl State {
         pointer.frame(self);
     }
 
-    /// The lock work of every `refresh`, while locked: the locker pid is
-    /// checked for life every `PID_CHECK_PERIOD` (gone: `locker-gone`), a
+    /// The lock work of every `refresh`, while locked: the locker is gone
+    /// when every Wayland client of it seen so far disconnected, or when
+    /// its pid (checked every `PID_CHECK_PERIOD`) is dead (`locker-gone`), a
     /// keyboard focus on a surface that is not the locker's is logged and
     /// moved to the locker (a safety net for a path that forgot the lock),
     /// and `shown` is sent once the locker has a window with a buffer on
@@ -315,16 +365,36 @@ impl State {
     /// (`locker-gone`); the lock stays.
     fn _check_locker_alive(&mut self) {
         let Some(pid) = self.lock.pid else { return };
-        if self.lock.last_pid_check.is_some_and(|t| t.elapsed() < PID_CHECK_PERIOD) { return; }
-        self.lock.last_pid_check = Some(Instant::now());
-        if _pid_alive(pid) { return; }
+        self._note_locker_clients();
+        let backend = self.display_handle.backend_handle();
+        let disconnected = !self.lock.clients.is_empty() && self.lock.clients.iter().all(|c| backend.get_client_data(c.clone()).is_err());
+        let why = if disconnected {
+            "its Wayland client disconnected"
+        } else {
+            if self.lock.last_pid_check.is_some_and(|t| t.elapsed() < PID_CHECK_PERIOD) { return; }
+            self.lock.last_pid_check = Some(Instant::now());
+            if _pid_alive(pid) { return; }
+            "its process is gone"
+        };
         self.lock.pid = None;
-        opusdm_ipc::err_log!(LOG_TAG, "lock: the locker (pid {pid}) is gone, the session stays locked (black, no input)");
+        self.lock.clients.clear();
+        opusdm_ipc::err_log!(LOG_TAG, "lock: the locker (pid {pid}) is gone ({why}), the session stays locked (black, no input)");
         if !self.ipc.send_to_hub(&json!({"event": "lock", "state": "locker-gone"})) {
             opusdm_ipc::err_log!(LOG_TAG, "lock: no hub connected to tell that the locker is gone");
         }
         self.focus_locker();
         self.refresh_pointer_focus();
+    }
+
+    /// Records the client ids of the locker windows (once each).
+    fn _note_locker_clients(&mut self) {
+        let surfaces: Vec<WlSurface> = self.windows.iter().filter(|(_, i)| !i.window.is_x11()).map(|(wl, _)| wl.clone()).collect();
+        for wl in surfaces {
+            let Some(id) = self._locker_client_of(&wl) else { continue };
+            if self.lock.clients.contains(&id) { continue; }
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: locker client {id:?} seen");
+            self.lock.clients.push(id);
+        }
     }
 
     /// Moves a keyboard focus that is not on a locker surface to the
