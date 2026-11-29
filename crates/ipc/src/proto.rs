@@ -294,6 +294,12 @@ pub enum ToHub {
     Invalidate(PathBuf),
     /// Ask the hub to open the button bank manager window. No reply.
     OpenBankManager,
+    /// From `opusdm-lock` (the screen locker, on a connection of its own, not
+    /// registered): the lock screen is shown, or a right password was typed.
+    /// Taken only from the locker process the hub knows (the peer pid of the
+    /// connection); always answered with `ToLister::Locker(HubReply::Ack)`
+    /// once handled.
+    Locker(crate::lock::LockerMsg),
 }
 
 /// Background/text colors for the things a Lister paints: the SOURCE and DEST
@@ -639,6 +645,8 @@ pub enum ToLister {
     /// location, which only the Lister (it holds the connections) can run.
     /// `dest_dir` is already resolved by the hub, one message per target.
     RemoteTransfer { op: Op, srcs: Vec<PathBuf>, dest_dir: PathBuf },
+    /// The answer to `ToHub::Locker`, on the locker's own connection.
+    Locker(crate::lock::HubReply),
 }
 
 #[cfg(test)]

@@ -138,6 +138,8 @@ pub enum FnEvent {
     Reveal,
     /// A `ToggleHide` step: the hub must flip the hidden state.
     ToggleHide,
+    /// A `Lock` step: the hub's screen lock controller must lock now.
+    Lock,
     /// A `DesktopPrev` or `DesktopNext` step: the hub must switch the virtual
     /// desktop by `delta` (`-1` or `1`).
     Desktop { delta: i32 },
@@ -511,11 +513,12 @@ fn run_desktop(run_id: u64, step_idx: usize, cmd: InternalCmd, events_tx: &Sende
     Ok(())
 }
 
-/// Run a `Lock` step: no parameters and no selection needed. Until the lock
-/// controller exists the hub only logs that the lock was requested.
+/// Run a `Lock` step: no parameters and no selection needed; the hub's
+/// screen lock controller locks when it receives the event.
 fn run_lock(run_id: u64, step_idx: usize, events_tx: &Sender<(u64, FnEvent)>) -> Result<(), String> {
     opusdm_ipc::debug_log!("opusdm-hub", "lock requested");
     let _ = events_tx.send((run_id, FnEvent::Output { step_idx, line: InternalCmd::Lock.label().to_string() }));
+    let _ = events_tx.send((run_id, FnEvent::Lock));
     let _ = events_tx.send((run_id, FnEvent::StepDone { step_idx, exit_code: Some(0) }));
     Ok(())
 }

@@ -47,15 +47,17 @@ pub enum GlobalKeysWl {
 
 impl GlobalKeysWl {
     /// Pick the backend: opusdm-compositor when the hub runs under it, else
-    /// the portal. `None` (logged) when there is none.
+    /// the portal. `None` (logged) when there is none. `hooks` get the
+    /// other events of the compositor's hub connection (the screen lock);
+    /// the portal has none.
     ///
     /// Ownership (native): the returned value is kept by the hub owner
     /// thread for the whole run; the hotkey thread of `watch_hotkeys` owns
     /// `on_hit` and lives as long as the process, reconnecting every 2 s
     /// while the compositor is away.
-    pub fn start(on_hit: OnHit) -> Option<GlobalKeysWl> {
+    pub fn start(on_hit: OnHit, hooks: opusdm_wayland::native::HubHooks) -> Option<GlobalKeysWl> {
         if under_native() {
-            return match opusdm_wayland::native::watch_hotkeys(Vec::new(), on_hit) {
+            return match opusdm_wayland::native::watch_hub(Vec::new(), on_hit, hooks) {
                 Ok(watch) => Some(GlobalKeysWl::Native(watch)),
                 Err(e) => {
                     opusdm_ipc::err_log!("opusdm-hub", "global hotkeys are not available through opusdm-compositor: {e}");
@@ -69,6 +71,15 @@ impl GlobalKeysWl {
                 opusdm_ipc::err_log!("opusdm-hub", "global hotkeys are not available on this Wayland session: {e}");
                 None
             }
+        }
+    }
+
+    /// The compositor hub connection, for the requests only the hub may
+    /// send (the screen lock); `None` on the portal.
+    pub fn native_watch(&self) -> Option<opusdm_wayland::native::HotkeyWatch> {
+        match self {
+            GlobalKeysWl::Native(watch) => Some(watch.clone()),
+            GlobalKeysWl::Portal(_) => None,
         }
     }
 

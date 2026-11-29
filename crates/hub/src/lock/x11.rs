@@ -1,0 +1,419 @@
+//! The X11 side of the lock: one worker thread that polls the idle time
+//! with the XScreenSaver extension (the compositor does it in native),
+//! dims the laptop backlight through `opusdm-brightness` (saved and
+//! restored; no backlight: no dim, logged once) and switches the monitors
+//! off and on with DPMS.
+//!
+//! Ownership: the worker thread owns its own x11rb connection, the
+//! backlight and the timers for the whole run of the hub; the controller
+//! keeps the [`X11Link`] (the sending end of its command channel). When
+//! the link is dropped the worker restores the backlight and ends. When the
+//! X connection fails the worker logs it and ends: the lock still works by
+//! hotkey (the locker holds the grabs), only the idle events stop.
+
+use super::{EventSink, LockEvent, LOG_TAG};
+use opusdm_brightness::Backend;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::dpms::{ConnectionExt as _, DPMSMode};
+use x11rb::protocol::screensaver::ConnectionExt as _;
+
+/// Poll interval after a dim or lock event (input must undim quickly).
+const FAST_POLL: Duration = Duration::from_millis(200);
+/// Longest wait between two polls while a timer runs.
+const SLOW_POLL: Duration = Duration::from_secs(1);
+/// Wait for a command when no timer runs.
+const IDLE_WAIT: Duration = Duration::from_secs(5);
+/// Steps of the dim ramp, and the wait between two.
+const DIM_STEPS: u32 = 8;
+const DIM_STEP: Duration = Duration::from_millis(250);
+/// The dimmed backlight, in percent of the saved one.
+const DIM_PERCENT: u32 = 40;
+
+/// What the controller asks the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X11Cmd {
+    /// New idle timers, in seconds (0 = never); a new idle period starts.
+    SetIdle { dim_secs: u32, lock_secs: u32 },
+    /// Dim the backlight.
+    DimOn,
+    /// Restore the backlight.
+    DimOff,
+    /// DPMS off.
+    ScreenOff,
+    /// DPMS on.
+    ScreenOn,
+}
+
+/// The idle timers on top of the XScreenSaver idle time: the dim event
+/// once, the lock event once, `Active` at the first input after either. A
+/// new [`IdleTracker::set`] starts a new idle period (as `idle/set` does in
+/// the compositor), so the screen-off timer counts from the lock.
+#[derive(Debug, Default)]
+pub struct IdleTracker {
+    dim_ms: u64,
+    lock_ms: u64,
+    /// The server idle time when the period started.
+    base_ms: u64,
+    /// A new period starts at the next poll (after `set`): the base is the
+    /// idle time read then, so the timers count from `set`, not from the
+    /// last input before it (a hub started on an idle session).
+    restart: bool,
+    last_ms: u64,
+    dim_sent: bool,
+    lock_sent: bool,
+}
+
+impl IdleTracker {
+    /// New timers; returns `Active` when a dim or lock event was out.
+    pub fn set(&mut self, dim_secs: u32, lock_secs: u32) -> Option<LockEvent> {
+        let was_out = self.dim_sent || self.lock_sent;
+        self.dim_ms = u64::from(dim_secs) * 1000;
+        self.lock_ms = u64::from(lock_secs) * 1000;
+        self.restart = true;
+        self.dim_sent = false;
+        self.lock_sent = false;
+        was_out.then_some(LockEvent::Active)
+    }
+
+    /// The server says nobody touched anything for `idle_ms`: the events
+    /// that are due.
+    pub fn update(&mut self, idle_ms: u64) -> Vec<LockEvent> {
+        let mut events = Vec::new();
+        if idle_ms < self.last_ms {
+            // Input since the last poll: a new idle period.
+            self.base_ms = 0;
+            if self.dim_sent || self.lock_sent { events.push(LockEvent::Active); }
+            self.dim_sent = false;
+            self.lock_sent = false;
+        }
+        self.last_ms = idle_ms;
+        if self.restart {
+            self.base_ms = idle_ms;
+            self.restart = false;
+        }
+        let idle = idle_ms.saturating_sub(self.base_ms);
+        if !self.lock_sent && self.lock_ms > 0 && idle >= self.lock_ms {
+            self.lock_sent = true;
+            events.push(LockEvent::IdleLock);
+        } else if !self.dim_sent && !self.lock_sent && self.dim_ms > 0 && idle >= self.dim_ms {
+            self.dim_sent = true;
+            events.push(LockEvent::IdleDim);
+        }
+        events
+    }
+
+    /// How long to wait before the next poll.
+    pub fn next_poll(&self) -> Duration {
+        if self.dim_sent || self.lock_sent { return FAST_POLL; }
+        let idle = self.last_ms.saturating_sub(self.base_ms);
+        let due = [self.dim_ms, self.lock_ms].into_iter().filter(|t| *t > idle).min();
+        match due {
+            Some(t) => Duration::from_millis(t - idle).clamp(FAST_POLL, SLOW_POLL),
+            None if self.dim_ms == 0 && self.lock_ms == 0 => IDLE_WAIT,
+            None => SLOW_POLL,
+        }
+    }
+}
+
+/// The backlight dim: saved at the start, ramped down in [`DIM_STEPS`],
+/// restored at once. With no backlight it does nothing (logged once).
+pub struct Dimmer {
+    backlight: Option<Box<dyn Backend>>,
+    /// The backlight before the dim, while dimmed.
+    saved: Option<u8>,
+    step: u32,
+    no_backlight_logged: bool,
+}
+
+impl Dimmer {
+    /// A dimmer on `backlight`.
+    pub fn new(backlight: Option<Box<dyn Backend>>) -> Dimmer {
+        Dimmer { backlight, saved: None, step: 0, no_backlight_logged: false }
+    }
+
+    /// Start the dim: save the backlight. Returns whether a ramp runs.
+    pub fn on(&mut self) -> bool {
+        let Some(backlight) = &self.backlight else {
+            if !self.no_backlight_logged {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: no laptop backlight, the screen is not dimmed before the lock");
+                self.no_backlight_logged = true;
+            }
+            return false;
+        };
+        if self.saved.is_some() { return self.step < DIM_STEPS; }
+        match backlight.get() {
+            Ok(percent) => {
+                self.saved = Some(percent);
+                self.step = 0;
+                true
+            }
+            Err(e) => {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: cannot read the backlight, no dim: {e}");
+                false
+            }
+        }
+    }
+
+    /// One step of the ramp; returns whether more steps follow.
+    pub fn step(&mut self) -> bool {
+        let (Some(backlight), Some(saved)) = (&self.backlight, self.saved) else { return false };
+        if self.step >= DIM_STEPS { return false; }
+        self.step += 1;
+        let target = u32::from(saved) * DIM_PERCENT / 100;
+        let value = u32::from(saved) - (u32::from(saved) - target) * self.step / DIM_STEPS;
+        let percent = opusdm_brightness::clamp_percent(u8::try_from(value).unwrap_or(saved));
+        if let Err(e) = backlight.set(percent) {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: cannot dim the backlight: {e}");
+            return false;
+        }
+        self.step < DIM_STEPS
+    }
+
+    /// Restore the saved backlight (nothing when not dimmed).
+    pub fn off(&mut self) {
+        let (Some(backlight), Some(saved)) = (&self.backlight, self.saved.take()) else { return };
+        if let Err(e) = backlight.set(saved) {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: cannot restore the backlight to {saved}%: {e}");
+        }
+    }
+}
+
+/// The controller's handle on the worker.
+pub struct X11Link {
+    tx: mpsc::Sender<X11Cmd>,
+}
+
+impl X11Link {
+    /// Send `cmd` to the worker (logged when it is gone).
+    pub fn send(&self, cmd: X11Cmd) {
+        if self.tx.send(cmd).is_err() {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: the X11 idle worker is gone, {cmd:?} not done");
+        }
+    }
+}
+
+/// The backlight of this run: the laptop panel under `/sys/class/backlight`
+/// (release builds); debug builds use only `OPUSDM_LOCK_TEST_BACKLIGHT` (a
+/// fake sysfs tree for the sandbox), never the real panel.
+fn backlight() -> Option<Box<dyn Backend>> {
+    #[cfg(debug_assertions)]
+    let root = match std::env::var_os("OPUSDM_LOCK_TEST_BACKLIGHT") {
+        Some(root) => std::path::PathBuf::from(root),
+        None => {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: debug build without OPUSDM_LOCK_TEST_BACKLIGHT: the real backlight is never touched, no dim");
+            return None;
+        }
+    };
+    #[cfg(not(debug_assertions))]
+    let root = std::path::PathBuf::from(opusdm_brightness::backend::SYSFS_ROOT);
+    match opusdm_brightness::backend::Sysfs::find(&root) {
+        Ok(b) => Some(Box::new(b)),
+        Err(e) => {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: no laptop backlight in {} ({e}), the screen is not dimmed before the lock", root.display());
+            None
+        }
+    }
+}
+
+/// Start the worker; `sink` gets its idle events.
+pub fn start(sink: EventSink) -> Result<X11Link, String> {
+    let (conn, screen) = x11rb::connect(None).map_err(|e| format!("cannot connect to the X server for the idle time: {e}"))?;
+    let root = conn.setup().roots.get(screen).map(|s| s.root).ok_or("the X server has no such screen")?;
+    let saver = conn
+        .screensaver_query_version(1, 1)
+        .map_err(|e| e.to_string())
+        .and_then(|c| c.reply().map_err(|e| e.to_string()));
+    if let Err(e) = &saver {
+        opusdm_ipc::err_log!(LOG_TAG, "lock: no XScreenSaver extension ({e}): no dim and no lock on idle (Ctrl+Shift+L still locks)");
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("opusdm-lock-x11".into())
+        .spawn(move || {
+            let mut worker = Worker { conn, root, saver: saver.is_ok(), dimmer: Dimmer::new(backlight()), idle: IdleTracker::default(), sink, dpms_enabled_by_us: false };
+            worker.run(&rx);
+        })
+        .map_err(|e| format!("cannot start the X11 idle worker: {e}"))?;
+    Ok(X11Link { tx })
+}
+
+/// The worker thread's state.
+struct Worker {
+    conn: x11rb::rust_connection::RustConnection,
+    root: u32,
+    /// The XScreenSaver extension answered.
+    saver: bool,
+    dimmer: Dimmer,
+    idle: IdleTracker,
+    sink: EventSink,
+    /// DPMS was disabled and the worker enabled it to switch the monitors off.
+    dpms_enabled_by_us: bool,
+}
+
+impl Worker {
+    /// Commands and polls until the link is dropped or X fails.
+    fn run(&mut self, rx: &mpsc::Receiver<X11Cmd>) {
+        let mut ramping = false;
+        let mut next_ramp = Instant::now();
+        loop {
+            let mut wait = if self.saver { self.idle.next_poll() } else { IDLE_WAIT };
+            if ramping { wait = wait.min(next_ramp.saturating_duration_since(Instant::now())); }
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => ramping = self.command(cmd, ramping),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if ramping && Instant::now() >= next_ramp {
+                ramping = self.dimmer.step();
+                next_ramp = Instant::now() + DIM_STEP;
+            }
+            if !self.saver { continue; }
+            if let Err(e) = self.poll() {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: the X11 idle time cannot be read any more ({e}): no dim and no lock on idle from now on");
+                self.saver = false;
+            }
+        }
+        self.dimmer.off();
+        opusdm_ipc::debug_log!(LOG_TAG, "lock: X11 idle worker stopped");
+    }
+
+    /// Run `cmd`; returns whether the dim ramp runs.
+    fn command(&mut self, cmd: X11Cmd, ramping: bool) -> bool {
+        match cmd {
+            X11Cmd::SetIdle { dim_secs, lock_secs } => {
+                if let Some(e) = self.idle.set(dim_secs, lock_secs) { (self.sink)(e); }
+                ramping
+            }
+            X11Cmd::DimOn => self.dimmer.on(),
+            X11Cmd::DimOff => {
+                self.dimmer.off();
+                false
+            }
+            X11Cmd::ScreenOff => {
+                self.screen(false);
+                ramping
+            }
+            X11Cmd::ScreenOn => {
+                self.screen(true);
+                ramping
+            }
+        }
+    }
+
+    /// Read the idle time and send the events that are due.
+    fn poll(&mut self) -> Result<(), String> {
+        let info = self.conn.screensaver_query_info(self.root).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        for event in self.idle.update(u64::from(info.ms_since_user_input)) {
+            (self.sink)(event);
+        }
+        Ok(())
+    }
+
+    /// DPMS on or off; a disabled DPMS is enabled for the off and disabled
+    /// again after the on, so the server's own timeouts stay as they were.
+    fn screen(&mut self, on: bool) {
+        if let Err(e) = self.dpms(on) {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: cannot switch the monitors {} with DPMS: {e}", if on { "on" } else { "off" });
+        }
+    }
+
+    /// [`Worker::screen`] with the errors.
+    fn dpms(&mut self, on: bool) -> Result<(), String> {
+        let capable = self.conn.dpms_capable().map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        if !capable.capable { return Err("the X server has no DPMS".into()); }
+        if on {
+            self.conn.dpms_force_level(DPMSMode::ON).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
+            if self.dpms_enabled_by_us {
+                self.conn.dpms_disable().map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
+                self.dpms_enabled_by_us = false;
+            }
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: monitors on (DPMS)");
+            return Ok(());
+        }
+        let info = self.conn.dpms_info().map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        if !info.state {
+            self.conn.dpms_enable().map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
+            self.dpms_enabled_by_us = true;
+        }
+        self.conn.dpms_force_level(DPMSMode::OFF).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
+        opusdm_ipc::err_log!(LOG_TAG, "lock: monitors off (DPMS) on the lock screen");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opusdm_brightness::fake::FakeBackend;
+
+    #[test]
+    fn the_idle_tracker_dims_then_locks_once_and_input_is_active() {
+        let mut t = IdleTracker::default();
+        assert_eq!(t.set(5, 10), None);
+        assert_eq!(t.update(0), vec![]);
+        assert_eq!(t.update(1000), vec![]);
+        assert_eq!(t.update(5000), vec![LockEvent::IdleDim]);
+        assert_eq!(t.update(6000), vec![]);
+        assert_eq!(t.update(10_000), vec![LockEvent::IdleLock]);
+        assert_eq!(t.update(11_000), vec![]);
+        assert_eq!(t.next_poll(), FAST_POLL);
+        // Input: the server idle time goes back.
+        assert_eq!(t.update(100), vec![LockEvent::Active]);
+        assert_eq!(t.update(200), vec![]);
+    }
+
+    #[test]
+    fn a_new_period_starts_at_set_so_the_screen_off_counts_from_the_lock() {
+        let mut t = IdleTracker::default();
+        t.set(5, 10);
+        t.update(0);
+        assert_eq!(t.update(10_000), vec![LockEvent::IdleLock]);
+        // At the lock: no dim, screen off after 30 s from now, and the lock
+        // event that was out is closed with Active.
+        assert_eq!(t.set(0, 30), Some(LockEvent::Active));
+        assert_eq!(t.update(10_200), vec![]);
+        assert_eq!(t.update(40_000), vec![]);
+        assert_eq!(t.update(40_200), vec![LockEvent::IdleLock]);
+        // 0 = never.
+        let mut t = IdleTracker::default();
+        t.set(0, 0);
+        assert_eq!(t.update(1_000_000), vec![]);
+        assert_eq!(t.next_poll(), IDLE_WAIT);
+    }
+
+    #[test]
+    fn a_hub_started_on_an_idle_session_counts_from_its_start() {
+        let mut t = IdleTracker::default();
+        t.set(5, 10);
+        // Nobody touched the session for an hour before the hub started.
+        assert_eq!(t.update(3_600_000), vec![]);
+        assert_eq!(t.update(3_604_000), vec![]);
+        assert_eq!(t.update(3_605_000), vec![LockEvent::IdleDim]);
+        assert_eq!(t.update(3_610_000), vec![LockEvent::IdleLock]);
+    }
+
+    #[test]
+    fn the_dimmer_saves_ramps_and_restores_the_backlight() {
+        let fake = FakeBackend::new(80);
+        let applied = fake.applied_handle();
+        let mut d = Dimmer::new(Some(Box::new(fake)));
+        assert!(d.on());
+        let mut steps = 0;
+        while d.step() { steps += 1; }
+        assert_eq!(steps + 1, DIM_STEPS);
+        assert_eq!(applied.lock().unwrap().last(), Some(&32), "40% of 80");
+        d.off();
+        assert_eq!(applied.lock().unwrap().last(), Some(&80), "restored");
+        // Off twice: nothing more.
+        let n = applied.lock().unwrap().len();
+        d.off();
+        assert_eq!(applied.lock().unwrap().len(), n);
+        // No backlight: nothing, no panic.
+        let mut d = Dimmer::new(None);
+        assert!(!d.on());
+        assert!(!d.step());
+        d.off();
+    }
+}

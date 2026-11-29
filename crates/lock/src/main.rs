@@ -11,7 +11,7 @@ mod x11grab;
 use gtk4 as gtk;
 use gtk::glib;
 use gtk::prelude::*;
-use opusdm_ipc::{debug_log, err_log, frame};
+use opusdm_ipc::{debug_log, err_log, frame, ToHub, ToLister};
 use opusdm_lock::proto::{pid_file, HubReply, LockerMsg};
 use opusdm_lock::{AuthResult, Authenticator, Backoff, Pam, LOG_TAG};
 use std::cell::{Cell, RefCell};
@@ -169,9 +169,10 @@ fn deliver(sock: &Path, msg: LockerMsg) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(sock)?;
     stream.set_read_timeout(Some(HUB_TIMEOUT))?;
     stream.set_write_timeout(Some(HUB_TIMEOUT))?;
-    frame::send(&mut stream, &msg)?;
-    match frame::recv::<_, HubReply>(&mut stream)? {
-        Some(HubReply::Ack) => Ok(()),
+    frame::send(&mut stream, &ToHub::Locker(msg))?;
+    match frame::recv::<_, ToLister>(&mut stream)? {
+        Some(ToLister::Locker(HubReply::Ack)) => Ok(()),
+        Some(other) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the hub answered {other:?} instead of an ack"))),
         None => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the hub closed without an ack")),
     }
 }
@@ -935,8 +936,8 @@ mod tests {
         assert!(acks.try_recv().is_err());
         let listener = UnixListener::bind(&sock).unwrap();
         let (mut conn, _) = listener.accept().unwrap();
-        assert_eq!(frame::recv::<_, LockerMsg>(&mut conn).unwrap(), Some(LockerMsg::Unlocked));
-        frame::send(&mut conn, &HubReply::Ack).unwrap();
+        assert_eq!(frame::recv::<_, ToHub>(&mut conn).unwrap(), Some(ToHub::Locker(LockerMsg::Unlocked)));
+        frame::send(&mut conn, &ToLister::Locker(HubReply::Ack)).unwrap();
         assert_eq!(acks.recv_blocking().unwrap(), LockerMsg::Unlocked);
     }
 }

@@ -50,6 +50,7 @@ pub mod groups;
 pub mod inotify;
 pub mod instance;
 pub mod leftout;
+pub mod lock;
 pub mod look;
 pub mod menu;
 pub mod notify;
