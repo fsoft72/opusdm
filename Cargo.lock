@@ -3902,11 +3902,16 @@ dependencies = [
 name = "opusdm-lock"
 version = "0.20.1"
 dependencies = [
+ "async-channel",
+ "gdk4-x11",
+ "gtk4",
  "libc",
  "libloading",
  "opusdm-ipc",
+ "opusdm-ui",
  "serde",
  "tempfile",
+ "x11rb",
 ]
 
 [[package]]

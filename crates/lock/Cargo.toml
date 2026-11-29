@@ -5,17 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# The `opusdm-lock` binary (src/main.rs, gtk4 / gdk4-x11 / x11rb) is added in
-# screen lock task 3; this task ships the library only.
 [lib]
 name = "opusdm_lock"
 path = "src/lib.rs"
 
+# The locker app: started by the hub with `--hub-sock <path>`.
+[[bin]]
+name = "opusdm-lock"
+path = "src/main.rs"
+
 [dependencies]
+async-channel.workspace = true
+gdk4-x11.workspace = true
+gtk4.workspace = true
 libc.workspace = true
 libloading.workspace = true
 opusdm-ipc = { path = "../ipc" }
+opusdm-ui = { path = "../ui" }
 serde.workspace = true
+x11rb.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
