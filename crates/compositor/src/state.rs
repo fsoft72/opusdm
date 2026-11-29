@@ -183,6 +183,11 @@ pub struct WindowInfo {
     /// `foreign_id` of the IPC. `None` before the window maps and after it
     /// is unmapped (the handle is closed then).
     pub foreign: Option<ForeignToplevelHandle>,
+    /// Name of the output an `xdg_toplevel.set_fullscreen` asked for before
+    /// the window mapped: until it maps, the window's output
+    /// (`output_of_window`) is that one, so its first fullscreen configure
+    /// and its map are there. Cleared when it maps or leaves fullscreen.
+    pub fullscreen_output: Option<String>,
 }
 
 impl WindowInfo {
@@ -205,6 +210,7 @@ impl WindowInfo {
             pending_activation: false,
             urgent: false,
             foreign: None,
+            fullscreen_output: None,
         }
     }
 }

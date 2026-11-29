@@ -167,8 +167,9 @@ impl XdgShellHandler for State {
     /// Makes the window fullscreen on its output (the one that contains its
     /// centre): it fills the whole output until unfullscreened. A mapped
     /// window asking for another output of the set first moves there
-    /// (`rehome`); a requested output that is gone, or asked by a window not
-    /// mapped yet, is ignored (logged).
+    /// (`rehome`); a window not mapped yet is configured for the requested
+    /// output and maps there (`WindowInfo::fullscreen_output`); a requested
+    /// output that is gone is ignored (logged).
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         if let Some(wl_output) = output {
             self._move_to_requested_output(surface.wl_surface(), &wl_output);
@@ -177,8 +178,12 @@ impl XdgShellHandler for State {
     }
 
     /// Restores the window from fullscreen (to its previous geometry, or to
-    /// maximized when it is maximized too).
+    /// maximized when it is maximized too); an early requested output is
+    /// forgotten.
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(info) = self.windows.get_mut(surface.wl_surface()) {
+            info.fullscreen_output = None;
+        }
         self.unfill_window(&surface, Fill::Fullscreen);
     }
 
@@ -368,15 +373,21 @@ impl State {
 
     /// A fullscreen request of the toplevel `wl` named `wl_output`: a mapped
     /// window on another output moves onto it (`rehome`) so it goes
-    /// fullscreen there; a gone output or a window not mapped yet: ignored
-    /// (logged).
+    /// fullscreen there; a window not mapped yet keeps the output's name
+    /// (`WindowInfo::fullscreen_output`: configured and mapped there); a
+    /// gone output: ignored (logged).
     fn _move_to_requested_output(&mut self, wl: &WlSurface, wl_output: &WlOutput) {
         let Some(output) = Output::from_resource(wl_output).filter(|o| self.outputs.contains(o)) else {
             opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: requested output is gone, its own output is used", wl.id());
             return;
         };
         let Some(window) = self.mapped_window(wl) else {
-            opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: not mapped yet, requested output {} ignored", wl.id(), output.name());
+            let Some(info) = self.windows.get_mut(wl) else {
+                opusdm_ipc::err_log!(LOG_TAG, "fullscreen {}: not mapped and not in the table, requested output {} ignored", wl.id(), output.name());
+                return;
+            };
+            info.fullscreen_output = Some(output.name());
+            opusdm_ipc::debug_log!(LOG_TAG, "fullscreen {}: not mapped yet, it maps on the requested output {}", wl.id(), output.name());
             return;
         };
         let current = self.output_of_window(wl);
@@ -594,7 +605,8 @@ impl State {
 /// current desktop, not minimized, on top of the stack. A fullscreen or
 /// maximized window maps at the client origin of its area, a new window
 /// takes the next cascade position (of its frame, when it is decorated), a
-/// window unmapped by a null buffer its old one.
+/// window unmapped by a null buffer its old one. A window that asked for
+/// fullscreen on an output before its map maps on that output.
 /// An xdg-activation request that came before the map is applied then.
 /// Mapping ends show-desktop mode without restoring its windows. While
 /// locked the keyboard stays with the locker (`focus_locker`).
@@ -621,14 +633,18 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     let id = info.id;
     let activate = std::mem::take(&mut info.pending_activation);
     let last = info.last_position.take();
+    // An early fullscreen request names the output to map on (`output_of_window`), only for this map.
+    let fullscreen = info.fullscreen;
+    let requested = info.fullscreen_output.take().filter(|_| fullscreen);
     let fill = if info.fullscreen { Some(Fill::Fullscreen) } else if info.maximized { Some(Fill::Maximized) } else { None };
     let window = state.unmapped.remove(index);
     window.on_commit();
     let size = window.geometry().size;
     // A window that had a place maps on the output of that place, a new one on the output under the pointer.
-    let output = match last {
-        Some((x, y)) => state.output_at((x.saturating_add(size.w / 2), y.saturating_add(size.h / 2)).into()),
-        None => state.pointer_output(),
+    let output = match (last, requested.and_then(|name| state.outputs.get(&name).cloned())) {
+        (Some((x, y)), _) => state.output_at((x.saturating_add(size.w / 2), y.saturating_add(size.h / 2)).into()),
+        (None, Some(requested)) => requested,
+        (None, None) => state.pointer_output(),
     };
     let (x, y) = match (fill, last) {
         (Some(fill), _) => {

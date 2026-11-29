@@ -6899,3 +6899,20 @@ fn shown_is_sent_after_the_locker_has_a_buffer_on_every_output() {
     assert_eq!(scene["windows"].as_array().map(Vec::len), Some(2), "both locker windows are in the locked scene: {scene}");
     drop(second);
 }
+
+#[test]
+fn a_fullscreen_request_before_the_map_maps_on_the_requested_output() {
+    let comp = Compositor::start_outputs("1280x800,1024x768+1280+0");
+    let mut c = TestClient::new(&comp);
+    // The pointer is on HEADLESS-1: without the requested output the window would map there.
+    let w = c.map_toplevel_fullscreen_on((300, 200), "HEADLESS-2");
+    assert_eq!(c.last_configure(&w), (1024, 768), "the first configure has the size of the requested output");
+    let list = ipc_request(&comp, "windows/list", json!({}));
+    let geo = &list["windows"][0]["geometry"];
+    assert_eq!((geo["x"].clone(), geo["y"].clone()), (json!(1280), json!(0)), "{list}");
+    assert_eq!(list["windows"][0]["fullscreen"], true, "{list}");
+    // A fullscreen request with no output still maps on the output under the pointer.
+    let other = c.map_toplevel((300, 200));
+    other.xdg().set_fullscreen(None);
+    assert!(c.wait_configure(&other, (1280, 800), Duration::from_secs(2)), "fullscreen with no output: the pointer's output");
+}

@@ -252,13 +252,14 @@ impl State {
     }
 
     /// The output of the toplevel `wl`: the one that contains the centre of
-    /// its rectangle (the nearest one); the output under the pointer for a
-    /// window with no position yet.
+    /// its rectangle (the nearest one); for a window with no position yet
+    /// the output its early fullscreen request named
+    /// (`WindowInfo::fullscreen_output`, while it exists), else the output
+    /// under the pointer.
     pub fn output_of_window(&self, wl: &WlSurface) -> Output {
-        match self.window_rect_of(wl) {
-            Some(rect) => self.output_at(_centre(rect)),
-            None => self.pointer_output(),
-        }
+        if let Some(rect) = self.window_rect_of(wl) { return self.output_at(_centre(rect)); }
+        let requested = self.windows.get(wl).and_then(|i| i.fullscreen_output.as_deref()).and_then(|name| self.outputs.get(name));
+        requested.cloned().unwrap_or_else(|| self.pointer_output())
     }
 
     /// Area of `output` where windows are placed: its rectangle minus the
