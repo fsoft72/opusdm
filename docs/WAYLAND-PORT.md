@@ -406,6 +406,17 @@ without the redirect: it never ends in a black screen before the `exec`.
 
 ### Screen sharing in the native session (portal-wlr)
 
+Owner check (2026-11-29, Brave in Wayland mode): whole-screen and window shares,
+the chooser and the rule 4 checklist passed; three FAILs (idle window, portal
+crash with an embedded cursor, freeze after a VT switch) are fixed (6b898ec,
+431f967, 72c8d1a). Not checked: external monitor, VT switch during a whole-screen
+share, battery / 30 fps CPU, Chrome / Firefox / OBS, a real call, the
+session-installed PipeWire rule, dmabuf. Details in `CHANGES.md`.
+
+Brave and WirePlumber: after a VT switch the webcam returns and WirePlumber can
+move the browser's screen-cast stream onto it ("no more input formats", frozen
+share). It is not a compositor bug; the PipeWire rule below prevents it.
+
 Only the native session shares the screen. `XDG_CURRENT_DESKTOP` is
 `OpusDMNative:OpusDM`: `xdg-desktop-portal` tries the names in order (checked with 1.21.1: with both
 files in `~/.config/xdg-desktop-portal/` it logs `Using portal configuration
@@ -450,12 +461,15 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   is a libpipewire client rule (`stream.rules`) that sets
   `node.dont-reconnect = true` on streams with `media.role = "Screen"` or
   `media.name = "webrtc-consume-stream"` (libwebrtc, no media role); it matches
-  nothing else. It lives in the user's PipeWire client config, so it applies to
+  those streams for every PipeWire client of the user. It lives in the user's PipeWire client config, so it applies to
   every PipeWire client of the user in every session (X11, labwc, native), not
   only the native one. To remove it: delete
   `~/.config/pipewire/client.conf.d/90-opusdm-screencast.conf` and restart the
   client (the native session copies it again at the next login; to stop that,
-  leave an empty file there).
+  leave an empty file there). An updated rule in a later package does not reach
+  users who already have the file: delete
+  `~/.config/pipewire/client.conf.d/90-opusdm-screencast.conf` to get the new
+  copy at the next login.
 - portal-wlr 0.8.4 needs the compositor's `zwp_linux_dmabuf_v1` global
   (`wlr-screencopy` is only used together with it). The nested backend offers it
   only on a hardware EGL device: inside a software-rendered host (Xvfb) it is
