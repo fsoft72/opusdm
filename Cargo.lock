@@ -3985,7 +3985,6 @@ dependencies = [
  "opusdm-wayland",
  "opusdm-x11",
  "serde",
- "serde_json",
  "tempfile",
  "x11rb",
  "zbus",
