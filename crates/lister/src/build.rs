@@ -958,6 +958,29 @@ fn wire_icon_view(ui: &Rc<Ui>, view_toggle: &gtk::ToggleButton) {
     }
 }
 
+/// CSS class of the main Lister window, the scope of the compact title bar rules.
+const LISTER_WINDOW_CLASS: &str = "opus-lister-window";
+
+/// Title bar rules of the main Lister window: a low header bar with small
+/// window buttons (the GTK default is about 46 px high).
+const COMPACT_TITLEBAR_CSS: &str = "window.opus-lister-window headerbar { min-height: 0; padding: 0 4px; } \
+     window.opus-lister-window headerbar button, \
+     window.opus-lister-window headerbar windowcontrols button { min-height: 0; min-width: 0; padding: 0 4px; margin: 0; } \
+     window.opus-lister-window headerbar .title { font-size: 90%; }";
+
+/// Make the title bar of `window` lower, with a style provider of its own so
+/// the colour reloads of the Lister never drop it.
+fn _compact_titlebar(window: &gtk::ApplicationWindow) {
+    window.add_css_class(LISTER_WINDOW_CLASS);
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(COMPACT_TITLEBAR_CSS);
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("no default GDK display: cannot run without one"),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
 /// Build the Lister window: lay out the widgets, create the `Ui` and wire
 /// every signal to it.
 #[allow(clippy::too_many_arguments)]
@@ -977,6 +1000,7 @@ fn build_window(
         .default_width(800)
         .default_height(600)
         .build();
+    _compact_titlebar(&window);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
     let stat = build_stat_bar();
