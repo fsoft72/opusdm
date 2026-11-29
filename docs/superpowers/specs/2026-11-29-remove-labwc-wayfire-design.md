@@ -35,7 +35,7 @@ only, and there is less code to keep correct.
 Delete in small, independently revertable commits, each building and passing
 `cargo test --workspace`, with the CLAUDE.md rule 4 checks in `run-native.sh`
 and `run-x11.sh` after the code commits. Map of every reference:
-`.superpowers/sdd/labwc-wayfire-removal/map-summary.md`.
+`.superpowers/sdd/2026-11-29-remove-labwc-wayfire/map-summary.md`.
 
 1. Move the two shared pieces first, no behaviour change: `Rect` (now in
    `crates/wayland/src/wayfire.rs`, re-exported by `native.rs`) into the

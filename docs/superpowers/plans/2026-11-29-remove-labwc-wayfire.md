@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace, POSIX sh heredocs in `scripts/build-release.sh`, `scripts/build-deb.sh`.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-remove-labwc-wayfire-design.md` (approved 2026-11-29). Reference map (file:line of every labwc / Wayfire reference): `.superpowers/sdd/labwc-wayfire-removal/map-summary.md`.
+**Spec:** `docs/superpowers/specs/2026-11-29-remove-labwc-wayfire-design.md` (approved 2026-11-29). Reference map (file:line of every labwc / Wayfire reference): `.superpowers/sdd/2026-11-29-remove-labwc-wayfire/map-summary.md`.
 
 ## Global Constraints
 
