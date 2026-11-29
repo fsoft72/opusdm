@@ -135,7 +135,7 @@ export GDK_BACKEND=x11
 # do not apply live there). The socket overrides replace XDG_RUNTIME_DIR in
 # crates/ipc (sockpath.rs, dock.rs), so the hub would talk to the live hub,
 # dock and applets. Keep this list identical to LIVE_SESSION_VARS in
-# run-native.sh and run-wayland.sh.
+# run-native.sh.
 LIVE_SESSION_VARS=(OPUSDM_PICOM_BASE OPUSDM_HUB_SOCK OPUSDM_DOCK_SOCK OPUSDM_APPLETS_SOCK)
 unset "${LIVE_SESSION_VARS[@]}"
 

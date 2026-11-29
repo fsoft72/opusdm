@@ -7,11 +7,11 @@
 # Output: target/deb/opusdm_<version>_<arch>.deb and
 #         target/deb/opusdm-compositor_<version>_<arch>.deb
 #
-# The package installs exactly what install.sh --x11 --wayland labwc --wayland
-# wayfire does, with the same prefix (/opt/opusdm), so a .deb install and a
-# live-update.sh install are interchangeable:
-#   /opt/opusdm/{bin,config,themes,opusdm-session,opusdm-session-wayland}
-#   /usr/share/{themes,applications,icons}, the three session entries and a
+# The package installs exactly what install.sh --x11 does, with the same
+# prefix (/opt/opusdm), so a .deb install and a live-update.sh install are
+# interchangeable:
+#   /opt/opusdm/{bin,config,themes,opusdm-session}
+#   /usr/share/{themes,applications,icons}, the X11 session entry and a
 #   /usr/bin/opusdm-* link for every command.
 # A second package, opusdm-compositor, carries the native session: the
 # opusdm-compositor binary, opusdm-session-native, the "OpusDM (native)"
@@ -59,7 +59,7 @@ ROOT="$OUT_DIR/$NAME"
 echo "Staging $NAME"
 rm -rf "$ROOT"
 mkdir -p "$ROOT/DEBIAN" "$ROOT$PREFIX/bin" "$ROOT/usr/bin" "$ROOT/usr/share/applications" \
-    "$ROOT/usr/share/xsessions" "$ROOT/usr/share/wayland-sessions"
+    "$ROOT/usr/share/xsessions"
 
 # Binaries are stripped in the staging copy only: dist/ and target/ keep their symbols
 for f in "$DIST"/bin/*; do
@@ -74,7 +74,7 @@ done
 cp -r "$DIST/config" "$DIST/themes" "$ROOT$PREFIX/"
 # The native session's portal files ship in the opusdm-compositor package
 rm -f "$ROOT$PREFIX/config/opusdmnative-portals.conf" "$ROOT$PREFIX/config/xdg-desktop-portal-wlr-opusdm.conf" "$ROOT$PREFIX/config/pipewire-screencast.conf"
-install -m 755 "$DIST/opusdm-session" "$DIST/opusdm-session-wayland" "$ROOT$PREFIX/"
+install -m 755 "$DIST/opusdm-session" "$ROOT$PREFIX/"
 # Every command is linked into /usr/bin so it is on the PATH of any session
 # (the hub finds opusdm-lister through current_exe, which resolves the link)
 for f in "$ROOT$PREFIX"/bin/opusdm-*; do
@@ -87,10 +87,6 @@ cp "$DIST/opusdm-lister.desktop" "$ROOT/usr/share/applications/opusdm-lister.des
 
 # Session entries, same names install.sh writes
 sed "s|@PREFIX@|$PREFIX|" "$DIST/opusdm.desktop" > "$ROOT/usr/share/xsessions/opusdm.desktop"
-for compositor in labwc wayfire; do
-    sed -e "s|@PREFIX@|$PREFIX|" -e "s|@COMPOSITOR@|$compositor|g" "$DIST/opusdm-wayland.desktop" \
-        > "$ROOT/usr/share/wayland-sessions/opusdm-$compositor.desktop"
-done
 
 # Shared library dependencies. dpkg-shlibdeps wants a debian/control in the
 # current folder, so run it in a scratch one.
@@ -120,13 +116,12 @@ Architecture: $ARCH
 Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
 Installed-Size: $INSTALLED_SIZE
 Depends: $SHLIBS
-Recommends: openbox, picom, labwc, wayfire, wlr-randr, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Recommends: openbox, picom, wlr-randr, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
 Homepage: https://github.com/fsoft72/opusdm
 Description: OpusDM desktop environment and file manager
  OpusDM is a desktop made of a hub, the Lister file manager, a panel and a
  dock, global hotkeys, a media player, a viewer, a terminal and a screenshot
- tool. It registers the sessions "OpusDM (X11)", "OpusDM (labwc)" and
- "OpusDM (wayfire)" in the login manager.
+ tool. It registers the session "OpusDM (X11)" in the login manager.
 CONTROL
 
 cat > "$ROOT/DEBIAN/postinst" <<'POSTINST'
