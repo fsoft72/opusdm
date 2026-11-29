@@ -6744,6 +6744,27 @@ fn a_lock_without_a_locker_is_black_takes_no_input_and_says_black() {
 }
 
 #[test]
+fn a_lock_while_the_outputs_cannot_draw_says_black_at_once() {
+    // A suspend while on another VT (session paused) or with the monitors
+    // off: no frame can be drawn, nothing shows the desktop, so `black`
+    // comes at once instead of the hub waiting for its 4.5 s timeout.
+    let comp = Compositor::start_outputs("1280x800,1280x800+1280+0");
+    let mut hub = lock_hub(&comp);
+    session(&comp, false);
+    hub_ok(&mut hub, "lock/enter", json!({"pid": null}));
+    let black = hub.wait_for_event("lock", Duration::from_secs(2)).expect("black while the session is paused");
+    assert_eq!(black["state"], "black", "{black}");
+    lock_exit(&mut hub);
+    session(&comp, true);
+    hub_ok(&mut hub, "outputs/power", json!({"on": false}));
+    hub_ok(&mut hub, "lock/enter", json!({"pid": null}));
+    let black = hub.wait_for_event("lock", Duration::from_secs(2)).expect("black while the outputs are off");
+    assert_eq!(black["state"], "black", "{black}");
+    hub_ok(&mut hub, "outputs/power", json!({"on": true}));
+    lock_exit(&mut hub);
+}
+
+#[test]
 fn a_new_window_while_locked_stays_hidden_and_unfocused() {
     let comp = Compositor::start();
     let mut c = TestClient::new(&comp);

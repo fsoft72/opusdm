@@ -834,7 +834,7 @@ impl Hub {
                     opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: this session is neither X11 nor opusdm-compositor: the screen lock is off");
                     return;
                 };
-                let system = crate::lock::locker::RealSystem::new(link, sink, hub_sock);
+                let system = crate::lock::locker::RealSystem::new(link, sink, hub_sock, config.lock_on_suspend);
                 (system.session(), Box::new(system))
             }
         };

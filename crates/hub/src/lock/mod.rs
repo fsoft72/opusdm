@@ -14,6 +14,7 @@
 //! with no give-up limit. See
 //! `docs/superpowers/specs/2026-11-29-screen-lock-design.md`.
 
+pub mod dbus;
 pub mod locker;
 pub mod native;
 pub mod x11;
@@ -122,6 +123,11 @@ pub enum LockEvent {
     HubConnected,
     /// The settings were saved.
     SettingsChanged(LockConfig),
+    /// The number of `org.freedesktop.ScreenSaver` inhibitors held now.
+    Inhibitors(u32),
+    /// `org.freedesktop.ScreenSaver.SimulateUserActivity`: as input (undim,
+    /// a new idle period), nothing while locked.
+    UserActivity,
 }
 
 /// Something the system must do.
@@ -158,9 +164,14 @@ pub enum LockAction {
     ReleaseNotifications,
     /// The lock is safe (or no lock is wanted): let the suspend go on.
     ReleaseSuspendInhibitor,
-    /// Native: `idle/inhibit {"count": 0}` (the external count belongs to
-    /// the hub connection; sent at every connection).
-    ResetInhibitors,
+    /// Hold (`true`) or drop the logind `sleep` delay inhibitor: it is held
+    /// only while `lock_on_suspend` is on.
+    WantSuspendInhibitor(bool),
+    /// The D-Bus inhibitor count that holds the idle timers: native
+    /// `idle/inhibit {"count"}` (the count belongs to the hub connection;
+    /// sent at every connection), X11 the idle poll. 0 while locked: the
+    /// lock screen's screen-off timer is never held.
+    SetInhibitors(u32),
     /// The idle timers: native `idle/set`, X11 the idle poll. While locked
     /// the lock timer is the screen-off timer and nothing dims.
     SetIdle { dim_secs: u32, lock_secs: u32 },
@@ -184,12 +195,14 @@ pub struct Lock {
     suspend_pending: bool,
     /// Native: the compositor said the lock is drawn on every output.
     black: bool,
+    /// `org.freedesktop.ScreenSaver` inhibitors held by D-Bus clients.
+    inhibitors: u32,
 }
 
 impl Lock {
     /// A controller for `session`, unlocked, with `config`.
     pub fn new(session: Session, config: LockConfig) -> Lock {
-        Lock { session, config, state: LockState::Unlocked, locker: None, spawning: false, shown: false, screen_off: false, suspend_pending: false, black: false }
+        Lock { session, config, state: LockState::Unlocked, locker: None, spawning: false, shown: false, screen_off: false, suspend_pending: false, black: false, inhibitors: 0 }
     }
 
     /// The current state.
@@ -200,6 +213,12 @@ impl Lock {
     /// The pid of the current locker, while locked.
     pub fn locker(&self) -> Option<u32> {
         self.locker
+    }
+
+    /// The inhibitor count the idle timers obey now: none while locked.
+    fn inhibit_count(&self) -> u32 {
+        if self.state == LockState::Locked { return 0; }
+        self.inhibitors
     }
 
     /// The idle timers for the current state.
@@ -235,6 +254,8 @@ impl Lock {
             LockEvent::HubAdoptLocked { live_locker } => self.adopt(live_locker),
             LockEvent::HubConnected => self.connected(),
             LockEvent::SettingsChanged(config) => self.settings(config),
+            LockEvent::Inhibitors(count) => self.inhibitors_changed(count),
+            LockEvent::UserActivity => self.user_activity(),
         }
     }
 
@@ -265,6 +286,8 @@ impl Lock {
         self.screen_off = false;
         self.black = false;
         actions.push(LockAction::HoldNotifications);
+        // The lock screen's timers are never held by an inhibitor.
+        if self.inhibitors > 0 { actions.push(LockAction::SetInhibitors(0)); }
         actions
     }
 
@@ -409,6 +432,7 @@ impl Lock {
         self.spawning = false;
         self.black = false;
         actions.extend(self.release_suspend());
+        if self.inhibitors > 0 { actions.push(LockAction::SetInhibitors(self.inhibitors)); }
         actions.push(self.idle_timers());
         actions
     }
@@ -446,7 +470,7 @@ impl Lock {
     /// Native: a (new) hub connection to the compositor: the inhibitor
     /// count, the timers and, while locked, the locker pid.
     fn connected(&mut self) -> Vec<LockAction> {
-        let mut actions = vec![LockAction::ResetInhibitors, self.idle_timers()];
+        let mut actions = vec![LockAction::SetInhibitors(self.inhibit_count()), self.idle_timers()];
         // A compositor that came back (or a new one) gets the lock again:
         // with the locker, or black with none while it cannot start.
         if self.state == LockState::Locked && self.session == Session::Native {
@@ -455,14 +479,42 @@ impl Lock {
         actions
     }
 
-    /// New settings: new timers when they changed.
+    /// New settings: new timers when they changed; the logind delay
+    /// inhibitor taken or dropped when `lock_on_suspend` changed.
     fn settings(&mut self, config: LockConfig) -> Vec<LockAction> {
         if config == self.config { return Vec::new(); }
         let before = self.idle_timers();
+        let suspend_before = self.config.lock_on_suspend;
         self.config = config;
         let after = self.idle_timers();
+        let mut actions = Vec::new();
+        if before != after { actions.push(after); }
+        if suspend_before != config.lock_on_suspend { actions.push(LockAction::WantSuspendInhibitor(config.lock_on_suspend)); }
+        actions
+    }
+
+    /// The D-Bus inhibitor count changed: the idle timers obey the new one
+    /// (not while locked).
+    fn inhibitors_changed(&mut self, count: u32) -> Vec<LockAction> {
+        if count == self.inhibitors { return Vec::new(); }
+        let before = self.inhibit_count();
+        self.inhibitors = count;
+        let after = self.inhibit_count();
         if before == after { return Vec::new(); }
-        vec![after]
+        vec![LockAction::SetInhibitors(after)]
+    }
+
+    /// A client says the user is active: undim, and a new idle period
+    /// (the timers sent again restart it). Nothing on the lock screen.
+    fn user_activity(&mut self) -> Vec<LockAction> {
+        match self.state {
+            LockState::Locked => Vec::new(),
+            LockState::Dimmed => {
+                self.state = LockState::Unlocked;
+                vec![LockAction::DimOff, self.idle_timers()]
+            }
+            LockState::Unlocked => vec![self.idle_timers()],
+        }
     }
 }
 
@@ -472,6 +524,8 @@ pub trait LockSystem {
     fn spawn_locker(&mut self) -> Result<u32, String>;
     /// Run any other action (never `SpawnLocker`).
     fn perform(&mut self, action: &LockAction);
+    /// The state is now `state` (the ScreenSaver `GetActive` answer).
+    fn state_changed(&mut self, _state: LockState) {}
 }
 
 /// The state machine and the system that runs its actions. Owned by the
@@ -510,6 +564,7 @@ impl Controller {
             let after = self.lock.state();
             if before != after {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: {before:?} -> {after:?} ({what})");
+                self.system.state_changed(after);
             } else {
                 opusdm_ipc::debug_log!(LOG_TAG, "lock: {what} in {after:?}: {actions:?}");
             }
@@ -574,7 +629,7 @@ mod tests {
     #[test]
     fn idle_dims_then_locks() {
         let mut lock = Lock::new(Session::X11, config());
-        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 5, lock_secs: 10 }]);
+        assert_eq!(lock.on(LockEvent::HubConnected), vec![SetInhibitors(0), SetIdle { dim_secs: 5, lock_secs: 10 }]);
         assert_eq!(lock.on(LockEvent::IdleDim), vec![DimOn]);
         assert_eq!(lock.state(), LockState::Dimmed);
         assert_eq!(lock.on(LockEvent::IdleLock), vec![DimOff, HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }]);
@@ -593,7 +648,7 @@ mod tests {
     #[test]
     fn lock_after_zero_never_locks_on_idle() {
         let mut lock = Lock::new(Session::Native, LockConfig { lock_secs: 0, ..config() });
-        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 5, lock_secs: 0 }]);
+        assert_eq!(lock.on(LockEvent::HubConnected), vec![SetInhibitors(0), SetIdle { dim_secs: 5, lock_secs: 0 }]);
         lock.on(LockEvent::IdleDim);
         assert_eq!(lock.on(LockEvent::IdleLock), vec![]);
         assert_eq!(lock.state(), LockState::Dimmed);
@@ -668,7 +723,7 @@ mod tests {
         // Locked already (the compositor connection came back): the
         // compositor gets our locker again.
         let mut lock = locked(Session::Native);
-        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(Some(LOCKER))]);
+        assert_eq!(lock.on(LockEvent::HubConnected), vec![SetInhibitors(0), SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(Some(LOCKER))]);
         assert_eq!(lock.on(LockEvent::HubAdoptLocked { live_locker: None }), vec![EnterNative(Some(LOCKER))]);
     }
 
@@ -751,7 +806,7 @@ mod tests {
         assert_eq!(lock.state(), LockState::Locked);
         assert_eq!(lock.on(LockEvent::Hotkey), vec![], "already locked (black)");
         // A compositor connection made again gets the black lock again.
-        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(None)]);
+        assert_eq!(lock.on(LockEvent::HubConnected), vec![SetInhibitors(0), SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(None)]);
         // The locker starts at last.
         assert_eq!(lock.on(LockEvent::RetryLocker), vec![SpawnLocker]);
         assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(Some(LOCKER))]);
@@ -778,9 +833,51 @@ mod tests {
         assert_eq!(lock.on(LockEvent::LockerUnlocked { pid: LOCKER }).last(), Some(&SetIdle { dim_secs: 50, lock_secs: 60 }));
     }
 
+    #[test]
+    fn dbus_inhibitors_hold_the_idle_timers_but_not_the_lock_screen() {
+        let mut lock = machine(Session::X11);
+        assert_eq!(lock.on(LockEvent::Inhibitors(1)), vec![SetInhibitors(1)]);
+        assert_eq!(lock.on(LockEvent::Inhibitors(1)), vec![], "no change");
+        assert_eq!(lock.on(LockEvent::Inhibitors(2)), vec![SetInhibitors(2)]);
+        // Locked: the screen-off timer is never held.
+        let actions = lock.on(LockEvent::Hotkey);
+        assert!(actions.contains(&SetInhibitors(0)), "{actions:?}");
+        assert_eq!(lock.on(LockEvent::Inhibitors(3)), vec![], "counted, not sent while locked");
+        lock.on(LockEvent::LockerSpawned(LOCKER));
+        let actions = lock.on(LockEvent::LockerUnlocked { pid: LOCKER });
+        assert!(actions.contains(&SetInhibitors(3)), "the count again after the unlock: {actions:?}");
+        assert_eq!(lock.on(LockEvent::HubConnected)[0], SetInhibitors(3), "a new compositor connection gets the count");
+        assert_eq!(lock.on(LockEvent::Inhibitors(0)), vec![SetInhibitors(0)]);
+        // No inhibitor: the lock sends nothing new (unchanged actions).
+        let mut lock = machine(Session::Native);
+        assert!(!lock.on(LockEvent::Hotkey).iter().any(|a| matches!(a, SetInhibitors(_))));
+    }
+
+    #[test]
+    fn simulate_user_activity_undims_and_restarts_the_timers() {
+        let mut lock = machine(Session::Native);
+        assert_eq!(lock.on(LockEvent::UserActivity), vec![SetIdle { dim_secs: 5, lock_secs: 10 }]);
+        lock.on(LockEvent::IdleDim);
+        assert_eq!(lock.on(LockEvent::UserActivity), vec![DimOff, SetIdle { dim_secs: 5, lock_secs: 10 }]);
+        assert_eq!(lock.state(), LockState::Unlocked);
+        let mut lock = locked(Session::Native);
+        assert_eq!(lock.on(LockEvent::UserActivity), vec![], "never on the lock screen");
+        assert_eq!(lock.state(), LockState::Locked);
+    }
+
+    #[test]
+    fn lock_on_suspend_takes_and_drops_the_sleep_inhibitor() {
+        let mut lock = machine(Session::Native);
+        assert_eq!(lock.on(LockEvent::SettingsChanged(LockConfig { lock_on_suspend: false, ..config() })), vec![WantSuspendInhibitor(false)]);
+        assert_eq!(lock.on(LockEvent::Suspend), vec![ReleaseSuspendInhibitor], "no lock before suspend");
+        assert_eq!(lock.state(), LockState::Unlocked);
+        assert_eq!(lock.on(LockEvent::SettingsChanged(LockConfig { lock_on_suspend: true, dim_secs: 50, ..config() })), vec![SetIdle { dim_secs: 50, lock_secs: 10 }, WantSuspendInhibitor(true)]);
+    }
+
     /// A system that records what it is asked and gives pids from 100.
     struct FakeSystem {
         log: std::sync::Arc<std::sync::Mutex<Vec<LockAction>>>,
+        states: std::sync::Arc<std::sync::Mutex<Vec<LockState>>>,
         next_pid: u32,
         fail: bool,
     }
@@ -798,19 +895,26 @@ mod tests {
         fn perform(&mut self, action: &LockAction) {
             self.log.lock().unwrap().push(action.clone());
         }
+
+        /// Record the new state.
+        fn state_changed(&mut self, state: LockState) {
+            self.states.lock().unwrap().push(state);
+        }
     }
 
     #[test]
     fn the_controller_feeds_the_spawned_pid_back() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let system = FakeSystem { log: log.clone(), next_pid: 100, fail: false };
+        let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let system = FakeSystem { log: log.clone(), states: states.clone(), next_pid: 100, fail: false };
         let mut c = Controller::new(Session::Native, config(), Box::new(system));
         c.handle(LockEvent::Hotkey);
         assert_eq!(*log.lock().unwrap(), vec![EnterNative(None), HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(Some(101))]);
         c.handle(LockEvent::LockerUnlocked { pid: 101 });
         assert_eq!(c.state(), LockState::Unlocked);
+        assert_eq!(*states.lock().unwrap(), vec![LockState::Locked, LockState::Unlocked], "each state change reaches the system");
         let log2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut c = Controller::new(Session::X11, config(), Box::new(FakeSystem { log: log2.clone(), next_pid: 0, fail: true }));
+        let mut c = Controller::new(Session::X11, config(), Box::new(FakeSystem { log: log2.clone(), states: Default::default(), next_pid: 0, fail: true }));
         c.handle(LockEvent::Hotkey);
         assert_eq!(log2.lock().unwrap().last(), Some(&RetryLockerLater("no binary".into())));
         assert_eq!(c.state(), LockState::Locked);

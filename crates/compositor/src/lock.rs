@@ -394,11 +394,16 @@ impl State {
     }
 
     /// Sends `{"event":"lock","state":"black"}` once every output drew a
-    /// frame since the lock went on (with or without a locker); without a
-    /// hub it is logged once and tried again next time.
+    /// frame since the lock went on (with or without a locker), or at once
+    /// while no output can draw (the session paused on another VT, the
+    /// outputs powered off): nothing shows the desktop then, and the first
+    /// frame drawn again is the lock (a suspend must not wait for a frame
+    /// that cannot come). Without a hub it is logged once and tried again
+    /// next time.
     fn _check_lock_black(&mut self) {
         if self.lock.black_sent { return; }
-        if !self.outputs.iter().all(|o| self.lock.black_drawn.contains(&o.name())) { return; }
+        let undrawable = !self.session_active || self.outputs_off;
+        if !undrawable && !self.outputs.iter().all(|o| self.lock.black_drawn.contains(&o.name())) { return; }
         if !self.ipc.send_to_hub(&json!({"event": "lock", "state": "black"})) {
             if !self.lock.black_no_hub_logged {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: every output is black but no hub is connected to tell");
@@ -407,6 +412,10 @@ impl State {
             return;
         }
         self.lock.black_sent = true;
+        if undrawable {
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: black sent with no frame drawn: the outputs cannot be drawn now (session active {}, outputs off {})", self.session_active, self.outputs_off);
+            return;
+        }
         opusdm_ipc::debug_log!(LOG_TAG, "lock: black drawn on each of {} outputs", self.outputs.iter().count());
     }
 

@@ -153,8 +153,10 @@ fn _tick(data: &mut LoopData, signal: &LoopSignal) -> TimeoutAction {
     if stop_on_quit(data, signal) { return TimeoutAction::Drop; }
     _service_captures(&mut data.state);
     // Headless has no screen: each tick counts as a drawn frame of every
-    // output (the scene is what `debug/scene` reports).
-    let outputs: Vec<_> = data.state.outputs.iter().cloned().collect();
+    // output (the scene is what `debug/scene` reports), except while the
+    // session is paused or the outputs are off, where DRM draws nothing.
+    let drawable = data.state.session_active && !data.state.outputs_off;
+    let outputs: Vec<_> = if drawable { data.state.outputs.iter().cloned().collect() } else { Vec::new() };
     for output in &outputs { data.state.lock_frame_drawn(output); }
     data.state.send_frames();
     housekeeping(data);

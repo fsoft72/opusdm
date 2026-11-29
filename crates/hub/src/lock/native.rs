@@ -79,9 +79,9 @@ impl NativeLink {
         self.request("idle/set", json!({ "dim_secs": dim_secs, "lock_secs": lock_secs }));
     }
 
-    /// `idle/inhibit {"count": 0}`: the hub has no D-Bus inhibitor yet.
-    pub fn reset_inhibitors(&self) {
-        self.request("idle/inhibit", json!({ "count": 0 }));
+    /// `idle/inhibit {"count"}`: the D-Bus ScreenSaver inhibitors.
+    pub fn inhibit(&self, count: u32) {
+        self.request("idle/inhibit", json!({ "count": count }));
     }
 
     /// `outputs/power`.

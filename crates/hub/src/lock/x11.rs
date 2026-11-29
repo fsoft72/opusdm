@@ -50,6 +50,8 @@ pub enum X11Cmd {
     ScreenOff,
     /// DPMS on.
     ScreenOn,
+    /// The D-Bus inhibitor count: above 0 holds the dim and lock timers.
+    Inhibit(u32),
 }
 
 /// The idle timers on top of the XScreenSaver idle time: the dim event
@@ -69,6 +71,8 @@ pub struct IdleTracker {
     last_ms: u64,
     dim_sent: bool,
     lock_sent: bool,
+    /// A D-Bus inhibitor is held: no dim, no lock.
+    inhibited: bool,
 }
 
 impl IdleTracker {
@@ -83,8 +87,21 @@ impl IdleTracker {
         was_out.then_some(LockEvent::Active)
     }
 
+    /// An inhibitor is held (`true`) or not any more. Each change starts a
+    /// new idle period (as in the compositor); returns `Active` when a dim
+    /// or lock event was out.
+    pub fn inhibit(&mut self, on: bool) -> Option<LockEvent> {
+        if self.inhibited == on { return None; }
+        self.inhibited = on;
+        let was_out = self.dim_sent || self.lock_sent;
+        self.restart = true;
+        self.dim_sent = false;
+        self.lock_sent = false;
+        was_out.then_some(LockEvent::Active)
+    }
+
     /// The server says nobody touched anything for `idle_ms`: the events
-    /// that are due.
+    /// that are due (none while inhibited).
     pub fn update(&mut self, idle_ms: u64) -> Vec<LockEvent> {
         let mut events = Vec::new();
         if idle_ms < self.last_ms {
@@ -99,6 +116,7 @@ impl IdleTracker {
             self.base_ms = idle_ms;
             self.restart = false;
         }
+        if self.inhibited { return events; }
         let idle = idle_ms.saturating_sub(self.base_ms);
         if !self.lock_sent && self.lock_ms > 0 && idle >= self.lock_ms {
             self.lock_sent = true;
@@ -113,6 +131,7 @@ impl IdleTracker {
     /// How long to wait before the next poll.
     pub fn next_poll(&self) -> Duration {
         if self.dim_sent || self.lock_sent { return FAST_POLL; }
+        if self.inhibited { return IDLE_WAIT; }
         let idle = self.last_ms.saturating_sub(self.base_ms);
         let due = [self.dim_ms, self.lock_ms].into_iter().filter(|t| *t > idle).min();
         match due {
@@ -350,6 +369,11 @@ impl Worker {
                 self.screen(true);
                 ramping
             }
+            X11Cmd::Inhibit(count) => {
+                opusdm_ipc::debug_log!(LOG_TAG, "lock: X11 idle timers held by {count} D-Bus inhibitor(s)");
+                if let Some(e) = self.idle.inhibit(count > 0) { (self.sink)(e); }
+                ramping
+            }
         }
     }
 
@@ -444,6 +468,26 @@ mod tests {
         assert_eq!(t.update(3_604_000), vec![]);
         assert_eq!(t.update(3_605_000), vec![LockEvent::IdleDim]);
         assert_eq!(t.update(3_610_000), vec![LockEvent::IdleLock]);
+    }
+
+    #[test]
+    fn a_dbus_inhibitor_holds_the_idle_timers_and_its_end_starts_a_new_period() {
+        let mut t = IdleTracker::default();
+        t.set(5, 10);
+        assert_eq!(t.update(0), vec![]);
+        assert_eq!(t.update(5_000), vec![LockEvent::IdleDim]);
+        // An inhibitor while dimmed: undim, then nothing however long.
+        assert_eq!(t.inhibit(true), Some(LockEvent::Active));
+        assert_eq!(t.inhibit(true), None, "no change");
+        assert_eq!(t.update(6_000), vec![]);
+        assert_eq!(t.update(60_000), vec![]);
+        assert_eq!(t.next_poll(), IDLE_WAIT);
+        // Its end: the timers count from now.
+        assert_eq!(t.inhibit(false), None);
+        assert_eq!(t.update(61_000), vec![]);
+        assert_eq!(t.update(65_000), vec![]);
+        assert_eq!(t.update(66_000), vec![LockEvent::IdleDim]);
+        assert_eq!(t.update(71_000), vec![LockEvent::IdleLock]);
     }
 
     #[test]

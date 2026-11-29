@@ -9,13 +9,15 @@
 //! our child) gets a watcher thread that polls `/proc` and ends with it.
 //! Retry timers are one-shot threads that send one event. The
 //! notification thread owns its session bus connection and lives as long
-//! as the hub. Every event goes back through the [`EventSink`] into the
-//! owner loop; a sink whose loop is gone drops the event (the hub is
-//! exiting then).
+//! as the hub. The D-Bus parts ([`super::dbus`]: the ScreenSaver service
+//! and the logind client) are kept here for the whole run too. Every event
+//! goes back through the [`EventSink`] into the owner loop; a sink whose
+//! loop is gone drops the event (the hub is exiting then).
 
+use super::dbus::{Bus, Logind, LogindOptions, ScreenSaver, SUSPEND_SAFE_WAIT};
 use super::native::NativeLink;
 use super::x11::{X11Cmd, X11Link};
-use super::{EventSink, LockAction, LockEvent, LockSystem, Session, LOG_TAG};
+use super::{EventSink, LockAction, LockEvent, LockState, LockSystem, Session, LOG_TAG};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -107,6 +109,11 @@ pub struct RealSystem {
     last_spawn: Option<Instant>,
     /// Failed locker starts in a row (for the rate-limited error line).
     spawn_failures: u32,
+    /// The `org.freedesktop.ScreenSaver` service; `None` when another
+    /// service owns the name or the bus failed (logged).
+    screensaver: Option<ScreenSaver>,
+    /// The logind client; `None` when logind could not be reached (logged).
+    logind: Option<Logind>,
 }
 
 /// What the notification hold thread gets.
@@ -122,11 +129,34 @@ const SPAWN_FAILURE_LOG_EVERY: u32 = 10;
 
 impl RealSystem {
     /// A system for `session`, sending its events to `sink`; the locker
-    /// talks to the hub on `hub_sock`.
-    pub fn new(session: SessionLink, sink: EventSink, hub_sock: PathBuf) -> RealSystem {
+    /// talks to the hub on `hub_sock`; the logind delay inhibitor is held
+    /// when `lock_on_suspend`.
+    pub fn new(session: SessionLink, sink: EventSink, hub_sock: PathBuf, lock_on_suspend: bool) -> RealSystem {
         let notify = start_notify_hold();
         if let Some(tx) = &notify { watch_notify_owner(tx.clone()); }
-        RealSystem { session, sink, hub_sock, notify, last_spawn: None, spawn_failures: 0 }
+        let screensaver = match ScreenSaver::start(&Bus::Session, sink.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: {e}; D-Bus ScreenSaver inhibitors do not hold the dim and the lock");
+                None
+            }
+        };
+        let logind = logind_bus().and_then(|bus| {
+            let session_id = std::env::var("XDG_SESSION_ID").ok().filter(|id| !id.is_empty());
+            let options = LogindOptions { bus, session_id, want: lock_on_suspend, safe_wait: SUSPEND_SAFE_WAIT };
+            Logind::start(options, sink.clone())
+                .map_err(|e| opusdm_ipc::err_log!(LOG_TAG, "lock: logind: {e}; no lock before suspend and no `loginctl lock-session`"))
+                .ok()
+        });
+        RealSystem { session, sink, hub_sock, notify, last_spawn: None, spawn_failures: 0, screensaver, logind }
+    }
+
+    /// Run `f` on the logind client (logged when there is none).
+    fn with_logind(&self, what: &str, f: impl FnOnce(&Logind)) {
+        match &self.logind {
+            Some(logind) => f(logind),
+            None => opusdm_ipc::debug_log!(LOG_TAG, "lock: no logind client, {what} not done"),
+        }
     }
 
     /// The session kind of this system.
@@ -196,7 +226,7 @@ impl RealSystem {
         match action {
             LockAction::EnterNative(pid) => link.enter(*pid),
             LockAction::ExitNative => link.exit(),
-            LockAction::ResetInhibitors => link.reset_inhibitors(),
+            LockAction::SetInhibitors(count) => link.inhibit(*count),
             LockAction::SetIdle { dim_secs, lock_secs } => link.set_idle(*dim_secs, *lock_secs),
             LockAction::ScreenOff => link.power(false),
             LockAction::ScreenOn => link.power(true),
@@ -214,8 +244,9 @@ impl RealSystem {
             LockAction::DimOff => X11Cmd::DimOff,
             LockAction::ScreenOff => X11Cmd::ScreenOff,
             LockAction::ScreenOn => X11Cmd::ScreenOn,
-            // No compositor in X11: nothing to enter, exit or reset.
-            LockAction::EnterNative(_) | LockAction::ExitNative | LockAction::ResetInhibitors => return,
+            LockAction::SetInhibitors(count) => X11Cmd::Inhibit(*count),
+            // No compositor in X11: nothing to enter or exit.
+            LockAction::EnterNative(_) | LockAction::ExitNative => return,
             _ => {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: {action:?} is not an X11 action");
                 return;
@@ -271,13 +302,41 @@ impl LockSystem for RealSystem {
             LockAction::StopLocker(pid) => self.stop(*pid),
             LockAction::HoldNotifications => self.notifications(true),
             LockAction::ReleaseNotifications => self.notifications(false),
-            LockAction::ReleaseSuspendInhibitor => opusdm_ipc::debug_log!(LOG_TAG, "lock: the lock is safe for a suspend (no logind inhibitor is held yet)"),
+            LockAction::ReleaseSuspendInhibitor => self.with_logind("the suspend release", Logind::release),
+            LockAction::WantSuspendInhibitor(on) => self.with_logind("the sleep inhibitor change", |l| l.want(*on)),
             _ => match &self.session {
                 SessionLink::Native(link) => Self::native(link, action),
                 SessionLink::X11(link) => Self::x11(link.as_ref(), action),
             },
         }
     }
+
+    /// `GetActive` / `ActiveChanged` of the ScreenSaver service.
+    fn state_changed(&mut self, state: LockState) {
+        if let Some(saver) = &self.screensaver { saver.set_active(state == LockState::Locked); }
+    }
+}
+
+/// The bus of logind: the system bus in release builds. Debug builds use
+/// only `OPUSDM_LOCK_TEST_LOGIND_BUS` (a private bus with a fake logind,
+/// for the sandbox) and never the system logind: no inhibitor is taken on
+/// it and none of its signals is followed.
+fn logind_bus() -> Option<Bus> {
+    #[cfg(debug_assertions)]
+    {
+        match std::env::var("OPUSDM_LOCK_TEST_LOGIND_BUS") {
+            Ok(address) if !address.is_empty() => {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: debug build, logind from OPUSDM_LOCK_TEST_LOGIND_BUS ({address})");
+                Some(Bus::Address(address))
+            }
+            _ => {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: debug build without OPUSDM_LOCK_TEST_LOGIND_BUS: the system logind is never used, no lock before suspend");
+                None
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    Some(Bus::System)
 }
 
 /// Start the thread that tells `opusdm-notify` to hold or release its
