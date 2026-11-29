@@ -1,6 +1,7 @@
 # Wayland port: exploration notes
 
-Status: **implemented** (2026-10-10) for wlroots compositors, labwc first.
+Status: **implemented** (2026-10-10). The sessions OpusDM supports are X11 and its own
+native compositor (`opusdm-compositor`).
 See "Decisions", "Implementation plan" and "What works where" at the end;
 the analysis below is from 2026-10-05.
 
@@ -11,7 +12,7 @@ the analysis below is from 2026-10-05.
   that the most distinctive features (desktop window, panel, dock, tasklist,
   global hotkeys, absolute positioning) are outside the Wayland security
   model by design.
-- Realistic target: a **wlroots-based compositor** (labwc, sway, river) or KDE.
+- Realistic target: OpusDM's own **native compositor** (wlroots-like protocols) or KDE.
   GNOME/Mutter cannot support the desktop, panel and tasklist features.
 
 ## What is already portable
@@ -53,22 +54,21 @@ gdk4-x11).
 | **Tasklist and pager** (`ewmh.rs`) | `_NET_CLIENT_LIST`, client messages | A client cannot list or control other clients' windows. Needs `wlr-foreign-toplevel-management` (wlroots) or `ext-foreign-toplevel-list` plus compositor-specific protocols. Impossible on GNOME. |
 | **Absolute positioning** (button banks, `move_to`, `position`, `pin_geometry`) | X coordinates | A client can neither place itself nor read its position. Banks with a saved position lose meaning unless they become layer-shell surfaces with margins. |
 | **XEmbed tray** (`systray.rs`) | `_NET_SYSTEM_TRAY` selection | Does not exist. Keep SNI only. |
-| **Sandbox and tests** (`run-x11.sh`, openbox, picom, Xephyr) | Nested X server | Needs a nested wlroots compositor (`sway` or `labwc` headless / nested) to test. |
+| **Sandbox and tests** (`run-x11.sh`, openbox, picom, Xephyr) | Nested X server | Needs a nested Wayland compositor to test: `run-native.sh` runs the native one in a window. |
 
 ## Compositor choice
 
 - **Openbox is X11 only.** It has no Wayland backend and upstream is
   essentially dormant, so none is coming.
-- Its Wayland counterpart is **labwc** (wlroots): same stacking model,
-  Openbox-compatible themes (`themerc`) and an `rc.xml` close to Openbox's. The
-  project's `openbox-rc.xml` should port with small edits (keybindings and
-  window rules). labwc supports `layer-shell` and `foreign-toplevel`.
-- **XWayland shortcut**: under labwc OpusDM can run unchanged through
-  XWayland, but only partially. X11 clients cannot see native Wayland
+- Its Wayland counterpart is OpusDM's own **native compositor**
+  (`opusdm-compositor`): it implements `layer-shell` and `foreign-toplevel`,
+  and reads Openbox-style theme and title-bar settings.
+- **XWayland shortcut**: under a Wayland compositor OpusDM could run unchanged
+  through XWayland, but only partially. X11 clients cannot see native Wayland
   windows, so the tasklist (`_NET_CLIENT_LIST`) lists only XWayland apps and
   `XGrabKey` only sees keys pressed while an X11 window has focus.
-- Reasonable target for a desktop-manager replacement: a wlroots compositor
-  (labwc, sway, river), not an app on top of GNOME.
+- Reasonable target for a desktop-manager replacement: a compositor of its
+  own, not an app on top of GNOME.
 
 ## Proposed strategy
 
@@ -124,11 +124,11 @@ gdk4-x11).
   code must **not** run there: it would talk to XWayland and see only X
   clients. Every X11 entry point is gated on the detected window system, not
   on whether an X connection happens to open.
-- **Target: full parity** on wlroots compositors, **labwc** as the reference
-  (and for `run-wayland.sh`). Panel, dock and desktop use `gtk4-layer-shell`;
+- **Target: full parity** under the native compositor, the reference
+  (and for `run-native.sh`). Panel, dock and desktop use `gtk4-layer-shell`;
   where layer-shell is missing they stay plain windows.
 - System packages are installed by hand:
-  `sudo apt install libgtk4-layer-shell-dev labwc wlr-randr`.
+  `sudo apt install libgtk4-layer-shell-dev wlr-randr`.
 
 ## Code inventory update (2026-10-10)
 
@@ -144,7 +144,7 @@ New X11 code since the analysis:
 | `crates/screen` | `xrandr` backend | `wlr-randr` backend |
 | `crates/input-config` | `xinput`/`xset` backend | not portable (compositor config), message |
 | `crates/shot/src/capture.rs` | `GetImage` on the root | `grim` (wlr-screencopy), portal fallback |
-| `crates/snap` | Edge snapping of other windows | impossible for a client; labwc snaps natively. Off on Wayland |
+| `crates/snap` | Edge snapping of other windows | impossible for a client; the compositor snaps natively. Off on Wayland |
 | `crates/runner/src/ui.rs` | Run window placement | layer-shell OVERLAY, keyboard on demand |
 | `crates/panel/src/device_popup.rs` | Popup in the corner | layer-shell OVERLAY with margins |
 | `crates/hub/src/toolbar.rs` | Desktop count | `ext-workspace` when the compositor offers it |
@@ -155,8 +155,8 @@ Each step is one or more commits; X11 is tested after each one.
 
 1. **Session detection and gating.** `opusdm_ipc::session`; every X11 entry
    point (helpers, observer threads, grabs, hot plug, launch focus, tray
-   start, snap, shot) does nothing on Wayland. `run-wayland.sh` with nested
-   labwc. Result: clean start on Wayland with reduced features.
+   start, snap, shot) does nothing on Wayland. `run-native.sh` with the nested
+   native compositor. Result: clean start on Wayland with reduced features.
 2. **Layer shell.** `gtk4-layer-shell` for desktop (BACKGROUND), panel (TOP,
    exclusive zone), dock (BOTTOM), Run window and device popup (OVERLAY).
    Button banks: TOP layer, position kept as margins.
@@ -167,7 +167,7 @@ Each step is one or more commits; X11 is tested after each one.
    otherwise hidden.
 4. **Global hotkeys.** `org.freedesktop.portal.GlobalShortcuts` where the
    portal offers it; otherwise a `opusdm-hub --function <id>` command line and
-   an export of the bindings as labwc `rc.xml` keybinds.
+   the native compositor's own keybinds.
 5. **Screens and screenshots.** `wlr-randr` backend for `opusdm-screen` and the
    hot plug; `grim` for `opusdm-shot`.
 6. **Launch focus** through xdg-activation tokens.
@@ -178,20 +178,20 @@ One binary, chosen at run time (`opusdm_ipc::session`). Build and run time
 need `libgtk4-layer-shell` (on X11 too); `wlr-randr` is needed on Wayland
 for the screen settings.
 
-| Feature | X11 | labwc / sway (wlroots) | KDE Plasma | GNOME |
+| Feature | X11 | Native compositor | KDE Plasma | GNOME |
 |---|---|---|---|---|
 | Desktop, panel, dock, Run window, device popup | EWMH | layer shell | layer shell | plain windows |
 | Borderless button banks (saved position) | EWMH | layer shell, Alt+drag | layer shell, Alt+drag | plain windows |
 | Tasklist, pager, desktop switch | EWMH | foreign-toplevel, ext-workspace | no (KDE protocols) | no |
 | Full screen pause, Start in Tray | EWMH | foreign-toplevel | no | no |
-| Global hotkeys | `XGrabKey` | labwc keybinds (`rc.xml` block); sway: bind `opusdm-hub --run` by hand | GlobalShortcuts portal | GlobalShortcuts portal |
+| Global hotkeys | `XGrabKey` | compositor keybinds running `opusdm-hub --run` | GlobalShortcuts portal | GlobalShortcuts portal |
 | Screen settings, hot plug | `xrandr` | `wlr-randr` | no | no |
-| Input settings | `xinput`, `setxkbmap`, `xset` | labwc (`rc.xml`, `environment`) and Wayfire (`wayfire.ini`) | no | no |
+| Input settings | `xinput`, `setxkbmap`, `xset` | the native compositor (IPC) | no | no |
 | Screenshots | `GetImage` | wlr-screencopy | no | no |
 | XEmbed tray | yes | no (SNI only) | no (SNI only) | no (SNI only) |
 | Window snapping (`opusdm-snap`) | yes | compositor's own | compositor's own | compositor's own |
-| Launch focus | startup notification | not needed (labwc focuses new windows) | - | - |
-| Number of virtual desktops | EWMH | compositor config (labwc `<desktops>`) | - | - |
+| Launch focus | startup notification | not needed (the compositor focuses new windows) | - | - |
+| Number of virtual desktops | EWMH | compositor config | - | - |
 | Window opacity (picom) | yes | no | no | no |
 
 Known gaps on Wayland: the tasklist shows no window icons from the
@@ -199,9 +199,7 @@ window itself (the desktop file of the app id instead), no Force kill
 (no pid) and no Move to desktop; the pager draws a cascaded placeholder box per window (no real position); a full
 screen window on another workspace also pauses the background.
 
-Testing: `./run-wayland.sh` (nested labwc), `./run-wayland.sh --headless`
-for scripted runs (always on a private D-Bus session bus: the script runs
-itself again under `dbus-run-session`, needed on `PATH`); `crates/wayland/examples/watch.rs` prints the windows and
+Testing: `./run-native.sh` (the native compositor in a window); `crates/wayland/examples/watch.rs` prints the windows and
 workspaces, `examples/screenshot.rs` saves every output.
 
 ## Native compositor (opusdm-compositor)
@@ -358,8 +356,8 @@ closes the window. Load a keymap whose F-keys are `ONE_LEVEL` first
 ### Native session script and login entry
 
 `dist/opusdm-session-native` starts the session on a VT: it sets `PATH`, `XDG_SESSION_TYPE=wayland`
-and `XDG_CURRENT_DESKTOP=OpusDMNative:OpusDM` (the X11 and labwc / Wayfire
-sessions keep `OpusDM`), unsets `GDK_BACKEND`, stops KDE's wallet
+and `XDG_CURRENT_DESKTOP=OpusDMNative:OpusDM` (the X11
+session keeps `OpusDM`), unsets `GDK_BACKEND`, stops KDE's wallet
 daemons, copies `config/opusdmnative-portals.conf` to
 `~/.config/xdg-desktop-portal/` the first time (never touching the user's
 `opusdm-portals.conf`), then runs
@@ -475,7 +473,7 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   `node.dont-reconnect = true` on streams with `media.role = "Screen"` or
   `media.name = "webrtc-consume-stream"` (libwebrtc, no media role); it matches
   those streams for every PipeWire client of the user. It lives in the user's PipeWire client config, so it applies to
-  every PipeWire client of the user in every session (X11, labwc, native), not
+  every PipeWire client of the user in every session (X11, native), not
   only the native one. To remove it: delete
   `~/.config/pipewire/client.conf.d/90-opusdm-screencast.conf` and restart the
   client (the native session copies it again at the next login; to stop that,
@@ -488,4 +486,4 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   only on a hardware EGL device: inside a software-rendered host (Xvfb) it is
   missing and portal-wlr stops with "Compositor supports neither
   ext_image_copy_capture or wlr_screencopy". A sandbox for screen sharing needs
-  a host with a render node (for example a headless labwc).
+  a host with a render node (for example a headless compositor).

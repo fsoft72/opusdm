@@ -2,7 +2,7 @@
 #
 # Launch OpusDM's own Wayland compositor (opusdm-compositor) nested in a
 # window of the current desktop and run opusdm-hub inside it. The sibling of
-# run-wayland.sh (nested labwc) and run-x11.sh: a sandbox for testing the
+# run-x11.sh: a sandbox for testing the
 # native compositor without touching the real session.
 #
 # Stage 3 of the compositor: windows, popups, layer shell, move / resize,

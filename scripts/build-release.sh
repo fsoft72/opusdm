@@ -285,7 +285,7 @@ cat > "$DIST/install.sh" <<'INSTALL'
 # Usage: ./install.sh [--x11] [prefix]
 #   --x11              register "OpusDM (X11)" (Openbox + picom) in /usr/share/xsessions
 #   The "OpusDM (native)" session is registered when this dist carries
-#   bin/opusdm-compositor. At least one of the two sessions is required.
+#   bin/opusdm-compositor; with no flag it is the only one installed.
 #   prefix             default /opt/opusdm (needs sudo)
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
