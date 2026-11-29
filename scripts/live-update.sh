@@ -8,9 +8,9 @@
 #              applets and the dock (the hub starts them again).
 #              Listers and other windows already open keep running the
 #              old binaries until they are closed and opened again.
-#   --config   also replace PREFIX/config (Openbox, picom and labwc
+#   --config   also replace PREFIX/config (Openbox and picom
 #              configuration) and the session scripts, then ask the window
-#              manager of the running session (Openbox or labwc) to reload.
+#              manager of the running session (Openbox) to reload.
 #   --all      terminate every OpusDM process of the current user (hub, lister,
 #              dock, ...) and start the hub again, so everything runs the new
 #              binaries. Open OpusDM windows are closed. The new hub does not
@@ -25,7 +25,7 @@
 #   --prefix   installation prefix, default /opt/opusdm.
 #
 # Works in the X11 and in the Wayland session: the restarted hub gets the
-# session environment of the running one. Openbox, picom and labwc are never
+# session environment of the running one. Openbox and picom are never
 # restarted. The copy needs sudo because the prefix is owned by root. The restarted hub writes its output to
 # ${XDG_STATE_HOME:-~/.local/state}/opusdm/hub.log (the previous run's log is
 # kept as hub.log.1).
@@ -74,7 +74,7 @@ if [ "$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
 # Take the session environment of the running hub: the script may be started
 # from a terminal of another session (or none), and the new hub must join the
 # same X11 or Wayland session. A variable the hub does not have is unset.
-SESSION_VARS="DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND DBUS_SESSION_BUS_ADDRESS"
+SESSION_VARS="DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP GDK_BACKEND DBUS_SESSION_BUS_ADDRESS OPUSDM_COMPOSITOR_SOCKET"
 HUB_PID=$(pgrep -u "$(id -u)" -x opusdm-hub | head -n 1 || true)
 if [ -n "$HUB_PID" ] && [ -r "/proc/$HUB_PID/environ" ]; then
     for v in $SESSION_VARS; do
