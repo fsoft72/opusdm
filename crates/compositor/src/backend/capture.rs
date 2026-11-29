@@ -51,6 +51,12 @@ use crate::wm::WindowId;
 /// (RGBA bytes, readable on every GLES 2 implementation).
 const CAPTURE_FOURCC: Fourcc = Fourcc::Abgr8888;
 
+/// The scale the captures draw the scene at: 1, so a capture of an output
+/// is a picture of its logical size whatever the output scale (the
+/// protocols, the sizes announced to the clients and the crops are in
+/// logical pixels). A client surface of a scaled output is drawn smaller.
+const CAPTURE_SCALE: f64 = 1.0;
+
 /// An output picture read back for the captures of one frame: the output,
 /// whether the pointer is in it, its size and the picture (or why it could
 /// not be drawn).
@@ -175,9 +181,9 @@ fn _capture_output(
         Some(arrow) => _pointer_elements(renderer, state, output, arrow, errors),
         None => Vec::new(),
     };
-    elements.extend(scene_elements(renderer, state, output, parts, errors));
+    elements.extend(scene_elements(renderer, state, output, parts, errors, CAPTURE_SCALE));
     // A texture is not upside down: `Normal` puts the top row first in memory.
-    let mut damage = OutputDamageTracker::new((area.w, area.h), f64::from(DRAW_SCALE), Transform::Normal);
+    let mut damage = OutputDamageTracker::new((area.w, area.h), CAPTURE_SCALE, Transform::Normal);
     let mut target = renderer.bind(&mut texture).map_err(|e| format!("capture bind: {e}"))?;
     damage
         .render_output(renderer, &mut target, 0, &elements, CLEAR_COLOR)
@@ -242,6 +248,6 @@ fn _pointer_elements(
             Err(e) => errors.log("capture cursor texture", &e.to_string()),
         }
     }
-    elements.extend(cursor_elements(renderer, state, output, errors));
+    elements.extend(cursor_elements(renderer, state, output, errors, CAPTURE_SCALE));
     elements
 }

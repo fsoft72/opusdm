@@ -193,6 +193,7 @@ for the screen settings.
 | Launch focus | startup notification | not needed (the compositor focuses new windows) | - | - |
 | Number of virtual desktops | EWMH | compositor config | - | - |
 | Window opacity (picom) | yes | no | no | no |
+| Fractional scale (`wp_fractional_scale`, `wp_viewporter`) | no (`xrandr --scale`) | yes, per output (Wayland scale 1 to 4) | compositor's own | compositor's own |
 
 Known gaps on other Wayland compositors (generic wlroots path via foreign-toplevel,
 ext-workspace and `wlr-randr`, unsupported; not the native compositor, which
@@ -203,6 +204,25 @@ screen window on another workspace also pauses the background.
 
 Testing: `./run-native.sh` (the native compositor in a window); `crates/wayland/examples/watch.rs` prints the windows and
 workspaces, `examples/screenshot.rs` saves every output.
+
+## Fractional scale (native compositor)
+
+The compositor serves `wp_fractional_scale_manager_v1` and `wp_viewporter`. The
+scale of an output is the `scale` of its monitor in the layout (`screens.json`,
+`outputs/apply`), which is the `xrandr --scale` factor: Wayland scale 1.5 is
+`0.6667` there (1/1.5), 2 is `0.5`. Allowed: Wayland scale 1 to 4 (anything else
+is logged and scale 1 is used). The logical size of the output is its mode
+divided by the scale (rounded up): 1920x1080 at 1.5 is 1280x720, and windows,
+panel, dock and the pointer live in logical pixels. Clients are told the
+scale of their output in 1/120 (`preferred_scale`, kept up to date by
+`State::refresh`); clients that only know integer scales get the rounded up
+`wl_output` scale and are scaled down. The compositor drawn parts (title
+bars, menus, switcher) are drawn at the largest output scale rounded up, so
+they stay sharp. Screen captures (screenshots and screen sharing) are
+at the logical size of the output. `layout::FRACTIONAL_SCALE_DRAWN` switches
+the feature off (a scale is then refused as before). The Settings screen
+window lists 0.5 and 0.75 (Wayland 2 and 1.33) and any other value already in
+the layout; there is no 1.5 entry in its list yet.
 
 ## Native compositor (opusdm-compositor)
 

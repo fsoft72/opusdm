@@ -253,8 +253,9 @@ fn _largest_output(state: &State) -> (i32, i32) {
 /// usable by keyboard, it is only not shown).
 fn _menu_images(state: &mut State, errors: &mut ErrorThrottle) -> Option<(MenuImages, MenuLayout)> {
     let theme = state.menu_theme;
+    let draw_scale = state.draw_scale();
     let menu = state.menu.as_mut()?;
-    match menu.images(&theme, DRAW_SCALE) {
+    match menu.images(&theme, draw_scale) {
         Ok(images) => Some((images, menu.layout())),
         Err(e) => {
             errors.log("window menu render", &e);
@@ -275,8 +276,9 @@ fn _switcher_image(state: &mut State, errors: &mut ErrorThrottle) -> Option<(Mem
     let rows = state.switcher_rows()?;
     let output = state.switcher.as_ref().and_then(|s| state.outputs.get(&s.output)).unwrap_or_else(|| state.outputs.primary());
     let rect = switcher_rect(switcher_size(rows.len(), &theme), state.output_rect(output));
+    let draw_scale = state.draw_scale();
     let switcher = state.switcher.as_mut()?;
-    match switcher.image(rows, &theme, DRAW_SCALE) {
+    match switcher.image(rows, &theme, draw_scale) {
         Ok(image) => Some((image, rect)),
         Err(e) => {
             errors.log("window switcher render", &e);
@@ -302,7 +304,7 @@ fn _decor_draws(
     for view in views {
         let cache = decor.entry(view.id).or_default();
         let (w, h) = crate::decor::render::title_image_size(view.frame.w, &theme);
-        let title = match cache.title_image(view.title.clone(), &state.title_layout, &theme, DRAW_SCALE) {
+        let title = match cache.title_image(view.title.clone(), &state.title_layout, &theme, state.draw_scale()) {
             Ok(image) => Some((image, Rect { x: view.frame.x, y: view.frame.y, w, h })),
             Err(e) => {
                 errors.log("title bar render", &e);
@@ -378,6 +380,7 @@ pub fn scene_elements<R>(
     output: &Output,
     parts: &SceneParts,
     errors: &mut ErrorThrottle,
+    scale: f64,
 ) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
@@ -392,20 +395,20 @@ where
         match item {
             SceneItem::Switcher => {
                 let Some((image, rect)) = &parts.switcher else { continue };
-                elements.extend(_image_element(renderer, image, *rect, origin, None, "window switcher texture", errors));
+                elements.extend(_image_element(renderer, image, *rect, origin, None, "window switcher texture", errors, scale));
             }
             SceneItem::Menu => {
                 let Some((images, layout)) = &parts.menu else { continue };
-                elements.extend(_menu_elements(renderer, images, layout, origin, errors));
+                elements.extend(_menu_elements(renderer, images, layout, origin, errors, scale));
             }
             SceneItem::Preview => {
                 let Some((buffer, rect)) = parts.preview else { continue };
-                let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical(1);
-                let element = SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(1.0), 1.0, Kind::Unspecified);
+                let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical_precise_round(scale);
+                let element = SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(scale), 1.0, Kind::Unspecified);
                 elements.push(SceneElement::Solid(element));
             }
-            SceneItem::Layer(layer) => elements.extend(_layer_elements(renderer, &map, &layer)),
-            SceneItem::Window(window) => elements.extend(_window_elements(renderer, state, &window, origin, frames, errors)),
+            SceneItem::Layer(layer) => elements.extend(_layer_elements(renderer, &map, &layer, scale)),
+            SceneItem::Window(window) => elements.extend(_window_elements(renderer, state, &window, origin, frames, errors, scale)),
             SceneItem::LockBackdrop => {
                 let Some(buffer) = parts.lock_backdrop else {
                     errors.log("lock backdrop", &format!("locked but the frame has no backdrop: output {} shows the clear colour", output.name()));
@@ -436,6 +439,7 @@ fn _menu_elements<R>(
     layout: &MenuLayout,
     origin: Point<i32, Logical>,
     errors: &mut ErrorThrottle,
+    scale: f64,
 ) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
@@ -445,15 +449,16 @@ where
     submenu
         .into_iter()
         .chain([(&images.menu, layout.menu)])
-        .filter_map(|(buffer, rect)| _image_element(renderer, buffer, rect, origin, None, "window menu texture", errors))
+        .filter_map(|(buffer, rect)| _image_element(renderer, buffer, rect, origin, None, "window menu texture", errors, scale))
         .collect()
 }
 
 /// The element of the compositor drawn image `buffer` at the box `rect`
-/// (output coordinates, placed at `DRAW_SCALE`, the scale it was drawn
-/// at), with `alpha` (`None`: opaque); `None` when the texture upload
+/// (output coordinates, placed at the output scale `scale`; the image was
+/// drawn at `State::draw_scale`, so it is only ever scaled down), with `alpha` (`None`: opaque); `None` when the texture upload
 /// fails (logged as `kind`, rate limited: the image is left out of the
 /// frame).
+#[allow(clippy::too_many_arguments)]
 fn _image_element<R>(
     renderer: &mut R,
     buffer: &MemoryRenderBuffer,
@@ -462,12 +467,13 @@ fn _image_element<R>(
     alpha: Option<f32>,
     kind: &'static str,
     errors: &mut ErrorThrottle,
+    scale: f64,
 ) -> Option<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
-    let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_f64().to_physical(f64::from(DRAW_SCALE));
+    let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_f64().to_physical(scale);
     match MemoryRenderBufferRenderElement::from_buffer(renderer, loc, buffer, alpha, None, None, Kind::Unspecified) {
         Ok(element) => Some(SceneElement::Image(element)),
         Err(e) => {
@@ -506,6 +512,7 @@ fn _window_elements<R>(
     origin: Point<i32, Logical>,
     frames: &HashMap<WindowId, DecorDraw>,
     errors: &mut ErrorThrottle,
+    scale: f64,
 ) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
@@ -513,34 +520,34 @@ where
 {
     // Every element of the space has a location: no per-frame log for the impossible case.
     let Some(loc) = state.space.element_location(window) else { return Vec::new() };
-    let render_loc = (loc - window.geometry().loc - origin).to_physical(1);
+    let render_loc = (loc - window.geometry().loc - origin).to_physical_precise_round(scale);
     // An xdg toplevel or an X11 window with its surface; else (an X11 window not associated yet) as Smithay draws it.
     let Some(surface) = window_wl(window) else {
-        return AsRenderElements::<R>::render_elements(window, renderer, render_loc, Scale::from(1.0), 1.0);
+        return AsRenderElements::<R>::render_elements(window, renderer, render_loc, Scale::from(scale), 1.0);
     };
     let surface = &surface;
     let percent = state.windows.get(surface).map_or(100, |info| state.effective_opacity(info));
     let alpha = f32::from(percent) / 100.0;
     let mut elements: Vec<SceneElement<R>> = Vec::new();
     for (popup, popup_offset) in PopupManager::popups_for_surface(surface) {
-        let offset = (window.geometry().loc + popup_offset - popup.geometry().loc).to_physical(1);
+        let offset = (window.geometry().loc + popup_offset - popup.geometry().loc).to_physical_precise_round(scale);
         elements.extend(render_elements_from_surface_tree(
             renderer,
             popup.wl_surface(),
             render_loc + offset,
-            Scale::from(1.0),
+            Scale::from(scale),
             1.0,
             Kind::Unspecified,
         ));
     }
-    elements.extend(render_elements_from_surface_tree(renderer, surface, render_loc, Scale::from(1.0), alpha, Kind::Unspecified));
+    elements.extend(render_elements_from_surface_tree(renderer, surface, render_loc, Scale::from(scale), alpha, Kind::Unspecified));
     let Some(frame) = state.windows.get(surface).and_then(|info| frames.get(&info.id)) else { return elements };
     if let Some((image, rect)) = &frame.title {
-        elements.extend(_image_element(renderer, image, *rect, origin, Some(frame.alpha), "title bar texture", errors));
+        elements.extend(_image_element(renderer, image, *rect, origin, Some(frame.alpha), "title bar texture", errors, scale));
     }
     for (buffer, rect) in &frame.borders {
-        let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical(1);
-        let element = SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(1.0), frame.alpha, Kind::Unspecified);
+        let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical_precise_round(scale);
+        let element = SolidColorRenderElement::from_buffer(buffer, loc, Scale::from(scale), frame.alpha, Kind::Unspecified);
         elements.push(SceneElement::Solid(element));
     }
     elements
@@ -589,7 +596,7 @@ where
         }
     };
     if let Some((image, rect)) = &frame.title {
-        elements.extend(_image_element(renderer, image, *rect, origin, None, "window capture title bar texture", errors));
+        elements.extend(_image_element(renderer, image, *rect, origin, None, "window capture title bar texture", errors, 1.0));
     }
     for (buffer, rect) in &frame.borders {
         let loc = (Point::<i32, Logical>::from((rect.x, rect.y)) - origin).to_physical(1);
@@ -619,7 +626,7 @@ fn _capture_decor_draw(state: &State, view: &crate::decor::DecorView, errors: &m
 
 /// Elements of the layer surface `layer` with its popups; the surface
 /// origin is its layer map geometry minus the bbox offset (as the hit test).
-fn _layer_elements<R>(renderer: &mut R, map: &LayerMap, layer: &LayerSurface) -> Vec<SceneElement<R>>
+fn _layer_elements<R>(renderer: &mut R, map: &LayerMap, layer: &LayerSurface, scale: f64) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
@@ -627,7 +634,7 @@ where
     // `layer` comes from this map, so it has a geometry: no per-frame log.
     let Some(geo) = map.layer_geometry(layer) else { return Vec::new() };
     let loc = geo.loc - layer.bbox().loc;
-    AsRenderElements::<R>::render_elements(layer, renderer, loc.to_physical(1), Scale::from(1.0), 1.0)
+    AsRenderElements::<R>::render_elements(layer, renderer, loc.to_physical_precise_round(scale), Scale::from(scale), 1.0)
 }
 
 /// Elements drawn with the pointer on `output`, front to back: the client
@@ -636,16 +643,16 @@ where
 /// backend with a software cursor adds its own image), then the drag icon
 /// (not while locked).
 /// Not in a screen capture. An unmapped output is logged through `errors`.
-pub fn cursor_elements<R>(renderer: &mut R, state: &State, output: &Output, errors: &mut ErrorThrottle) -> Vec<SceneElement<R>>
+pub fn cursor_elements<R>(renderer: &mut R, state: &State, output: &Output, errors: &mut ErrorThrottle, scale: f64) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
     let origin = _output_origin(state, output, errors);
-    let mut elements = _client_cursor_elements(renderer, state, origin);
+    let mut elements = _client_cursor_elements(renderer, state, origin, scale);
     // While locked no drag icon is drawn (the drag ended at `lock/enter`).
     if !state.locked() {
-        elements.extend(_drag_icon_elements(renderer, state, origin));
+        elements.extend(_drag_icon_elements(renderer, state, origin, scale));
     }
     elements
 }
@@ -653,20 +660,20 @@ where
 /// Render elements of the drag icon of the drag in progress, at the
 /// pointer plus its offset, below the cursor; empty with no drag or no
 /// icon. Like the cursor it is not in a screen capture.
-fn _drag_icon_elements<R>(renderer: &mut R, state: &State, origin: Point<i32, Logical>) -> Vec<SceneElement<R>>
+fn _drag_icon_elements<R>(renderer: &mut R, state: &State, origin: Point<i32, Logical>, scale: f64) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
 {
     let Some((icon, loc)) = state.drag_icon() else { return Vec::new() };
     let loc = loc - origin;
-    render_elements_from_surface_tree(renderer, &icon, loc.to_physical(1), Scale::from(1.0), 1.0, Kind::Unspecified)
+    render_elements_from_surface_tree(renderer, &icon, loc.to_physical_precise_round(scale), Scale::from(scale), 1.0, Kind::Unspecified)
 }
 
 /// Render elements of the cursor surface of the client with the pointer
 /// (empty for a named or hidden cursor, and while locked for a cursor
 /// surface that is not the locker's).
-fn _client_cursor_elements<R>(renderer: &mut R, state: &State, origin: Point<i32, Logical>) -> Vec<SceneElement<R>>
+fn _client_cursor_elements<R>(renderer: &mut R, state: &State, origin: Point<i32, Logical>, scale: f64) -> Vec<SceneElement<R>>
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Send + Clone + 'static,
@@ -680,7 +687,7 @@ where
     })
     .unwrap_or_default();
     let loc = pointer.current_location().to_i32_round() - hotspot - origin;
-    render_elements_from_surface_tree(renderer, surface, loc.to_physical(1), Scale::from(1.0), 1.0, Kind::Cursor)
+    render_elements_from_surface_tree(renderer, surface, loc.to_physical_precise_round(scale), Scale::from(scale), 1.0, Kind::Cursor)
 }
 
 #[cfg(test)]

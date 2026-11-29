@@ -785,7 +785,7 @@ fn _render(
     errors: &mut ErrorThrottle,
 ) -> bool {
     let mut elements = _pointer_elements(renderer, state, &out.output, cursor, errors);
-    elements.extend(scene_elements(renderer, state, &out.output, parts, errors));
+    elements.extend(scene_elements(renderer, state, &out.output, parts, errors, out.output.current_scale().fractional_scale()));
     let changed = match out.compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::empty()) {
         Ok(result) => !result.is_empty,
         Err(e) => {
@@ -822,13 +822,14 @@ fn _pointer_elements(
     if let (true, Some(arrow), Some(pointer)) = (named, arrow, state.seat.get_pointer()) {
         let area = state.output_rect(output);
         let origin = Point::<f64, Logical>::from((f64::from(area.x), f64::from(area.y)));
+        let scale = output.current_scale().fractional_scale();
         let loc = pointer.current_location() - origin - Point::from(CURSOR_HOTSPOT);
-        match MemoryRenderBufferRenderElement::from_buffer(renderer, loc.to_physical(1.0), arrow, None, None, None, Kind::Cursor) {
+        match MemoryRenderBufferRenderElement::from_buffer(renderer, loc.to_physical(scale), arrow, None, None, None, Kind::Cursor) {
             Ok(element) => elements.push(SceneElement::Image(element)),
             Err(e) => errors.log("cursor texture", &e.to_string()),
         }
     }
-    elements.extend(cursor_elements(renderer, state, output, errors));
+    elements.extend(cursor_elements(renderer, state, output, errors, output.current_scale().fractional_scale()));
     elements
 }
 

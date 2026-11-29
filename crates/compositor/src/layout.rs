@@ -31,11 +31,11 @@ use crate::state::{State, LOG_TAG};
 /// The layout scale of a monitor drawn at Wayland scale 1.
 const SCALE_ONE: f64 = 1.0;
 
-/// Whether the compositor draws outputs at a scale other than 1. Off until
-/// the renderer (scene, damage trackers, cursor, captures) draws at the
-/// scale of the output: with it off a scale in the layout is refused and
-/// scale 1 is used, as before.
-pub const FRACTIONAL_SCALE_DRAWN: bool = false;
+/// Whether the compositor draws outputs at a scale other than 1: the
+/// renderer (scene, damage trackers, cursor) draws at the scale of the
+/// output. With it off a scale in the layout is refused and scale 1 is
+/// used (the switch for a revert).
+pub const FRACTIONAL_SCALE_DRAWN: bool = true;
 
 /// The smallest and the largest Wayland scale an output takes.
 const MIN_WL_SCALE: f64 = 1.0;

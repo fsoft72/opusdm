@@ -59,4 +59,13 @@ impl State {
             }
         }
     }
+
+    /// The integer scale the compositor drawn images (title bars, menus,
+    /// the switcher) are drawn at: the largest output scale rounded up, at
+    /// least 1, so on every output such an image is only scaled down and
+    /// stays sharp.
+    pub fn draw_scale(&self) -> i32 {
+        let largest = self.outputs.iter().map(_scale_of).fold(1.0, f64::max);
+        (largest.ceil() as i32).clamp(1, 4)
+    }
 }
