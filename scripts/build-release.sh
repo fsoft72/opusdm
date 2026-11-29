@@ -10,7 +10,8 @@
 #             (the hub finds opusdm-lister next to itself, keep them together)
 #   config/   openbox-rc.xml, picom.conf, labwc-rc.xml, wayfire.ini,
 #             opusdm-portals.conf, opusdmnative-portals.conf,
-#             xdg-desktop-portal-wlr-opusdm.conf (native session screen sharing)
+#             xdg-desktop-portal-wlr-opusdm.conf, pipewire-screencast.conf
+#             (native session screen sharing)
 #   themes/   <slug>.zip theme packages
 #   share/    themes/OpusDMTheme, the Openbox window theme (installed in /usr/share/themes)
 #   opusdm-session            X11 session script (Openbox + picom + opusdm-hub)
@@ -116,8 +117,9 @@ APPS
 cp "$REPO_ROOT/openbox-rc.xml" "$REPO_ROOT/picom.conf" "$REPO_ROOT/labwc-rc.xml" "$REPO_ROOT/wayfire.ini" "$REPO_ROOT/opusdm-portals.conf" "$DIST/config/"
 # Native session only: the portals file with the wlr screen sharing backend and
 # the portal-wlr settings template (install.sh and the opusdm-compositor package
-# put the template in /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative)
-cp "$REPO_ROOT/opusdmnative-portals.conf" "$REPO_ROOT/xdg-desktop-portal-wlr-opusdm.conf" "$DIST/config/"
+# put the template in /etc/xdg/xdg-desktop-portal-wlr/OpusDMNative) and the
+# PipeWire client rule that keeps screen-cast streams off a returning webcam
+cp "$REPO_ROOT/opusdmnative-portals.conf" "$REPO_ROOT/xdg-desktop-portal-wlr-opusdm.conf" "$REPO_ROOT/pipewire-screencast.conf" "$DIST/config/"
 cp "$REPO_ROOT"/target/themes/*.zip "$DIST/themes/"
 # Openbox theme (OpusDMTheme): install.sh puts it in /usr/share/themes so root sees it too
 cp -r "$REPO_ROOT/assets/openbox-share/." "$DIST/share/"
@@ -327,6 +329,16 @@ if [ ! -f "$PORTALS_CONF" ]; then
     # log of the login manager keeps) and go on, without screen sharing.
     { mkdir -p "$(dirname "$PORTALS_CONF")" && cp "$HERE/config/opusdmnative-portals.conf" "$PORTALS_CONF"; } \
         || echo "opusdm-session-native: cannot copy opusdmnative-portals.conf to $PORTALS_CONF: screen sharing will not work" >&2
+fi
+
+# PipeWire client rule: a screen-cast consumer stream (browser) is never moved by
+# WirePlumber onto the webcam that comes back after a VT switch. Made the first
+# time and then left to the user; it applies to every PipeWire client of the
+# user (all sessions), see docs/WAYLAND-PORT.md.
+PIPEWIRE_RULE="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/client.conf.d/90-opusdm-screencast.conf"
+if [ ! -f "$PIPEWIRE_RULE" ]; then
+    { mkdir -p "$(dirname "$PIPEWIRE_RULE")" && cp "$HERE/config/pipewire-screencast.conf" "$PIPEWIRE_RULE"; } \
+        || echo "opusdm-session-native: cannot copy pipewire-screencast.conf to $PIPEWIRE_RULE: screen sharing may freeze after a VT switch" >&2
 fi
 
 # The compositor's output goes to its own log (the previous run's is kept as

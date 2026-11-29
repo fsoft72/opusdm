@@ -73,7 +73,7 @@ for f in "$ROOT$PREFIX"/bin/opusdm-*; do
 done
 cp -r "$DIST/config" "$DIST/themes" "$ROOT$PREFIX/"
 # The native session's portal files ship in the opusdm-compositor package
-rm -f "$ROOT$PREFIX/config/opusdmnative-portals.conf" "$ROOT$PREFIX/config/xdg-desktop-portal-wlr-opusdm.conf"
+rm -f "$ROOT$PREFIX/config/opusdmnative-portals.conf" "$ROOT$PREFIX/config/xdg-desktop-portal-wlr-opusdm.conf" "$ROOT$PREFIX/config/pipewire-screencast.conf"
 install -m 755 "$DIST/opusdm-session" "$DIST/opusdm-session-wayland" "$ROOT$PREFIX/"
 # Every command is linked into /usr/bin so it is on the PATH of any session
 # (the hub finds opusdm-lister through current_exe, which resolves the link)
@@ -169,6 +169,8 @@ sed "s|@PREFIX@|$PREFIX|" "$DIST/opusdm-native.desktop" > "$CROOT/usr/share/wayl
 # config the first time, see opusdm-session-native) and the portal-wlr settings
 # named after XDG_CURRENT_DESKTOP (chooser_cmd points at the opusdm package)
 install -m 644 "$DIST/config/opusdmnative-portals.conf" "$CROOT$PREFIX/config/opusdmnative-portals.conf"
+# PipeWire client rule (copied to the user's config the first time too)
+install -m 644 "$DIST/config/pipewire-screencast.conf" "$CROOT$PREFIX/config/pipewire-screencast.conf"
 sed "s|@PREFIX@|$PREFIX|" "$DIST/config/xdg-desktop-portal-wlr-opusdm.conf" > "$CROOT/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative"
 
 # Shared library dependencies of the compositor binary only (the scratch

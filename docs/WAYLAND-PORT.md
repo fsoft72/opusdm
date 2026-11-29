@@ -440,6 +440,22 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
   `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`: mixing them can give a
   conffile prompt, and `install.sh` overwrites local edits.
 - `XDPW_PERSIST_MODE` is never set by OpusDM.
+- `pipewire-screencast.conf` (repo root, `dist/config/`, `/opt/opusdm/config/`
+  in the `opusdm-compositor` .deb) is copied by `opusdm-session-native` to
+  `~/.config/pipewire/client.conf.d/90-opusdm-screencast.conf` only when that
+  file is missing (a failed copy is logged, the login goes on). Why: after a VT
+  switch the webcam's v4l2 node vanishes and comes back, and WirePlumber 0.5.17
+  moves the browser's screen-cast consumer stream ("follow default") onto the
+  webcam: Brave reports "no more input formats" and the share freezes. The rule
+  is a libpipewire client rule (`stream.rules`) that sets
+  `node.dont-reconnect = true` on streams with `media.role = "Screen"` or
+  `media.name = "webrtc-consume-stream"` (libwebrtc, no media role); it matches
+  nothing else. It lives in the user's PipeWire client config, so it applies to
+  every PipeWire client of the user in every session (X11, labwc, native), not
+  only the native one. To remove it: delete
+  `~/.config/pipewire/client.conf.d/90-opusdm-screencast.conf` and restart the
+  client (the native session copies it again at the next login; to stop that,
+  leave an empty file there).
 - portal-wlr 0.8.4 needs the compositor's `zwp_linux_dmabuf_v1` global
   (`wlr-screencopy` is only used together with it). The nested backend offers it
   only on a hardware EGL device: inside a software-rendered host (Xvfb) it is
