@@ -1,7 +1,7 @@
 //! `opusdm-hub --run FUNCTION [--sock PATH]`: ask the running hub to run a
-//! saved Function, as a global hotkey does, and exit. On Wayland the global
-//! hotkeys are compositor keybinds that start this command (see
-//! `global_keys_wl`).
+//! saved Function, as a global hotkey does, and exit. A generic command for
+//! scripts and compositor keybinds; the OpusDM sessions do not use it for
+//! their global hotkeys (see `global_keys_wl`).
 
 use std::path::PathBuf;
 

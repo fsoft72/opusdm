@@ -32,6 +32,8 @@ impl Ui {
                 self.send_hub(&ToHub::SelectionReply { paths: self.selected_paths(), cwd: self.cwd_path() });
             }
             ToLister::Pong => {}
+            // Only for the screen locker's own connection; never sent to a Lister.
+            ToLister::Locker(_) => {}
 
             // Directory caches.
             ToLister::InvalidatePath(p) => self.on_invalidate_path(&p),

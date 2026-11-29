@@ -472,6 +472,18 @@ fn desktop_steps_emit_a_signed_delta() {
 }
 
 #[test]
+fn lock_step_finishes_without_a_selection() {
+    let (tx, rx) = channel();
+    let src = ctx(&[], "/tmp");
+    run_steps(1, &selection_step(InternalCmd::Lock), &src, None, &tx);
+    drop(tx);
+    let events = drain(rx);
+    assert!(events.iter().any(|e| matches!(e, FnEvent::Lock)), "the hub's controller is told to lock");
+    assert!(events.iter().any(|e| matches!(e, FnEvent::StepDone { exit_code: Some(0), .. })));
+    assert!(matches!(events.last(), Some(FnEvent::AllDone)));
+}
+
+#[test]
 fn hide_reveal_and_toggle_steps_emit_their_events_without_a_selection() {
     type EventCheck = fn(&FnEvent) -> bool;
     let cases: [(InternalCmd, EventCheck); 3] = [

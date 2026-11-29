@@ -415,6 +415,10 @@ pub struct BehaviorSection {
     recursive_filter: gtk::CheckButton,
     status_format: gtk::Entry,
     cache_size: gtk::SpinButton,
+    lock_dim_after: gtk::SpinButton,
+    lock_after: gtk::SpinButton,
+    lock_on_suspend: gtk::CheckButton,
+    lock_screen_off_after: gtk::SpinButton,
     debounce_ms: u64,
 }
 
@@ -454,7 +458,37 @@ impl BehaviorSection {
         cache_row.append(&cache_size);
         root.append(&cache_row);
 
-        Self { root, auto_refresh, recursive_filter, status_format, cache_size, debounce_ms: initial.auto_refresh_debounce_ms }
+        let lock_dim_after = Self::seconds_row(&root, "Dim the screen after (seconds idle, 0 = never)", initial.lock_dim_after_secs);
+        let lock_after = Self::seconds_row(&root, "Lock the screen after (seconds idle, 0 = never)", initial.lock_after_secs);
+        let lock_on_suspend = gtk::CheckButton::with_label("Lock the screen before suspend");
+        lock_on_suspend.set_active(initial.lock_on_suspend);
+        root.append(&lock_on_suspend);
+        let lock_screen_off_after =
+            Self::seconds_row(&root, "Switch the screens off after locking (seconds, 0 = never)", initial.lock_screen_off_after_secs);
+
+        Self {
+            root,
+            auto_refresh,
+            recursive_filter,
+            status_format,
+            cache_size,
+            lock_dim_after,
+            lock_after,
+            lock_on_suspend,
+            lock_screen_off_after,
+            debounce_ms: initial.auto_refresh_debounce_ms,
+        }
+    }
+
+    /// Append a labelled seconds spin button (0 to one day) to `root`.
+    fn seconds_row(root: &gtk::Box, label: &str, value: u32) -> gtk::SpinButton {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&gtk::Label::new(Some(label)));
+        let spin = gtk::SpinButton::with_range(0.0, 86_400.0, 1.0);
+        spin.set_value(value as f64);
+        row.append(&spin);
+        root.append(&row);
+        spin
     }
 
     pub fn read(&self) -> Behavior {
@@ -464,6 +498,10 @@ impl BehaviorSection {
             recursive_filter: self.recursive_filter.is_active(),
             status_format: self.status_format.text().to_string(),
             cache_size: self.cache_size.value_as_int().max(0) as usize,
+            lock_dim_after_secs: self.lock_dim_after.value_as_int().max(0) as u32,
+            lock_after_secs: self.lock_after.value_as_int().max(0) as u32,
+            lock_on_suspend: self.lock_on_suspend.is_active(),
+            lock_screen_off_after_secs: self.lock_screen_off_after.value_as_int().max(0) as u32,
         }
     }
 }

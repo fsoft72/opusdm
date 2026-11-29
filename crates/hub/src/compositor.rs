@@ -101,6 +101,20 @@ pub fn apply(ds: &DesktopSettings) {
     }
 }
 
+/// Ask opusdm-compositor to read `desktop.json` again (`reload`: opacity,
+/// snap, wrap, desktop count). Blocking (a request of up to 2 s): called by
+/// the persist thread right after a successful save, so it always reads the
+/// settings just written; never call it on the GTK or owner thread. Replaces
+/// [`apply`] under the native compositor, which never writes `picom.conf`. A
+/// failure and every problem the compositor reports are logged with
+/// `err_log!`; nothing here stops the hub.
+pub fn reload_native() {
+    match opusdm_wayland::native::reload() {
+        Ok(errors) => errors.iter().for_each(|e| opusdm_ipc::err_log!("opusdm-hub", "opusdm-compositor reload: {e}")),
+        Err(e) => opusdm_ipc::err_log!("opusdm-hub", "cannot reload opusdm-compositor: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

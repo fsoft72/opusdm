@@ -379,12 +379,11 @@ a **Bash** command or an **Exec** program, see below) and a
 - A **Global** hotkey works while any window has focus. It needs at least one
   of Ctrl, Alt or Super. On X11 it uses a key grab; a key another program
   already owns cannot be grabbed and is logged. On Wayland no program may
-  grab keys: under **labwc** the hub keeps the global hotkeys as labwc
-  keybinds in a marked block of `~/.config/labwc/rc.xml` (rewritten when the
-  hotkeys change, then labwc reloads; the rest of the file is never touched),
-  each running `opusdm-hub --run FUNCTION`. Under other compositors (KDE
-  Plasma, GNOME 48+, Hyprland) they go through the GlobalShortcuts portal,
-  which asks once to confirm them. `opusdm-hub --run FUNCTION` also works
+  grab keys: under the OpusDM native session the hub sends the global
+  hotkeys to the compositor (`hotkeys/set` on its private IPC) and the
+  compositor reports each press back to the hub, which runs the function. Under
+  other compositors (KDE Plasma, GNOME 48+, Hyprland) they go through the
+  GlobalShortcuts portal, which asks once to confirm them. `opusdm-hub --run FUNCTION` also works
   from any script or keybind of your own.
 - A global hotkey runs the function on the current SOURCE lister's selection;
   with no lister open the selection is empty.
@@ -795,14 +794,9 @@ window is open, so you can try it.
 - **At login** the hub applies `input.json` and applies it again when a mouse, touchpad or
   keyboard is plugged in or removed (it looks every 3 seconds; X resets the keymap when a keyboard
   is plugged in). With no file the system is left alone. A missing `xinput` is logged by the hub.
-- **Wayland:** under labwc the settings are written into labwc's configuration (a `<libinput>`
-  block and the key repeat in `~/.config/labwc/rc.xml`, the layouts as `XKB_DEFAULT_*` lines of
-  `~/.config/labwc/environment`, each in a block marked as OpusDM's; the rest is never touched)
-  and labwc reloads them. Under Wayfire they go into the `[input]` section of the `wayfire.ini`
-  Wayfire runs with (`$WAYFIRE_CONFIG_FILE`, for the OpusDM session `~/.config/opusdm/wayfire.ini`)
-  as a block marked as OpusDM's, after the user's own lines so its values win; Wayfire reloads the
-  file by itself. Wayfire has one left handed switch for every pointer, so **Left handed** also
-  swaps the touchpad buttons. Other Wayland compositors keep their own input settings: the window
+- **Wayland:** under the OpusDM native session the settings are sent to the compositor, which
+  applies them. The hub saves `input.json`, and the compositor applies it again at every start and
+  when a pointer device is plugged in. Other Wayland compositors keep their own input settings: the window
   only says so.
 - **Limits:** with no display the window only says so. The double
   click time is not an X setting and is not offered. There are no per-device settings: one group
@@ -935,7 +929,7 @@ Arranges the monitors, like the Display Configuration of KDE Plasma.
   (it listens to RandR events and waits 0.5 s for them to settle). A set of monitors with no saved
   layout is left alone, a layout already in place is not applied again, and a change you make by
   hand while the monitors stay the same is never undone.
-- **Wayland:** on wlroots compositors (labwc, sway) the monitors are read and set with `wlr-randr`
+- **Wayland:** under the OpusDM native session the compositor sets the monitors; on other wlroots compositors (sway) the monitors are read and set with `wlr-randr`
   (package `wlr-randr`); there is no primary monitor, so that option is hidden. The hub reapplies
   the saved layout when GTK reports a monitor change.
 - **Limits:** with no display the window only says so. No gamma,
@@ -1351,6 +1345,47 @@ The tray menu starts with the reason (a disabled line), then:
 Without a tray, `opusdm-keyring-watch --unlock` opens the password window directly. For the keyring to be
 unlocked by the login itself the system needs the PAM module (`libpam-gnome-keyring` on Debian and
 Ubuntu) and the login password must be the one of the `login` keyring.
+
+### 3.43 Screen lock (`opusdm-lock`)
+The screen locks on **Ctrl+Shift+L**, after 10 minutes without input, before a suspend (lid close
+or any suspend) and on `loginctl lock-session`. The lock screen shows the darkened wallpaper, the
+time and date, your name and a password field. The password is your login password.
+
+- **Dim:** 30 seconds before the lock (at 9:30 by default) the screen dims; any input undims it
+  without a password. Under X11 the dim works only on a laptop backlight; with an external
+  monitor only, nothing dims (logged once). In the native session the compositor draws the dim.
+- **Monitors off:** after 30 seconds without input on the lock screen the monitors turn off; any
+  input turns them on again. On an external monitor under X11 this is DPMS, not the backlight.
+- **Busy screens:** a video player or browser playing video, and anything that inhibits the screen
+  saver (`org.freedesktop.ScreenSaver` or Wayland idle-inhibit), keeps the screen from dimming or
+  locking on idle. The hotkey and the suspend lock still work. The hub serves
+  `org.freedesktop.ScreenSaver`: when the hub restarts, the inhibitors that programs held are
+  dropped, and the screen can dim and lock on idle again until each program inhibits again (most
+  players do it at the next video or when playback resumes).
+- **Wrong passwords:** after 3 wrong ones you wait 5 seconds, doubling up to 60 seconds.
+- **Change the times:** Settings, Behavior: dim after, lock after (0 = never on idle), lock before
+  suspend, monitors off after. Press Save; the hub applies them at once.
+- **Change the hotkey:** it is the function `builtin-lock` in the hotkeys settings, like any
+  other hotkey. An existing `hotkeys.json` gets Ctrl+Shift+L once at the first start, only when
+  the key is free; if you removed or moved the hotkey, it is not added again as long as the
+  `builtin-lock` function exists. If you delete both the function and the hotkey, both come back
+  at every hub start (while Ctrl+Shift+L is free): to drop the hotkey, delete only the hotkey
+  and keep the function.
+- **PAM:** the password is checked by the PAM service `opusdm-lock`, the file
+  `/etc/pam.d/opusdm-lock` (`@include common-auth` and `common-account`), installed by
+  `install.sh` and by the `opusdm` .deb. It is not a conffile: every install or upgrade replaces
+  it with the shipped one, so local edits to it are lost. If the file is missing the locker uses the `login`
+  service and logs it. If `/etc/nologin` exists, `login` refuses everybody, so every password
+  looks wrong: remove the file or install `opusdm-lock`.
+- **Not locked, not hidden:** the lock hides the desktop, not what runs. Programs keep running
+  (music keeps playing, downloads go on); other VTs and SSH logins are separate sessions; in the
+  native session Ctrl+Alt+Fn switches VT while locked. Notifications are held, not shown, and
+  are in the history after the unlock. A screen share or a window cast is frozen while locked.
+  The lock protects against people at the keyboard, not against programs already running as you.
+- **X11 limits:** if the locker crashes the desktop shows for a moment until the hub restarts
+  it (the native session stays black). A window that raises itself faster than every 50 ms can
+  show above the locker for an instant. The dim needs a laptop backlight; an external
+  monitor only turns off (DPMS).
 
 ---
 

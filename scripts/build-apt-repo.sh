@@ -70,10 +70,15 @@ for deb in "$@"; do
 done
 
 # Keep the newest versions only (GitHub Pages sites are limited in size)
+# (opusdm and opusdm-compositor share the pool, each package is pruned on its own)
 for pool in "$REPO"/pool/*/"$COMPONENT"/o/opusdm; do
-    ls "$pool"/opusdm_*.deb | sort -V | head -n "-$KEEP_VERSIONS" | while read -r old; do
-        echo "Pruning $old"
-        rm -f "$old"
+    for package in opusdm opusdm-compositor; do
+        # Pools written before opusdm-compositor existed have none of its files
+        ls "$pool"/"$package"_*.deb >/dev/null 2>&1 || continue
+        ls "$pool"/"$package"_*.deb | sort -V | head -n "-$KEEP_VERSIONS" | while read -r old; do
+            echo "Pruning $old"
+            rm -f "$old"
+        done
     done
 done
 

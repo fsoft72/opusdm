@@ -1,0 +1,44 @@
+[package]
+name = "opusdm-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opusdm-compositor"
+path = "src/main.rs"
+
+[dependencies]
+opusdm-ipc = { path = "../ipc" }
+opusdm-screen = { path = "../screen", default-features = false }
+opusdm-input-config = { path = "../input-config", default-features = false }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+cairo-rs = "0.21"
+pangocairo = "0.21"
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_winit",
+    "desktop",
+    "wayland_frontend",
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_libinput",
+    "backend_udev",
+    "backend_session_libseat",
+    "renderer_gl",
+    "xwayland",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+opusdm-wayland = { path = "../wayland" }
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = "0.13"

@@ -1,0 +1,5 @@
+#%PAM-1.0
+# OpusDM screen locker (opusdm-lock): the same password and account checks
+# as a login. Installed as /etc/pam.d/opusdm-lock.
+@include common-auth
+@include common-account

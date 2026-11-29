@@ -138,12 +138,22 @@ fn parse_mode_line(line: &str, output: &mut Output) {
     }
 }
 
+/// The stable monitor id inside an EDID given as hex text (characters 16 to
+/// 32: manufacturer, product and serial), or `fallback` when the text is too
+/// short or the range does not fall on character boundaries.
+pub fn edid_id_from_hex(hex: &str, fallback: &str) -> String {
+    match hex.get(EDID_ID_RANGE) {
+        Some(id) if hex.len() >= EDID_ID_RANGE.end => id.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
 /// The monitors and the layout of the outputs read.
 fn build(outputs: Vec<Output>) -> Parsed {
     let mut monitors = Vec::new();
     let mut layout = Layout::default();
     for output in outputs {
-        let edid_id = if output.edid.len() >= EDID_ID_RANGE.end { output.edid[EDID_ID_RANGE].to_string() } else { output.name.clone() };
+        let edid_id = edid_id_from_hex(&output.edid, &output.name);
         let monitor = Monitor { name: output.name.clone(), edid_id: edid_id.clone(), modes: output.modes.clone(), preferred: output.preferred };
         layout.monitors.push(config_of(&output, edid_id, &monitor));
         monitors.push(monitor);
@@ -243,6 +253,15 @@ HDMI-1-0 connected primary 2560x1440+2560+0 (normal left inverted right x axis y
         assert_eq!(ids, ["06afa68400000000", "0469a3273c390000"]);
         let none = parse_query("DP-2 connected 1920x1080+0+0 (normal left) 1mm x 1mm\n   1920x1080     60.00*+\n");
         assert_eq!(none.monitors[0].edid_id, "DP-2");
+    }
+
+    #[test]
+    fn edid_id_from_hex_matches_the_xrandr_parse() {
+        let edp = "00ffffffffffff0006afa68400000000".to_string() + "17200104a52517780308b5ae5242b226";
+        let hdmi = "00ffffffffffff000469a3273c390000".to_string() + "01170103803c22782aa595aa544fa126";
+        assert_eq!(edid_id_from_hex(&edp, "eDP-1"), "06afa68400000000");
+        assert_eq!(edid_id_from_hex(&hdmi, "HDMI-1-0"), "0469a3273c390000");
+        assert_eq!(edid_id_from_hex("abc", "DP-2"), "DP-2");
     }
 
     #[test]

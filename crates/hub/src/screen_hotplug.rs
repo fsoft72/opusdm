@@ -1,7 +1,8 @@
 //! Applies the saved screen layout (`screens.json`) when the hub starts and
 //! whenever a monitor is plugged in or removed. The X server tells us through
 //! RandR; on Wayland the hub's GDK monitor watcher calls [`monitors_changed`]
-//! and the layout is set with `wlr-randr`. The decision is
+//! and the layout is set with `wlr-randr`. Under opusdm-compositor nothing runs
+//! here: the compositor applies `screens.json` itself. The decision is
 //! `opusdm_screen::reapply::reapply_if_changed`.
 
 use std::sync::mpsc;
@@ -22,6 +23,10 @@ const SETTLE_MS: u64 = 500;
 /// Start the thread that keeps the saved screen layout applied. A failure is
 /// logged and never stops the hub.
 pub(crate) fn start() {
+    if opusdm_hub::global_keys_wl::under_native() {
+        opusdm_ipc::debug_log!("opusdm-hub", "the native compositor applies screens.json itself");
+        return;
+    }
     if opusdm_ipc::session::is_wayland() { return start_wayland(); }
     if !opusdm_ipc::session::is_x11() { return; }
     let spawned = std::thread::Builder::new().name("screen-hotplug".to_string()).spawn(|| {

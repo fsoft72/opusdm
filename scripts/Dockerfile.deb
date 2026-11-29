@@ -7,6 +7,8 @@ FROM ubuntu:${RELEASE}
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LANG=C.UTF-8
 
+# libseat-dev .. libxkbcommon-dev: opusdm-compositor (pkg-config probes of
+# libseat-sys / libudev-sys, -linput -lgbm -lxkbcommon at link time)
 RUN apt-get update && apt-get install --no-install-recommends -y \
         build-essential \
         pkg-config \
@@ -18,6 +20,13 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
         libgstreamer-plugins-base1.0-dev \
         libpulse-dev \
         libssl-dev \
+        libseat-dev \
+        libinput-dev \
+        libudev-dev \
+        libgbm-dev \
+        libdrm-dev \
+        libegl1-mesa-dev \
+        libxkbcommon-dev \
         curl \
         ca-certificates \
         dpkg-dev \

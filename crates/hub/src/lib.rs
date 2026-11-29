@@ -21,6 +21,7 @@ pub mod functions;
 pub mod jobs;
 pub mod launch_focus;
 pub mod leftout;
+pub mod lock;
 pub mod roles;
 pub mod server;
 pub mod remote;

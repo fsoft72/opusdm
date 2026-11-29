@@ -235,6 +235,7 @@ impl Hub {
             FnEvent::Hide => self.set_hidden(true),
             FnEvent::Reveal => self.set_hidden(false),
             FnEvent::ToggleHide => self.set_hidden(!self.hidden),
+            FnEvent::Lock => self.lock_event(crate::lock::LockEvent::Hotkey),
             FnEvent::Desktop { delta } => switch_desktop(delta, self.current_desktop.wrap_desktops),
             FnEvent::Bank { action, bank } => {
                 send_or_log(&self.evt_tx, HubEvent::Bank { action, bank }, "GTK event");
@@ -269,6 +270,7 @@ impl Hub {
             | FnEvent::Hide
             | FnEvent::Reveal
             | FnEvent::ToggleHide
+            | FnEvent::Lock
             | FnEvent::Desktop { .. }
             | FnEvent::Bank { .. } => return,
         };

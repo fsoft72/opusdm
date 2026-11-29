@@ -4,7 +4,7 @@
 //!
 //! On X11 these windows are placed with EWMH hints and absolute coordinates.
 //! A Wayland client can do neither, so on a compositor that offers the layer
-//! shell (wlroots based ones such as labwc and sway, KDE) they become layer
+//! shell (wlroots based ones such as sway, KDE) they become layer
 //! surfaces: anchored to monitor edges, stacked in a layer, optionally
 //! reserving an exclusive zone. Everywhere else (X11, GNOME) nothing here
 //! does anything and the callers keep their X11 path.
