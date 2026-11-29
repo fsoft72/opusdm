@@ -302,10 +302,12 @@ unsafe fn _free_replies(replies: *mut PamResponse, count: usize) {
     libc::free(replies.cast());
 }
 
-/// The PAM conversation: every prompt (echo off, and echo on, which some
-/// modules use for a second factor) is answered with the password, copied
-/// into `strdup` memory that PAM frees; text and error messages get no
-/// answer and are logged. On any failure nothing is handed to PAM.
+/// The PAM conversation: an echo-off prompt is answered with the password,
+/// copied into `strdup` memory that PAM frees; text and error messages get no
+/// answer and are logged. An echo-on prompt (a user name, a second factor,
+/// any visible question) is never answered with the password: the prompt is
+/// logged and the whole conversation fails with `PAM_CONV_ERR`, so the check
+/// fails closed. On any failure nothing is handed to PAM.
 ///
 /// # Safety
 /// Called by Linux-PAM: `msg` holds `num_msg` message pointers, `resp` is
@@ -345,7 +347,12 @@ unsafe extern "C" fn _conversation(
         // SAFETY: `m` is not NULL and `msg` is NULL or a C string.
         let text = if (*m).msg.is_null() { String::new() } else { CStr::from_ptr((*m).msg).to_string_lossy().into_owned() };
         match (*m).msg_style {
-            PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
+            PAM_PROMPT_ECHO_ON => {
+                err_log!(LOG_TAG, "PAM conversation: echo-on prompt {text:?} not answered with the password, check refused");
+                _free_replies(replies, count);
+                return PAM_CONV_ERR;
+            }
+            PAM_PROMPT_ECHO_OFF => {
                 // SAFETY: `password` is NUL-terminated and alive; strdup memory
                 // is what PAM expects to free (and wipes, in pam_unix).
                 let answer = libc::strdup(data.password);
@@ -412,8 +419,18 @@ mod tests {
     fn pam_conversation_answers_echo_off_with_the_password() {
         let got = converse(&[(PAM_TEXT_INFO, "hello"), (PAM_PROMPT_ECHO_OFF, "Password: ")], FAKE_PASSWORD).unwrap();
         assert_eq!(got, vec![None, Some(FAKE_PASSWORD.to_string())]);
-        let got = converse(&[(PAM_ERROR_MSG, "oops"), (PAM_PROMPT_ECHO_ON, "Code: ")], FAKE_PASSWORD).unwrap();
+        let got = converse(&[(PAM_ERROR_MSG, "oops"), (PAM_PROMPT_ECHO_OFF, "Password: ")], FAKE_PASSWORD).unwrap();
         assert_eq!(got, vec![None, Some(FAKE_PASSWORD.to_string())]);
+    }
+
+    #[test]
+    fn pam_conversation_never_answers_echo_on_with_the_password() {
+        assert_eq!(converse(&[(PAM_PROMPT_ECHO_ON, "login: ")], FAKE_PASSWORD), Err(PAM_CONV_ERR));
+        // An echo-off answer already built for an earlier message is freed too.
+        assert_eq!(
+            converse(&[(PAM_PROMPT_ECHO_OFF, "Password: "), (PAM_PROMPT_ECHO_ON, "Code: ")], FAKE_PASSWORD),
+            Err(PAM_CONV_ERR)
+        );
     }
 
     #[test]
