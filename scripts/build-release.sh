@@ -346,6 +346,7 @@ echo "Installed to $PREFIX"
 # OpusDM: take them away on every install, whatever the sessions chosen
 $SUDO rm -f /usr/share/wayland-sessions/opusdm-wayland.desktop /usr/share/wayland-sessions/opusdm-labwc.desktop /usr/share/wayland-sessions/opusdm-wayfire.desktop
 $SUDO rm -f "$PREFIX/opusdm-session-wayland"
+$SUDO rm -f "$PREFIX/config/labwc-rc.xml" "$PREFIX/config/wayfire.ini" "$PREFIX/config/opusdm-portals.conf"
 
 if [ "$X11" -eq 1 ]; then
     $SUDO mkdir -p /usr/share/xsessions
