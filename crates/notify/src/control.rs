@@ -79,6 +79,16 @@ impl Control {
         emit_changed(conn).await;
     }
 
+    /// The screen lock (from the hub): `true` holds every popup (new
+    /// notifications go to the history only), `false` shows them again.
+    /// The ones held stay in the history. Not saved.
+    async fn set_locked(&self, on: bool, #[zbus(connection)] conn: &zbus::Connection) {
+        let changed = self.shared.store().set_locked(on);
+        opusdm_ipc::err_log!("opusdm-notify", "screen {}: popups {}", if on { "locked" } else { "unlocked" }, if on { "held, new notifications go to the history" } else { "released" });
+        if !changed { return; }
+        emit_changed(conn).await;
+    }
+
     /// Send the notifications of `app_name` to the history only.
     async fn mute(&self, app_name: String, #[zbus(connection)] conn: &zbus::Connection) {
         let changed = self.shared.store().mute(&app_name);
