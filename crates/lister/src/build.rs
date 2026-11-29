@@ -961,12 +961,11 @@ fn wire_icon_view(ui: &Rc<Ui>, view_toggle: &gtk::ToggleButton) {
 /// CSS class of the main Lister window, the scope of the compact title bar rules.
 const LISTER_WINDOW_CLASS: &str = "opus-lister-window";
 
-/// Title bar rules of the main Lister window: a low header bar with small
-/// window buttons (the GTK default is about 46 px high).
-const COMPACT_TITLEBAR_CSS: &str = "window.opus-lister-window headerbar { min-height: 0; padding: 0 4px; } \
-     window.opus-lister-window headerbar button, \
-     window.opus-lister-window headerbar windowcontrols button { min-height: 0; min-width: 0; padding: 0 4px; margin: 0; } \
-     window.opus-lister-window headerbar .title { font-size: 90%; }";
+/// Title bar rules of the main Lister window: a header bar exactly 24 px
+/// high (the GTK default is 46 px). The children lose their vertical
+/// padding, margin and minimum height, otherwise they keep the bar at 30 px.
+const COMPACT_TITLEBAR_CSS: &str = "window.opus-lister-window headerbar { min-height: 24px; padding-top: 0; padding-bottom: 0; } \
+     window.opus-lister-window headerbar * { min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; }";
 
 /// Make the title bar of `window` lower, with a style provider of its own so
 /// the colour reloads of the Lister never drop it.
