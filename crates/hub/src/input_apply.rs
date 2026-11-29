@@ -25,7 +25,10 @@ pub(crate) fn start() {
         return;
     }
     // Non-native Wayland: the compositor owns the input settings.
-    if session_problem().is_some() { return; }
+    if let Some(problem) = session_problem() {
+        opusdm_ipc::err_log!("opusdm-hub", "input settings not reapplied: {problem}");
+        return;
+    }
     let spawned = std::thread::Builder::new().name("input-apply".to_string()).spawn(|| {
         let backend = for_session();
         let path = store::input_path();
