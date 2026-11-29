@@ -13,6 +13,7 @@
 //! Nothing here is used unless [`under_native`] is true: the other Wayland
 //! sessions and the X11 session never reach this module.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -520,8 +521,8 @@ fn _wait_and_drain(rx: &mpsc::Receiver<()>) -> bool {
 const RETRY_LOG_EVERY: u32 = 30;
 
 /// What the hotkey thread and the writer thread share. Never locked by
-/// [`HotkeyWatch::set`], which only sends on a channel, so a slow
-/// compositor cannot block the caller.
+/// [`HotkeyWatch::set`] or [`HotkeyWatch::request`], which only send on a
+/// channel, so a slow compositor cannot block the caller.
 struct HotkeyShared {
     /// The global hotkey table, as (key, function) pairs: sent on every
     /// (re)connection.
@@ -533,20 +534,53 @@ struct HotkeyShared {
     /// A second handle on the live hub connection, for the writer thread;
     /// `None` while there is none.
     writer: Option<UnixStream>,
+    /// The methods sent on the live connection after the handshake whose
+    /// replies have not come yet, oldest first: the compositor answers in
+    /// order, so the hotkey thread names the request of each reply. Pushed
+    /// under the same lock as the write, cleared at each new connection.
+    pending: VecDeque<String>,
 }
 
 /// Lock `shared`, going on after a panic of another holder (the data is a
-/// table, a counter and a socket: always consistent).
+/// table, a counter, a socket and a queue of names: always consistent).
 fn _lock(shared: &Mutex<HotkeyShared>) -> MutexGuard<'_, HotkeyShared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Handle on the threads of [`watch_hotkeys`], to change the table.
-/// Dropping every handle stops only the writer thread (with a debug line);
-/// the hotkey thread goes on with the last table.
+/// The callbacks of the hub connection beyond the hotkeys (the screen
+/// lock): every other event the compositor sends to its hub, and every new
+/// hub connection. Both run on the hotkey thread, in the order the messages
+/// came, so they must not block.
+pub struct HubHooks {
+    /// An event that is not a `hotkey` (`idle`, `lock`, the `watch` events).
+    pub on_event: Box<dyn Fn(&Value) + Send>,
+    /// The handshake succeeded: this process is the hub again (called after
+    /// every (re)connection, before the events of that connection).
+    pub on_connect: Box<dyn Fn() + Send>,
+}
+
+impl HubHooks {
+    /// Hooks that do nothing (the hotkeys alone).
+    pub fn none() -> HubHooks {
+        HubHooks { on_event: Box::new(|_| {}), on_connect: Box::new(|| {}) }
+    }
+}
+
+/// What the [`HotkeyWatch`] handles send to the writer thread.
+enum WriterMsg {
+    /// A new hotkey table.
+    Table(Vec<(String, String)>),
+    /// One more request on the hub connection (method, data).
+    Request(String, Value),
+}
+
+/// Handle on the threads of [`watch_hotkeys`], to change the table and to
+/// send other requests on the hub connection. Dropping every handle stops
+/// only the writer thread (with a debug line); the hotkey thread goes on
+/// with the last table.
 #[derive(Clone)]
 pub struct HotkeyWatch {
-    tx: mpsc::Sender<Vec<(String, String)>>,
+    tx: mpsc::Sender<WriterMsg>,
 }
 
 impl HotkeyWatch {
@@ -559,7 +593,21 @@ impl HotkeyWatch {
     /// table is sent on the reconnection. `Err` only when the writer thread
     /// is gone.
     pub fn set(&self, table: Vec<(String, String)>) -> Result<(), String> {
-        self.tx.send(table).map_err(|_| "the compositor hotkey writer thread is gone".to_string())
+        self.tx.send(WriterMsg::Table(table)).map_err(|_| "the compositor hotkey writer thread is gone".to_string())
+    }
+
+    /// Send request `method` with `data` on the hub connection (the
+    /// requests only the hub may send: `lock/enter`, `idle/set`, ...),
+    /// in order with the tables. Never blocks. Unlike the table, a request
+    /// is not kept for a reconnection: with no live connection it is
+    /// dropped with an `err_log!` line, and the caller sends its state
+    /// again from [`HubHooks::on_connect`]. A refusal in the reply is
+    /// logged by the hotkey thread with the method name. `Err` only when
+    /// the writer thread is gone.
+    pub fn request(&self, method: &str, data: Value) -> Result<(), String> {
+        self.tx
+            .send(WriterMsg::Request(method.to_string(), data))
+            .map_err(|_| format!("the compositor hotkey writer thread is gone, {method} not sent"))
     }
 }
 
@@ -578,26 +626,34 @@ fn _hotkeys_data(table: &[(String, String)]) -> Value {
 /// start. The returned [`HotkeyWatch`] changes the table later.
 ///
 /// Ownership: two detached threads share one `Arc<Mutex<HotkeyShared>>`
-/// (table, generation, writer). The hotkey thread owns `on_hit` and its
-/// connection and runs for the whole life of the process. The writer
-/// thread owns the receiving end of the [`HotkeyWatch`] channel and runs
-/// while a handle exists. When the compositor goes away the hotkey thread
-/// logs the loss, then one line every `RETRY_LOG_EVERY` attempts, and one
-/// line when the connection is back; attempts are `RECONNECT_DELAY` apart.
+/// (table, generation, writer, pending replies). The hotkey thread owns
+/// `on_hit`, the hooks and its connection and runs for the whole life of
+/// the process. The writer thread owns the receiving end of the
+/// [`HotkeyWatch`] channel and runs while a handle exists. When the
+/// compositor goes away the hotkey thread logs the loss, then one line
+/// every `RETRY_LOG_EVERY` attempts, and one line when the connection is
+/// back; attempts are `RECONNECT_DELAY` apart.
 pub fn watch_hotkeys(table: Vec<(String, String)>, on_hit: impl Fn(String) + Send + 'static) -> Result<HotkeyWatch, String> {
-    _watch_hotkeys_at(_require_socket()?, table, on_hit, RECONNECT_DELAY)
+    watch_hub(table, on_hit, HubHooks::none())
 }
 
-/// [`watch_hotkeys`] on the compositor at `path`, waiting `delay` between
+/// [`watch_hotkeys`] with `hooks` for the other events of the hub
+/// connection and for each new connection.
+pub fn watch_hub(table: Vec<(String, String)>, on_hit: impl Fn(String) + Send + 'static, hooks: HubHooks) -> Result<HotkeyWatch, String> {
+    _watch_hotkeys_at(_require_socket()?, table, on_hit, hooks, RECONNECT_DELAY)
+}
+
+/// [`watch_hub`] on the compositor at `path`, waiting `delay` between
 /// two attempts.
 fn _watch_hotkeys_at(
     path: PathBuf,
     table: Vec<(String, String)>,
     on_hit: impl Fn(String) + Send + 'static,
+    hooks: HubHooks,
     delay: Duration,
 ) -> Result<HotkeyWatch, String> {
-    let shared = Arc::new(Mutex::new(HotkeyShared { table, generation: 0, writer: None }));
-    let (tx, rx) = mpsc::channel::<Vec<(String, String)>>();
+    let shared = Arc::new(Mutex::new(HotkeyShared { table, generation: 0, writer: None, pending: VecDeque::new() }));
+    let (tx, rx) = mpsc::channel::<WriterMsg>();
     let ours = Arc::clone(&shared);
     // The writer first: if the hotkey thread then fails to start, `tx` is
     // dropped with this `Err`, the writer thread ends on its own and
@@ -608,48 +664,104 @@ fn _watch_hotkeys_at(
         .map_err(|e| format!("cannot start the compositor hotkey writer thread: {e}"))?;
     std::thread::Builder::new()
         .name("opusdm-native-hotkeys".into())
-        .spawn(move || _hotkey_loop(&path, &shared, &on_hit, delay))
+        .spawn(move || _hotkey_loop(&path, &shared, &on_hit, &hooks, delay))
         .map_err(|e| format!("cannot start the compositor hotkey thread: {e}"))?;
     Ok(HotkeyWatch { tx })
 }
 
 /// The writer thread: store every new table from `rx` (the latest of a
-/// burst) and send it on the live connection, if any. Ends when every
-/// [`HotkeyWatch`] is dropped.
-fn _writer_loop(shared: &Mutex<HotkeyShared>, rx: &mpsc::Receiver<Vec<(String, String)>>) {
-    while let Ok(mut table) = rx.recv() {
-        while let Ok(newer) = rx.try_recv() { table = newer; }
-        let mut shared = _lock(shared);
-        shared.table = table;
-        shared.generation = shared.generation.wrapping_add(1);
-        let data = _hotkeys_data(&shared.table);
-        let Some(writer) = shared.writer.as_mut() else { continue };
-        let Err(e) = send(writer, "hotkeys/set", data) else { continue };
-        // A timed out or partial write leaves the stream useless (the table
-        // not applied, maybe half a frame): shut it down, so the hotkey
-        // thread sees the loss, reconnects and sends the stored table.
-        opusdm_ipc::err_log!(LOG_TAG, "compositor hotkeys not sent: {e}; dropping the connection to send them on reconnection");
-        if let Err(e) = writer.shutdown(Shutdown::Both) {
-            opusdm_ipc::err_log!(LOG_TAG, "compositor hub connection not shut down: {e}");
+/// burst) and send it on the live connection, if any; send every request
+/// in order with the tables. Ends when every [`HotkeyWatch`] is dropped.
+fn _writer_loop(shared: &Mutex<HotkeyShared>, rx: &mpsc::Receiver<WriterMsg>) {
+    let mut next: Option<WriterMsg> = None;
+    loop {
+        let message = match next.take() {
+            Some(m) => m,
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            },
+        };
+        match message {
+            WriterMsg::Table(mut table) => {
+                // The latest table of a burst; a request met on the way
+                // is kept for the next turn, so the order stays.
+                loop {
+                    match rx.try_recv() {
+                        Ok(WriterMsg::Table(newer)) => table = newer,
+                        Ok(other) => {
+                            next = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _write_table(shared, table);
+            }
+            WriterMsg::Request(method, data) => _write_request(shared, &method, data),
         }
     }
     opusdm_ipc::debug_log!(LOG_TAG, "compositor hotkey writer stopped: no HotkeyWatch left, the last table stays");
 }
 
+/// Store `table` and send it on the live connection, if any.
+fn _write_table(shared: &Mutex<HotkeyShared>, table: Vec<(String, String)>) {
+    let mut shared = _lock(shared);
+    shared.table = table;
+    shared.generation = shared.generation.wrapping_add(1);
+    let data = _hotkeys_data(&shared.table);
+    let Some(writer) = shared.writer.as_mut() else { return };
+    let result = send(writer, "hotkeys/set", data);
+    _after_write(&mut shared, "hotkeys/set", result);
+}
+
+/// Send request `method` on the live connection; with none it is dropped
+/// and logged.
+fn _write_request(shared: &Mutex<HotkeyShared>, method: &str, data: Value) {
+    let mut shared = _lock(shared);
+    let Some(writer) = shared.writer.as_mut() else {
+        opusdm_ipc::err_log!(LOG_TAG, "compositor request {method} not sent: no hub connection right now (the hub sends its state again when it is back)");
+        return;
+    };
+    let result = send(writer, method, data);
+    _after_write(&mut shared, method, result);
+}
+
+/// After a write of `method` on the live connection: remember it for its
+/// reply, or, when it failed, shut the connection down. A timed out or
+/// partial write leaves the stream useless (maybe half a frame): the hotkey
+/// thread then sees the loss, reconnects and sends the stored table.
+fn _after_write(shared: &mut HotkeyShared, method: &str, result: Result<(), String>) {
+    let Err(e) = result else {
+        shared.pending.push_back(method.to_string());
+        return;
+    };
+    opusdm_ipc::err_log!(LOG_TAG, "compositor {method} not sent: {e}; dropping the connection to send the hotkeys again on reconnection");
+    let Some(writer) = shared.writer.as_mut() else { return };
+    if let Err(e) = writer.shutdown(Shutdown::Both) {
+        opusdm_ipc::err_log!(LOG_TAG, "compositor hub connection not shut down: {e}");
+    }
+}
+
 /// The hotkey thread: one hub session after the other, forever, with
 /// `delay` between two attempts and a bounded number of log lines.
-fn _hotkey_loop(path: &Path, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(String), delay: Duration) {
+fn _hotkey_loop(path: &Path, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(String), hooks: &HubHooks, delay: Duration) {
     let mut failures: u32 = 0;
     loop {
-        let e = match _hub_handshake(path, shared, on_hit) {
+        let e = match _hub_handshake(path, shared, on_hit, hooks) {
             Ok(mut stream) => {
                 if failures > 0 { opusdm_ipc::err_log!(LOG_TAG, "compositor IPC back after {failures} failed attempts"); }
                 failures = 0;
-                _hotkey_events(&mut stream, on_hit)
+                (hooks.on_connect)();
+                _hotkey_events(&mut stream, shared, on_hit, hooks)
             }
             Err(e) => e,
         };
-        _lock(shared).writer = None;
+        {
+            let mut shared = _lock(shared);
+            shared.writer = None;
+            shared.pending.clear();
+        }
         failures = failures.saturating_add(1);
         if failures == 1 {
             opusdm_ipc::err_log!(LOG_TAG, "compositor IPC lost: {e}, retrying");
@@ -662,15 +774,15 @@ fn _hotkey_loop(path: &Path, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(Stri
 
 /// Report the hotkey events of a connected hub `stream` until it fails.
 /// Returns why it ended.
-fn _hotkey_events(stream: &mut UnixStream, on_hit: &impl Fn(String)) -> String {
+fn _hotkey_events(stream: &mut UnixStream, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(String), hooks: &HubHooks) -> String {
     loop {
         let message = match _receive(stream) {
             Ok(m) => m,
             Err(e) => return e,
         };
-        if let Some(reply) = _dispatch(message, on_hit) {
-            _log_hotkeys_reply(reply);
-        }
+        let Some(reply) = _dispatch(message, on_hit, hooks) else { continue };
+        let method = _lock(shared).pending.pop_front();
+        _log_reply(method.as_deref(), reply);
     }
 }
 
@@ -679,7 +791,7 @@ fn _hotkey_events(stream: &mut UnixStream, on_hit: &impl Fn(String)) -> String {
 /// for the writer thread. If a new table came during the handshake, it is
 /// sent now, under the lock, so it is never lost. Returns the stream, with
 /// no read timeout (events may stay away for hours).
-fn _hub_handshake(path: &Path, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(String)) -> Result<UnixStream, String> {
+fn _hub_handshake(path: &Path, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(String), hooks: &HubHooks) -> Result<UnixStream, String> {
     let mut stream = _open(path)?;
     _set_timeouts(&stream, Some(REQUEST_TIMEOUT))?;
     let (generation, data) = {
@@ -692,38 +804,58 @@ fn _hub_handshake(path: &Path, shared: &Mutex<HotkeyShared>, on_hit: &impl Fn(St
     // connection the hub only after a hotkeys/set it accepted), so every
     // hub hotkey is swallowed with "no hub connected" until a valid table
     // is set.
-    _log_hotkeys_reply(_await_reply(&mut stream, on_hit).map_err(|e| format!("hotkeys/set: {e}"))?);
+    _log_hotkeys_reply(_await_reply(&mut stream, on_hit, hooks).map_err(|e| format!("hotkeys/set: {e}"))?);
     send(&mut stream, "watch", json!({}))?;
-    _checked("watch", _await_reply(&mut stream, on_hit).map_err(|e| format!("watch: {e}"))?)?;
+    _checked("watch", _await_reply(&mut stream, on_hit, hooks).map_err(|e| format!("watch: {e}"))?)?;
     stream.set_read_timeout(None).map_err(|e| format!("cannot clear the read timeout: {e}"))?;
     let writer = stream.try_clone().map_err(|e| format!("cannot duplicate the hub connection: {e}"))?;
     let mut shared = _lock(shared);
     shared.writer = Some(writer);
+    shared.pending.clear();
     if shared.generation != generation {
         let data = _hotkeys_data(&shared.table);
         if let Some(w) = shared.writer.as_mut() { send(w, "hotkeys/set", data)?; }
+        shared.pending.push_back("hotkeys/set".to_string());
     }
     Ok(stream)
 }
 
 /// Read messages until one is a reply (no `event` key), reporting the
 /// events met on the way.
-fn _await_reply(stream: &mut UnixStream, on_hit: &impl Fn(String)) -> Result<Value, String> {
+fn _await_reply(stream: &mut UnixStream, on_hit: &impl Fn(String), hooks: &HubHooks) -> Result<Value, String> {
     loop {
-        if let Some(reply) = _dispatch(_receive(stream)?, on_hit) { return Ok(reply); }
+        if let Some(reply) = _dispatch(_receive(stream)?, on_hit, hooks) { return Ok(reply); }
     }
 }
 
 /// Handle one message of the hub connection: a `hotkey` event calls
-/// `on_hit`, the other events are not for the hub; a reply is returned.
-fn _dispatch(message: Value, on_hit: &impl Fn(String)) -> Option<Value> {
+/// `on_hit`, every other event goes to `hooks.on_event`; a reply is
+/// returned.
+fn _dispatch(message: Value, on_hit: &impl Fn(String), hooks: &HubHooks) -> Option<Value> {
     let Some(event) = message.get("event") else { return Some(message) };
-    if event.as_str() != Some("hotkey") { return None; }
+    if event.as_str() != Some("hotkey") {
+        (hooks.on_event)(&message);
+        return None;
+    }
     match message.get("function").and_then(Value::as_str) {
         Some(function) => on_hit(function.to_string()),
         None => opusdm_ipc::err_log!(LOG_TAG, "compositor hotkey event without a function: {message}"),
     }
     None
+}
+
+/// Log the failures of the reply to `method` (a `hotkeys/set` when the
+/// method is not known: the replies of the tables).
+fn _log_reply(method: Option<&str>, reply: Value) {
+    let method = method.unwrap_or("hotkeys/set");
+    if method == "hotkeys/set" {
+        _log_hotkeys_reply(reply);
+        return;
+    }
+    match reply.get("error").and_then(Value::as_str) {
+        Some(e) => opusdm_ipc::err_log!(LOG_TAG, "compositor refused {method}: {e}"),
+        None => opusdm_ipc::debug_log!(LOG_TAG, "compositor accepted {method}"),
+    }
 }
 
 /// Log the failures a `hotkeys/set` reply reports: a refusal (`error`) or
@@ -1024,7 +1156,7 @@ mod tests {
         let wire = json!([{ "key": "Ctrl+backslash", "function": "terminal" }]);
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
-        let _watch = _watch_hotkeys_at(dir.socket(), table, move |f| tx.lock().unwrap().send(f).unwrap(), Duration::from_millis(50)).unwrap();
+        let _watch = _watch_hotkeys_at(dir.socket(), table, move |f| tx.lock().unwrap().send(f).unwrap(), HubHooks::none(), Duration::from_millis(50)).unwrap();
 
         let mut s = accept_hub(&listener, &wire);
         reply(&mut s, json!({ "event": "window-added", "window": window(1, true) }));
@@ -1044,7 +1176,7 @@ mod tests {
         let listener = UnixListener::bind(dir.socket()).unwrap();
         let first = vec![("Ctrl+backslash".to_string(), "terminal".to_string())];
         let (tx, rx) = mpsc::channel();
-        let watch = _watch_hotkeys_at(dir.socket(), first, move |f| tx.send(f).unwrap(), Duration::from_millis(50)).unwrap();
+        let watch = _watch_hotkeys_at(dir.socket(), first, move |f| tx.send(f).unwrap(), HubHooks::none(), Duration::from_millis(50)).unwrap();
         let mut s = accept_hub(&listener, &json!([{ "key": "Ctrl+backslash", "function": "terminal" }]));
 
         watch.set(vec![("Alt+F2".to_string(), "run".to_string())]).unwrap();
@@ -1064,7 +1196,7 @@ mod tests {
         let dir = TempDir::new();
         let listener = UnixListener::bind(dir.socket()).unwrap();
         let first = vec![("Ctrl+backslash".to_string(), "terminal".to_string())];
-        let watch = _watch_hotkeys_at(dir.socket(), first, |_| {}, Duration::from_millis(50)).unwrap();
+        let watch = _watch_hotkeys_at(dir.socket(), first, |_| {}, HubHooks::none(), Duration::from_millis(50)).unwrap();
         let mut s = accept(&listener);
         assert_eq!(receive(&mut s, 1 << 20).unwrap()["method"], "hotkeys/set");
 
@@ -1087,7 +1219,7 @@ mod tests {
         let dir = TempDir::new();
         let listener = UnixListener::bind(dir.socket()).unwrap();
         let first = vec![("Ctrl+backslash".to_string(), "terminal".to_string())];
-        let watch = _watch_hotkeys_at(dir.socket(), first, |_| {}, Duration::from_millis(50)).unwrap();
+        let watch = _watch_hotkeys_at(dir.socket(), first, |_| {}, HubHooks::none(), Duration::from_millis(50)).unwrap();
         let s = accept_hub(&listener, &json!([{ "key": "Ctrl+backslash", "function": "terminal" }]));
 
         // The server stops reading but keeps the connection open: the next
@@ -1096,6 +1228,52 @@ mod tests {
         watch.set(vec![("Alt+F2".to_string(), "run".to_string())]).unwrap();
         accept_hub(&listener, &json!([{ "key": "Alt+F2", "function": "run" }]));
         drop(s);
+    }
+
+    #[test]
+    fn other_events_and_every_connection_reach_the_hooks() {
+        let dir = TempDir::new();
+        let listener = UnixListener::bind(dir.socket()).unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let (etx, ctx) = (Mutex::new(tx.clone()), Mutex::new(tx));
+        let hooks = HubHooks {
+            on_event: Box::new(move |v| etx.lock().unwrap().send(v["state"].as_str().unwrap_or("?").to_string()).unwrap()),
+            on_connect: Box::new(move || ctx.lock().unwrap().send("connected".into()).unwrap()),
+        };
+        let _watch = _watch_hotkeys_at(dir.socket(), Vec::new(), |_| {}, hooks, Duration::from_millis(50)).unwrap();
+        let mut s = accept_hub(&listener, &json!([]));
+        assert_eq!(rx.recv_timeout(TEST_WAIT).unwrap(), "connected");
+        reply(&mut s, json!({ "event": "lock", "state": "locked" }));
+        reply(&mut s, json!({ "event": "idle", "state": "dim" }));
+        assert_eq!(rx.recv_timeout(TEST_WAIT).unwrap(), "locked");
+        assert_eq!(rx.recv_timeout(TEST_WAIT).unwrap(), "dim");
+        drop(s);
+        // A new hub connection calls on_connect again.
+        let _s = accept_hub(&listener, &json!([]));
+        assert_eq!(rx.recv_timeout(TEST_WAIT).unwrap(), "connected");
+    }
+
+    #[test]
+    fn a_request_goes_on_the_hub_connection_in_order_with_the_tables() {
+        let dir = TempDir::new();
+        let listener = UnixListener::bind(dir.socket()).unwrap();
+        let watch = _watch_hotkeys_at(dir.socket(), Vec::new(), |_| {}, HubHooks::none(), Duration::from_millis(50)).unwrap();
+        let mut s = accept_hub(&listener, &json!([]));
+        watch.set(vec![("Alt+F2".to_string(), "run".to_string())]).unwrap();
+        watch.request("idle/set", json!({ "dim_secs": 5, "lock_secs": 10 })).unwrap();
+        watch.set(vec![("Alt+F3".to_string(), "run".to_string())]).unwrap();
+        assert_eq!(receive(&mut s, 1 << 20).unwrap()["method"], "hotkeys/set");
+        let req = receive(&mut s, 1 << 20).unwrap();
+        assert_eq!(req["method"], "idle/set");
+        assert_eq!(req["data"]["lock_secs"], 10);
+        let req = receive(&mut s, 1 << 20).unwrap();
+        assert_eq!(req["data"]["hotkeys"], json!([{ "key": "Alt+F3", "function": "run" }]));
+        // A refused request is logged, and the connection goes on.
+        reply(&mut s, json!({ "ok": true, "errors": [] }));
+        reply(&mut s, json!({ "error": "only the hub" }));
+        reply(&mut s, json!({ "ok": true, "errors": [] }));
+        watch.request("lock/exit", json!({})).unwrap();
+        assert_eq!(receive(&mut s, 1 << 20).unwrap()["method"], "lock/exit");
     }
 
     /// Answer one `windows/list` and one `desktops/list` on `s`.
