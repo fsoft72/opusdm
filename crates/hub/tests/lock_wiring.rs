@@ -19,13 +19,15 @@ use std::time::{Duration, Instant};
 /// process, so the test's own connections are the locker's.
 struct Recorder {
     log: Arc<Mutex<Vec<LockAction>>>,
+    /// The pid every started "locker" gets.
+    pid: u32,
 }
 
 impl LockSystem for Recorder {
-    /// Record the start; the pid is this process.
+    /// Record the start; the pid is `self.pid`.
     fn spawn_locker(&mut self) -> Result<u32, String> {
         self.log.lock().unwrap().push(LockAction::SpawnLocker);
-        Ok(std::process::id())
+        Ok(self.pid)
     }
 
     /// Record `action`.
@@ -68,7 +70,7 @@ fn the_lock_is_wired_through_the_hub_and_keeps_working() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let opts = ServerOptions {
         initial_functions: Some(opusdm_ipc::bindings::default_desktop_functions()),
-        lock: LockSetup::With(Session::Native, Box::new(Recorder { log: log.clone() })),
+        lock: LockSetup::With(Session::Native, Box::new(Recorder { log: log.clone(), pid: std::process::id() })),
         ..ServerOptions::default()
     };
     let handle = spawn_server_with(listener, Box::new(|_p| {}), opts);
@@ -76,11 +78,11 @@ fn the_lock_is_wired_through_the_hub_and_keeps_working() {
 
     for round in 1..=3 {
         press_lock(&sock);
-        wait_for(&log, &LockAction::EnterNative(me), round * 2 - 1);
+        wait_for(&log, &LockAction::EnterNative(Some(me)), round * 2 - 1);
         locker_says(&sock, LockerMsg::Shown);
         // The locker died: a new one, still locked.
         handle.cmd_tx.send(HubCmd::ChildExited(me)).unwrap();
-        wait_for(&log, &LockAction::EnterNative(me), round * 2);
+        wait_for(&log, &LockAction::EnterNative(Some(me)), round * 2);
         locker_says(&sock, LockerMsg::Unlocked);
         wait_for(&log, &LockAction::ExitNative, round);
         wait_for(&log, &LockAction::ReleaseNotifications, round);
@@ -88,6 +90,32 @@ fn the_lock_is_wired_through_the_hub_and_keeps_working() {
     let log = log.lock().unwrap();
     assert_eq!(log.iter().filter(|a| **a == LockAction::SpawnLocker).count(), 6);
     assert_eq!(log.iter().filter(|a| **a == LockAction::HoldNotifications).count(), 3);
+    assert_eq!(log.iter().filter(|a| **a == LockAction::EnterNative(None)).count(), 3, "black before each locker");
+}
+
+#[test]
+fn an_unlocked_from_another_process_is_ignored() {
+    let td = tempfile::tempdir().unwrap();
+    let sock = td.path().join("hub.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    // The "locker" is some other pid: this test process is not it.
+    let locker = std::process::id().wrapping_add(100_000);
+    let opts = ServerOptions {
+        initial_functions: Some(opusdm_ipc::bindings::default_desktop_functions()),
+        lock: LockSetup::With(Session::Native, Box::new(Recorder { log: log.clone(), pid: locker })),
+        ..ServerOptions::default()
+    };
+    let handle = spawn_server_with(listener, Box::new(|_p| {}), opts);
+    press_lock(&sock);
+    wait_for(&log, &LockAction::EnterNative(Some(locker)), 1);
+    // Acked (so a stale sender stops), but it does not unlock.
+    locker_says(&sock, LockerMsg::Unlocked);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!log.lock().unwrap().contains(&LockAction::ExitNative), "unlocked by a process that is not the locker: {:?}", log.lock().unwrap());
+    // Still locked: the locker's death starts a new one.
+    handle.cmd_tx.send(HubCmd::ChildExited(locker)).unwrap();
+    wait_for(&log, &LockAction::SpawnLocker, 2);
 }
 
 #[test]

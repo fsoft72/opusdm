@@ -79,7 +79,10 @@ pub fn locker_args(hub_sock: &Path) -> Vec<std::ffi::OsString> {
     let args = {
         let mut args = args;
         if let Some(extra) = std::env::var_os("OPUSDM_LOCK_TEST_ARGS") {
-            opusdm_ipc::err_log!(LOG_TAG, "lock: debug build, extra locker arguments from OPUSDM_LOCK_TEST_ARGS: {extra:?}");
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: debug build, extra locker arguments from OPUSDM_LOCK_TEST_ARGS: {extra:?}");
+            }
             args.extend(extra.to_string_lossy().split_whitespace().map(std::ffi::OsString::from));
         }
         args
@@ -100,15 +103,30 @@ pub struct RealSystem {
     session: SessionLink,
     sink: EventSink,
     hub_sock: PathBuf,
-    notify: Option<mpsc::Sender<bool>>,
+    notify: Option<mpsc::Sender<NotifyMsg>>,
     last_spawn: Option<Instant>,
+    /// Failed locker starts in a row (for the rate-limited error line).
+    spawn_failures: u32,
 }
+
+/// What the notification hold thread gets.
+enum NotifyMsg {
+    /// Hold (`true`) or release the popups.
+    Hold(bool),
+    /// `opusdm-notify` got a new owner on the bus (restarted).
+    OwnerChanged,
+}
+
+/// Failed locker starts logged one by one, then one line every this many.
+const SPAWN_FAILURE_LOG_EVERY: u32 = 10;
 
 impl RealSystem {
     /// A system for `session`, sending its events to `sink`; the locker
     /// talks to the hub on `hub_sock`.
     pub fn new(session: SessionLink, sink: EventSink, hub_sock: PathBuf) -> RealSystem {
-        RealSystem { session, sink, hub_sock, notify: start_notify_hold(), last_spawn: None }
+        let notify = start_notify_hold();
+        if let Some(tx) = &notify { watch_notify_owner(tx.clone()); }
+        RealSystem { session, sink, hub_sock, notify, last_spawn: None, spawn_failures: 0 }
     }
 
     /// The session kind of this system.
@@ -151,7 +169,10 @@ impl RealSystem {
             return;
         }
         opusdm_ipc::err_log!(LOG_TAG, "lock: ending the stale locker of the previous hub (pid {pid}); a new one replaces it");
-        let Ok(raw) = libc::pid_t::try_from(pid) else { return };
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: the stale locker pid {pid} does not fit a pid_t, not ended");
+            return;
+        };
         // SAFETY: kill has no memory preconditions; `raw` was checked to be
         // a live opusdm-lock of this user just above.
         if unsafe { libc::kill(raw, libc::SIGTERM) } != 0 {
@@ -165,7 +186,7 @@ impl RealSystem {
             opusdm_ipc::err_log!(LOG_TAG, "lock: the notification hold thread is not running; popups are {} anyway", if hold { "not held" } else { "not released" });
             return;
         };
-        if tx.send(hold).is_err() {
+        if tx.send(NotifyMsg::Hold(hold)).is_err() {
             opusdm_ipc::err_log!(LOG_TAG, "lock: the notification hold thread is gone");
         }
     }
@@ -220,6 +241,7 @@ impl LockSystem for RealSystem {
         self.last_spawn = Some(Instant::now());
         let child = Command::new(LOCKER_BIN).args(locker_args(&self.hub_sock)).spawn().map_err(|e| format!("cannot start {LOCKER_BIN}: {e}"))?;
         let pid = child.id();
+        self.spawn_failures = 0;
         // The child is reaped by the hub's SIGCHLD handler (ChildExited).
         drop(child);
         opusdm_ipc::err_log!(LOG_TAG, "lock: started the locker (pid {pid})");
@@ -230,8 +252,16 @@ impl LockSystem for RealSystem {
     fn perform(&mut self, action: &LockAction) {
         match action {
             LockAction::SpawnLocker => opusdm_ipc::err_log!(LOG_TAG, "lock: SpawnLocker reached perform (controller bug)"),
-            LockAction::RetryLockerLater => {
-                opusdm_ipc::err_log!(LOG_TAG, "lock: the locker did not start, trying again in {} ms", RETRY_DELAY.as_millis());
+            LockAction::RetryLockerLater(reason) => {
+                self.spawn_failures = self.spawn_failures.saturating_add(1);
+                let n = self.spawn_failures;
+                if n <= 3 || n.is_multiple_of(SPAWN_FAILURE_LOG_EVERY) {
+                    let screen = match self.session {
+                        SessionLink::Native(_) => "the screen is locked black WITHOUT a password prompt",
+                        SessionLink::X11(_) => "the desktop is NOT covered (X11 has no lock without the locker)",
+                    };
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: the locker did not start ({reason}; failure {n}): {screen}; trying again every {} ms", RETRY_DELAY.as_millis());
+                }
                 self.later(RETRY_DELAY, LockEvent::RetryLocker);
             }
             LockAction::WatchLocker(pid) => {
@@ -253,11 +283,22 @@ impl LockSystem for RealSystem {
 /// Start the thread that tells `opusdm-notify` to hold or release its
 /// popups (`SetLocked` on `org.opusdm.Notifications1`), in order, on the
 /// session bus. `None` (logged) when the thread cannot start.
-fn start_notify_hold() -> Option<mpsc::Sender<bool>> {
-    let (tx, rx) = mpsc::channel::<bool>();
+fn start_notify_hold() -> Option<mpsc::Sender<NotifyMsg>> {
+    let (tx, rx) = mpsc::channel::<NotifyMsg>();
     let spawned = std::thread::Builder::new().name("opusdm-lock-notify".into()).spawn(move || {
         let mut conn: Option<zbus::blocking::Connection> = None;
-        for hold in rx {
+        let mut held = false;
+        for msg in rx {
+            let hold = match msg {
+                NotifyMsg::Hold(hold) => hold,
+                // A restarted opusdm-notify starts unheld: hold again.
+                NotifyMsg::OwnerChanged if held => {
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: opusdm-notify has a new owner on the bus while locked: holding its popups again");
+                    true
+                }
+                NotifyMsg::OwnerChanged => continue,
+            };
+            held = hold;
             if conn.is_none() {
                 conn = match zbus::blocking::Connection::session() {
                     Ok(c) => Some(c),
@@ -281,6 +322,36 @@ fn start_notify_hold() -> Option<mpsc::Sender<bool>> {
             opusdm_ipc::err_log!(LOG_TAG, "lock: cannot start the notification hold thread: {e}");
             None
         }
+    }
+}
+
+/// Watch the owner of `org.opusdm.Notifications1` on the session bus and
+/// tell the hold thread when it changes to a new process (its own thread
+/// and connection, for the whole run; ends with a log line when the bus
+/// or the hold thread goes).
+fn watch_notify_owner(tx: mpsc::Sender<NotifyMsg>) {
+    let spawned = std::thread::Builder::new().name("opusdm-lock-notify-owner".into()).spawn(move || {
+        let name = opusdm_ipc::notify::CONTROL_NAME;
+        let stream = zbus::blocking::Connection::session()
+            .map_err(|e| e.to_string())
+            .and_then(|c| zbus::blocking::fdo::DBusProxy::new(&c).map_err(|e| e.to_string()).map(|p| (c, p)))
+            .and_then(|(c, p)| p.receive_name_owner_changed_with_args(&[(0, name)]).map_err(|e| e.to_string()).map(|s| (c, s)));
+        let (_conn, signals) = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: cannot watch {name} on the session bus ({e}); a restarted opusdm-notify is not held again while locked");
+                return;
+            }
+        };
+        for signal in signals {
+            let new_owner = signal.args().ok().map(|a| a.new_owner().is_some());
+            if new_owner != Some(true) { continue; }
+            if tx.send(NotifyMsg::OwnerChanged).is_err() { return; }
+        }
+        opusdm_ipc::err_log!(LOG_TAG, "lock: the watch of {name} ended");
+    });
+    if let Err(e) = spawned {
+        opusdm_ipc::err_log!(LOG_TAG, "lock: cannot start the {} owner watch: {e}", opusdm_ipc::notify::CONTROL_NAME);
     }
 }
 

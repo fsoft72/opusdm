@@ -1605,10 +1605,6 @@ fn is_decode_error(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData)
 }
 
-/// Read connection `cid` until it ends, passing every message to the owner
-/// loop. A message of an unknown variant (a newer client) is skipped with a
-/// log line; one the hub cannot decode at all ends the connection with a log
-/// line, so a client built from another OpusDM version is not dropped silently.
 /// The pid of the process at the other end of `stream` (`SO_PEERCRED`),
 /// `None` (logged) when the kernel does not say.
 fn peer_pid(stream: &UnixStream) -> Option<u32> {
@@ -1625,6 +1621,10 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
     u32::try_from(cred.pid).ok().filter(|p| *p != 0)
 }
 
+/// Read connection `cid` until it ends, passing every message to the owner
+/// loop. A message of an unknown variant (a newer client) is skipped with a
+/// log line; one the hub cannot decode at all ends the connection with a log
+/// line, so a client built from another OpusDM version is not dropped silently.
 fn reader_loop(cid: u64, mut stream: UnixStream, owner_tx: Sender<OwnerMsg>) {
     loop {
         match recv_tolerant::<_, ToHub>(&mut stream) {

@@ -105,6 +105,11 @@ pub enum LockEvent {
     LockerShown { pid: u32 },
     /// Native: the compositor drew the current locker on every output.
     CompositorShown,
+    /// Native: the compositor drew the lock (black, with or without a
+    /// locker) on every output: the desktop is hidden.
+    CompositorBlack,
+    /// Native: the compositor lost its locker (`pid`, when it said).
+    CompositorLockerGone { pid: Option<u32> },
     /// Process `pid` ended (an exited child, an adopted locker gone).
     LockerGone(u32),
     /// Process `pid` says a right password was typed.
@@ -125,16 +130,17 @@ pub enum LockAction {
     /// Start a new `opusdm-lock`; the system answers `LockerSpawned` or
     /// `LockerSpawnFailed`.
     SpawnLocker,
-    /// Send `RetryLocker` after a short wait (a failed start).
-    RetryLockerLater,
+    /// Send `RetryLocker` after a short wait (a failed start, the reason).
+    RetryLockerLater(String),
     /// Watch the adopted locker `pid` (not a child of this hub): send
     /// `LockerGone(pid)` when it ends.
     WatchLocker(u32),
     /// End the stale locker `pid` of an older hub (native adoption: a new
     /// locker replaces it, so it never shows after the unlock).
     StopLocker(u32),
-    /// Native: `lock/enter {"pid"}`.
-    EnterNative(u32),
+    /// Native: `lock/enter {"pid"}`; `None` is `"pid": null`, the lock
+    /// with no locker (black, no input target), sent at once on every lock.
+    EnterNative(Option<u32>),
     /// Native: `lock/exit`.
     ExitNative,
     /// Dim the screen (X11: backlight; native: the compositor dims itself).
@@ -176,12 +182,14 @@ pub struct Lock {
     screen_off: bool,
     /// A suspend waits for the lock to be safe.
     suspend_pending: bool,
+    /// Native: the compositor said the lock is drawn on every output.
+    black: bool,
 }
 
 impl Lock {
     /// A controller for `session`, unlocked, with `config`.
     pub fn new(session: Session, config: LockConfig) -> Lock {
-        Lock { session, config, state: LockState::Unlocked, locker: None, spawning: false, shown: false, screen_off: false, suspend_pending: false }
+        Lock { session, config, state: LockState::Unlocked, locker: None, spawning: false, shown: false, screen_off: false, suspend_pending: false, black: false }
     }
 
     /// The current state.
@@ -213,13 +221,15 @@ impl Lock {
             LockEvent::SuspendTimeout => self.release_suspend(),
             LockEvent::LogindUnlock => Vec::new(),
             LockEvent::LockerSpawned(pid) => self.spawned(pid),
-            LockEvent::LockerSpawnFailed(_) => self.spawn_failed(),
+            LockEvent::LockerSpawnFailed(reason) => self.spawn_failed(reason),
             LockEvent::RetryLocker => self.retry(),
             LockEvent::LockerShown { pid } => self.shown(pid),
             LockEvent::CompositorShown => match self.locker {
                 Some(pid) => self.shown(pid),
                 None => Vec::new(),
             },
+            LockEvent::CompositorBlack => self.compositor_black(),
+            LockEvent::CompositorLockerGone { pid } => self.compositor_locker_gone(pid),
             LockEvent::LockerGone(pid) => self.gone(pid),
             LockEvent::LockerUnlocked { pid } => self.unlocked(pid),
             LockEvent::HubAdoptLocked { live_locker } => self.adopt(live_locker),
@@ -233,7 +243,11 @@ impl Lock {
     /// already locked.
     fn lock_now(&mut self) -> Vec<LockAction> {
         if self.state == LockState::Locked { return Vec::new(); }
-        let mut actions = self.enter_locked();
+        let mut actions = Vec::new();
+        // Native: black at once, before the locker exists (it may never
+        // start); its pid follows with a second lock/enter.
+        if self.session == Session::Native { actions.push(LockAction::EnterNative(None)); }
+        actions.extend(self.enter_locked());
         actions.push(LockAction::SpawnLocker);
         self.spawning = true;
         actions.push(self.idle_timers());
@@ -249,6 +263,7 @@ impl Lock {
         self.locker = None;
         self.shown = false;
         self.screen_off = false;
+        self.black = false;
         actions.push(LockAction::HoldNotifications);
         actions
     }
@@ -297,15 +312,31 @@ impl Lock {
         actions
     }
 
-    /// Whether the lock hides the desktop now: native, the compositor has
-    /// the locker pid (it draws black at `lock/enter`); X11, the locker
-    /// holds its grabs and is on screen.
+    /// Whether the lock hides the desktop now: native, the compositor drew
+    /// the lock on every output (with or without a locker); X11, the
+    /// locker holds its grabs and is on screen.
     fn safe(&self) -> bool {
-        if self.state != LockState::Locked || self.locker.is_none() { return false; }
+        if self.state != LockState::Locked { return false; }
         match self.session {
-            Session::Native => true,
-            Session::X11 => self.shown,
+            Session::Native => self.black,
+            Session::X11 => self.locker.is_some() && self.shown,
         }
+    }
+
+    /// Native: the lock is drawn on every output.
+    fn compositor_black(&mut self) -> Vec<LockAction> {
+        if self.state != LockState::Locked { return Vec::new(); }
+        self.black = true;
+        self.release_if_safe()
+    }
+
+    /// Native: the compositor lost the locker `pid` while its process may
+    /// still run (a locker that lost its display): end it, so the exit
+    /// starts a new one. Only for the current locker (an old event about a
+    /// replaced locker is ignored).
+    fn compositor_locker_gone(&mut self, pid: Option<u32>) -> Vec<LockAction> {
+        if self.state != LockState::Locked || pid.is_none() || pid != self.locker { return Vec::new(); }
+        pid.map(LockAction::StopLocker).into_iter().collect()
     }
 
     /// Release a waiting suspend when the lock is safe.
@@ -329,16 +360,16 @@ impl Lock {
         self.locker = Some(pid);
         self.shown = false;
         let mut actions = Vec::new();
-        if self.session == Session::Native { actions.push(LockAction::EnterNative(pid)); }
+        if self.session == Session::Native { actions.push(LockAction::EnterNative(Some(pid))); }
         actions.extend(self.release_if_safe());
         actions
     }
 
     /// The locker could not be started: try again later, for ever.
-    fn spawn_failed(&mut self) -> Vec<LockAction> {
+    fn spawn_failed(&mut self, reason: String) -> Vec<LockAction> {
         self.spawning = false;
         if self.state != LockState::Locked { return Vec::new(); }
-        vec![LockAction::RetryLockerLater]
+        vec![LockAction::RetryLockerLater(reason)]
     }
 
     /// The retry wait is over: start a locker if one is still missing.
@@ -376,6 +407,7 @@ impl Lock {
         self.shown = false;
         self.screen_off = false;
         self.spawning = false;
+        self.black = false;
         actions.extend(self.release_suspend());
         actions.push(self.idle_timers());
         actions
@@ -388,11 +420,13 @@ impl Lock {
     fn adopt(&mut self, live_locker: Option<u32>) -> Vec<LockAction> {
         if self.state == LockState::Locked {
             return match (self.session, self.locker) {
-                (Session::Native, Some(pid)) => vec![LockAction::EnterNative(pid)],
+                (Session::Native, Some(pid)) => vec![LockAction::EnterNative(Some(pid))],
                 _ => Vec::new(),
             };
         }
         let mut actions = self.enter_locked();
+        // The compositor was locked before this hub: its black is drawn.
+        self.black = self.session == Session::Native;
         match (self.session, live_locker) {
             (Session::X11, Some(pid)) => {
                 self.locker = Some(pid);
@@ -413,8 +447,10 @@ impl Lock {
     /// count, the timers and, while locked, the locker pid.
     fn connected(&mut self) -> Vec<LockAction> {
         let mut actions = vec![LockAction::ResetInhibitors, self.idle_timers()];
-        if let (LockState::Locked, Some(pid)) = (self.state, self.locker) {
-            if self.session == Session::Native { actions.push(LockAction::EnterNative(pid)); }
+        // A compositor that came back (or a new one) gets the lock again:
+        // with the locker, or black with none while it cannot start.
+        if self.state == LockState::Locked && self.session == Session::Native {
+            actions.push(LockAction::EnterNative(self.locker));
         }
         actions
     }
@@ -523,8 +559,8 @@ mod tests {
         let mut lock = machine(Session::Native);
         let actions = lock.on(LockEvent::Hotkey);
         assert_eq!(lock.state(), LockState::Locked);
-        assert_eq!(actions, vec![HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }]);
-        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(LOCKER)]);
+        assert_eq!(actions, vec![EnterNative(None), HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }]);
+        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(Some(LOCKER))]);
         assert_eq!(lock.locker(), Some(LOCKER));
         // X11 has no lock/enter: the locker's grabs are the lock.
         let mut x = machine(Session::X11);
@@ -588,7 +624,7 @@ mod tests {
     #[test]
     fn logind_unlock_is_ignored() {
         let mut lock = machine(Session::Native);
-        assert_eq!(lock.on(LockEvent::LogindLock), vec![HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }]);
+        assert_eq!(lock.on(LockEvent::LogindLock), vec![EnterNative(None), HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }]);
         lock.on(LockEvent::LockerSpawned(LOCKER));
         assert_eq!(lock.on(LockEvent::LogindUnlock), vec![]);
         assert_eq!(lock.state(), LockState::Locked);
@@ -599,14 +635,14 @@ mod tests {
         let mut lock = locked(Session::Native);
         assert_eq!(lock.on(LockEvent::LockerGone(LOCKER)), vec![SpawnLocker]);
         assert_eq!(lock.state(), LockState::Locked);
-        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER + 1)), vec![EnterNative(LOCKER + 1)]);
+        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER + 1)), vec![EnterNative(Some(LOCKER + 1))]);
         // The old pid means nothing any more.
         assert_eq!(lock.on(LockEvent::LockerUnlocked { pid: LOCKER }), vec![]);
         assert_eq!(lock.state(), LockState::Locked);
         // A failed start is retried, again and again, never given up.
         assert_eq!(lock.on(LockEvent::LockerGone(LOCKER + 1)), vec![SpawnLocker]);
         for _ in 0..5 {
-            assert_eq!(lock.on(LockEvent::LockerSpawnFailed("no binary".into())), vec![RetryLockerLater]);
+            assert_eq!(lock.on(LockEvent::LockerSpawnFailed("no binary".into())), vec![RetryLockerLater("no binary".into())]);
             assert_eq!(lock.on(LockEvent::RetryLocker), vec![SpawnLocker]);
         }
         assert_eq!(lock.state(), LockState::Locked);
@@ -624,7 +660,7 @@ mod tests {
         let actions = lock.on(LockEvent::HubAdoptLocked { live_locker: None });
         assert_eq!(lock.state(), LockState::Locked);
         assert_eq!(actions, vec![HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }]);
-        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(LOCKER)]);
+        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(Some(LOCKER))]);
         // A stale locker of the old hub is replaced and ended.
         let mut lock = machine(Session::Native);
         let actions = lock.on(LockEvent::HubAdoptLocked { live_locker: Some(77) });
@@ -632,8 +668,8 @@ mod tests {
         // Locked already (the compositor connection came back): the
         // compositor gets our locker again.
         let mut lock = locked(Session::Native);
-        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(LOCKER)]);
-        assert_eq!(lock.on(LockEvent::HubAdoptLocked { live_locker: None }), vec![EnterNative(LOCKER)]);
+        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(Some(LOCKER))]);
+        assert_eq!(lock.on(LockEvent::HubAdoptLocked { live_locker: None }), vec![EnterNative(Some(LOCKER))]);
     }
 
     #[test]
@@ -678,10 +714,17 @@ mod tests {
 
     #[test]
     fn suspend_waits_for_a_safe_lock() {
-        // Native: safe once the compositor has the locker pid (black at once).
+        // Native: safe once the compositor drew the lock on every output,
+        // with or without a locker.
+        let mut lock = machine(Session::Native);
+        assert_eq!(lock.on(LockEvent::Suspend)[0], EnterNative(None));
+        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(Some(LOCKER))]);
+        assert_eq!(lock.on(LockEvent::CompositorBlack), vec![ReleaseSuspendInhibitor]);
+        // A locker that cannot start does not keep the suspend waiting.
         let mut lock = machine(Session::Native);
         lock.on(LockEvent::Suspend);
-        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(LOCKER), ReleaseSuspendInhibitor]);
+        lock.on(LockEvent::LockerSpawnFailed("missing".into()));
+        assert_eq!(lock.on(LockEvent::CompositorBlack), vec![ReleaseSuspendInhibitor]);
         // X11: safe when the locker is shown (grabs held).
         let mut lock = machine(Session::X11);
         lock.on(LockEvent::Suspend);
@@ -697,6 +740,31 @@ mod tests {
         let mut lock = Lock::new(Session::X11, LockConfig { lock_on_suspend: false, ..config() });
         assert_eq!(lock.on(LockEvent::Suspend), vec![ReleaseSuspendInhibitor]);
         assert_eq!(lock.state(), LockState::Unlocked);
+    }
+
+    #[test]
+    fn native_locks_black_at_once_even_when_no_locker_starts() {
+        let mut lock = machine(Session::Native);
+        let actions = lock.on(LockEvent::Hotkey);
+        assert_eq!(actions.first(), Some(&EnterNative(None)), "black before the spawn: {actions:?}");
+        assert_eq!(lock.on(LockEvent::LockerSpawnFailed("missing".into())), vec![RetryLockerLater("missing".into())]);
+        assert_eq!(lock.state(), LockState::Locked);
+        assert_eq!(lock.on(LockEvent::Hotkey), vec![], "already locked (black)");
+        // A compositor connection made again gets the black lock again.
+        assert_eq!(lock.on(LockEvent::HubConnected), vec![ResetInhibitors, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(None)]);
+        // The locker starts at last.
+        assert_eq!(lock.on(LockEvent::RetryLocker), vec![SpawnLocker]);
+        assert_eq!(lock.on(LockEvent::LockerSpawned(LOCKER)), vec![EnterNative(Some(LOCKER))]);
+    }
+
+    #[test]
+    fn a_locker_that_lost_its_display_is_ended_only_when_current() {
+        let mut lock = locked(Session::Native);
+        assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: Some(LOCKER) }), vec![StopLocker(LOCKER)]);
+        assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: Some(LOCKER + 9) }), vec![], "an old locker");
+        assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: None }), vec![]);
+        lock.on(LockEvent::LockerUnlocked { pid: LOCKER });
+        assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: Some(LOCKER) }), vec![], "unlocked: nothing");
     }
 
     #[test]
@@ -738,13 +806,13 @@ mod tests {
         let system = FakeSystem { log: log.clone(), next_pid: 100, fail: false };
         let mut c = Controller::new(Session::Native, config(), Box::new(system));
         c.handle(LockEvent::Hotkey);
-        assert_eq!(*log.lock().unwrap(), vec![HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(101)]);
+        assert_eq!(*log.lock().unwrap(), vec![EnterNative(None), HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(Some(101))]);
         c.handle(LockEvent::LockerUnlocked { pid: 101 });
         assert_eq!(c.state(), LockState::Unlocked);
         let log2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut c = Controller::new(Session::X11, config(), Box::new(FakeSystem { log: log2.clone(), next_pid: 0, fail: true }));
         c.handle(LockEvent::Hotkey);
-        assert_eq!(log2.lock().unwrap().last(), Some(&RetryLockerLater));
+        assert_eq!(log2.lock().unwrap().last(), Some(&RetryLockerLater("no binary".into())));
         assert_eq!(c.state(), LockState::Locked);
     }
 }

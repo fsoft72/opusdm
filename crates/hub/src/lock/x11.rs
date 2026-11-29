@@ -25,6 +25,12 @@ const FAST_POLL: Duration = Duration::from_millis(200);
 const SLOW_POLL: Duration = Duration::from_secs(1);
 /// Wait for a command when no timer runs.
 const IDLE_WAIT: Duration = Duration::from_secs(5);
+/// Poll interval while the monitors are off (the X server wakes them on
+/// input by itself; the hub only needs to notice it).
+const SCREEN_OFF_POLL: Duration = Duration::from_secs(2);
+/// File in `$XDG_RUNTIME_DIR` holding the backlight saved by the dim, so a
+/// hub killed while dimmed is undone by the next hub.
+pub const BACKLIGHT_STATE_FILE: &str = "opusdm-lock-backlight";
 /// Steps of the dim ramp, and the wait between two.
 const DIM_STEPS: u32 = 8;
 const DIM_STEP: Duration = Duration::from_millis(250);
@@ -117,10 +123,13 @@ impl IdleTracker {
     }
 }
 
-/// The backlight dim: saved at the start, ramped down in [`DIM_STEPS`],
-/// restored at once. With no backlight it does nothing (logged once).
+/// The backlight dim: saved at the start (also in `state_file`), ramped
+/// down in [`DIM_STEPS`], restored at once. With no backlight it does
+/// nothing (logged once).
 pub struct Dimmer {
     backlight: Option<Box<dyn Backend>>,
+    /// Where the saved value is kept while dimmed (`None`: memory only).
+    state_file: Option<std::path::PathBuf>,
     /// The backlight before the dim, while dimmed.
     saved: Option<u8>,
     step: u32,
@@ -128,9 +137,29 @@ pub struct Dimmer {
 }
 
 impl Dimmer {
-    /// A dimmer on `backlight`.
-    pub fn new(backlight: Option<Box<dyn Backend>>) -> Dimmer {
-        Dimmer { backlight, saved: None, step: 0, no_backlight_logged: false }
+    /// A dimmer on `backlight`, keeping the saved value in `state_file`.
+    pub fn new(backlight: Option<Box<dyn Backend>>, state_file: Option<std::path::PathBuf>) -> Dimmer {
+        Dimmer { backlight, state_file, saved: None, step: 0, no_backlight_logged: false }
+    }
+
+    /// Put back a backlight value that a previous hub saved and never
+    /// restored (killed while dimmed), then forget it. Logged.
+    pub fn restore_leftover(&mut self) {
+        let Some(file) = &self.state_file else { return };
+        let Ok(text) = std::fs::read_to_string(file) else { return };
+        let _ = std::fs::remove_file(file);
+        let Ok(percent) = text.trim().parse::<u8>() else {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: {} holds {text:?}, not a backlight value; ignored", file.display());
+            return;
+        };
+        let Some(backlight) = &self.backlight else {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: a previous hub left the backlight dimmed (saved {percent}%) but there is no backlight now");
+            return;
+        };
+        match backlight.set(percent) {
+            Ok(()) => opusdm_ipc::err_log!(LOG_TAG, "lock: restored the backlight to {percent}%, left dimmed by a previous hub"),
+            Err(e) => opusdm_ipc::err_log!(LOG_TAG, "lock: cannot restore the backlight to {percent}% left dimmed by a previous hub: {e}"),
+        }
     }
 
     /// Start the dim: save the backlight. Returns whether a ramp runs.
@@ -147,6 +176,11 @@ impl Dimmer {
             Ok(percent) => {
                 self.saved = Some(percent);
                 self.step = 0;
+                if let Some(file) = &self.state_file {
+                    if let Err(e) = std::fs::write(file, format!("{percent}\n")) {
+                        opusdm_ipc::err_log!(LOG_TAG, "lock: cannot keep the saved backlight in {}: {e} (a hub killed while dimmed leaves it dim)", file.display());
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -176,6 +210,14 @@ impl Dimmer {
         let (Some(backlight), Some(saved)) = (&self.backlight, self.saved.take()) else { return };
         if let Err(e) = backlight.set(saved) {
             opusdm_ipc::err_log!(LOG_TAG, "lock: cannot restore the backlight to {saved}%: {e}");
+            return;
+        }
+        if let Some(file) = &self.state_file {
+            if let Err(e) = std::fs::remove_file(file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: cannot remove {}: {e}", file.display());
+                }
+            }
         }
     }
 }
@@ -232,7 +274,10 @@ pub fn start(sink: EventSink) -> Result<X11Link, String> {
     std::thread::Builder::new()
         .name("opusdm-lock-x11".into())
         .spawn(move || {
-            let mut worker = Worker { conn, root, saver: saver.is_ok(), dimmer: Dimmer::new(backlight()), idle: IdleTracker::default(), sink, dpms_enabled_by_us: false };
+            let state_file = opusdm_ipc::lock::pid_file().and_then(|p| p.parent().map(|d| d.join(BACKLIGHT_STATE_FILE)));
+            let mut dimmer = Dimmer::new(backlight(), state_file);
+            dimmer.restore_leftover();
+            let mut worker = Worker { conn, root, saver: saver.is_ok(), dimmer, idle: IdleTracker::default(), sink, dpms_enabled_by_us: false, screen_off: false };
             worker.run(&rx);
         })
         .map_err(|e| format!("cannot start the X11 idle worker: {e}"))?;
@@ -250,6 +295,8 @@ struct Worker {
     sink: EventSink,
     /// DPMS was disabled and the worker enabled it to switch the monitors off.
     dpms_enabled_by_us: bool,
+    /// The monitors were switched off (the idle poll slows down).
+    screen_off: bool,
 }
 
 impl Worker {
@@ -258,7 +305,11 @@ impl Worker {
         let mut ramping = false;
         let mut next_ramp = Instant::now();
         loop {
-            let mut wait = if self.saver { self.idle.next_poll() } else { IDLE_WAIT };
+            let mut wait = match (self.saver, self.screen_off) {
+                (false, _) => IDLE_WAIT,
+                (true, true) => SCREEN_OFF_POLL,
+                (true, false) => self.idle.next_poll(),
+            };
             if ramping { wait = wait.min(next_ramp.saturating_duration_since(Instant::now())); }
             match rx.recv_timeout(wait) {
                 Ok(cmd) => ramping = self.command(cmd, ramping),
@@ -314,6 +365,7 @@ impl Worker {
     /// DPMS on or off; a disabled DPMS is enabled for the off and disabled
     /// again after the on, so the server's own timeouts stay as they were.
     fn screen(&mut self, on: bool) {
+        self.screen_off = !on;
         if let Err(e) = self.dpms(on) {
             opusdm_ipc::err_log!(LOG_TAG, "lock: cannot switch the monitors {} with DPMS: {e}", if on { "on" } else { "off" });
         }
@@ -395,23 +447,48 @@ mod tests {
     }
 
     #[test]
+    fn a_backlight_left_dimmed_by_a_killed_hub_is_restored_at_start() {
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join(BACKLIGHT_STATE_FILE);
+        // A hub dimmed from 90% and was killed at 36%.
+        let fake = FakeBackend::new(90);
+        let mut first = Dimmer::new(Some(Box::new(fake)), Some(file.clone()));
+        assert!(first.on());
+        while first.step() {}
+        drop(first);
+        let fake = FakeBackend::new(36);
+        let applied = fake.applied_handle();
+        let mut next = Dimmer::new(Some(Box::new(fake)), Some(file.clone()));
+        next.restore_leftover();
+        assert_eq!(*applied.lock().unwrap(), vec![90]);
+        assert!(!file.exists());
+        // Nothing left: nothing done.
+        next.restore_leftover();
+        assert_eq!(applied.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn the_dimmer_saves_ramps_and_restores_the_backlight() {
         let fake = FakeBackend::new(80);
         let applied = fake.applied_handle();
-        let mut d = Dimmer::new(Some(Box::new(fake)));
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join(BACKLIGHT_STATE_FILE);
+        let mut d = Dimmer::new(Some(Box::new(fake)), Some(file.clone()));
         assert!(d.on());
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "80", "the saved value is kept on disk while dimmed");
         let mut steps = 0;
         while d.step() { steps += 1; }
         assert_eq!(steps + 1, DIM_STEPS);
         assert_eq!(applied.lock().unwrap().last(), Some(&32), "40% of 80");
         d.off();
         assert_eq!(applied.lock().unwrap().last(), Some(&80), "restored");
+        assert!(!file.exists(), "forgotten once restored");
         // Off twice: nothing more.
         let n = applied.lock().unwrap().len();
         d.off();
         assert_eq!(applied.lock().unwrap().len(), n);
         // No backlight: nothing, no panic.
-        let mut d = Dimmer::new(None);
+        let mut d = Dimmer::new(None, None);
         assert!(!d.on());
         assert!(!d.step());
         d.off();

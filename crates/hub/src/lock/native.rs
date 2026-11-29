@@ -10,10 +10,10 @@ use serde_json::{json, Value};
 
 /// The controller event for a compositor event, `None` for the events that
 /// are not about the lock (the window and desktop events of `watch`).
-/// `lock locker-gone` is logged and gives nothing: the hub restarts its
-/// locker when the process ends (SIGCHLD), and the compositor keeps the
-/// outputs black meanwhile. `lock locked` reads the pid file for a stale
-/// locker of an older hub.
+/// `lock locker-gone` (logged) names the pid the compositor lost: the
+/// controller ends that process if it is still the locker, and its exit
+/// (SIGCHLD) starts a new one. `lock locked` reads the pid file for a stale
+/// locker of an older hub. `lock black`: the lock is drawn on every output.
 pub fn event_from(message: &Value) -> Option<LockEvent> {
     let state = message.get("state").and_then(Value::as_str);
     match (message.get("event").and_then(Value::as_str)?, state) {
@@ -21,10 +21,12 @@ pub fn event_from(message: &Value) -> Option<LockEvent> {
         ("idle", Some("lock")) => Some(LockEvent::IdleLock),
         ("idle", Some("active")) => Some(LockEvent::Active),
         ("lock", Some("shown")) => Some(LockEvent::CompositorShown),
+        ("lock", Some("black")) => Some(LockEvent::CompositorBlack),
         ("lock", Some("locked")) => Some(LockEvent::HubAdoptLocked { live_locker: super::locker::live_locker() }),
         ("lock", Some("locker-gone")) => {
-            opusdm_ipc::err_log!(super::LOG_TAG, "lock: the compositor lost its locker; the outputs stay black until the hub has a new one");
-            None
+            let pid = message.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok());
+            opusdm_ipc::err_log!(super::LOG_TAG, "lock: the compositor lost its locker (pid {pid:?}); the outputs stay black until the hub has a new one");
+            Some(LockEvent::CompositorLockerGone { pid })
         }
         ("idle" | "lock", _) => {
             opusdm_ipc::err_log!(super::LOG_TAG, "lock: unknown compositor event {message}");
@@ -61,8 +63,9 @@ impl NativeLink {
         }
     }
 
-    /// `lock/enter`: black outputs, the input only to `pid`.
-    pub fn enter(&self, pid: u32) {
+    /// `lock/enter`: black outputs, the input only to `pid`; `None` sends
+    /// `"pid": null` (black, no input target, no locker yet).
+    pub fn enter(&self, pid: Option<u32>) {
         self.request("lock/enter", json!({ "pid": pid }));
     }
 
@@ -98,7 +101,9 @@ mod tests {
         assert_eq!(event_from(&json!({"event": "idle", "state": "active"})), Some(LockEvent::Active));
         assert_eq!(event_from(&json!({"event": "lock", "state": "shown"})), Some(LockEvent::CompositorShown));
         assert!(matches!(event_from(&json!({"event": "lock", "state": "locked"})), Some(LockEvent::HubAdoptLocked { .. })));
-        assert_eq!(event_from(&json!({"event": "lock", "state": "locker-gone"})), None);
+        assert_eq!(event_from(&json!({"event": "lock", "state": "black"})), Some(LockEvent::CompositorBlack));
+        assert_eq!(event_from(&json!({"event": "lock", "state": "locker-gone", "pid": 42})), Some(LockEvent::CompositorLockerGone { pid: Some(42) }));
+        assert_eq!(event_from(&json!({"event": "lock", "state": "locker-gone"})), Some(LockEvent::CompositorLockerGone { pid: None }));
         assert_eq!(event_from(&json!({"event": "window-added", "window": {}})), None);
         assert_eq!(event_from(&json!({"event": "idle", "state": "sleepy"})), None);
     }
