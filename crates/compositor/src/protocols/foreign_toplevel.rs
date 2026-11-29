@@ -333,7 +333,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
     /// through the xdg request paths. `set_rectangle` is not used (no
     /// minimize animation). A request on a closed handle or for a window
     /// that is gone is ignored with a debug line. An X11 window goes
-    /// through `_x11_request`.
+    /// through `_x11_request`. While locked `activate` and
+    /// `unset_minimized` (which activates) are refused with a log line.
     fn request(
         state: &mut State,
         _client: &Client,
@@ -352,6 +353,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, WindowId> for State {
         }
         if !state.foreign_toplevels.is_live_handle(resource) {
             opusdm_ipc::debug_log!(LOG_TAG, "foreign toplevel: {request:?} on closed handle {} (window {}) ignored", resource.id(), id.0);
+            return;
+        }
+        if state.locked() && matches!(request, Request::Activate { .. } | Request::UnsetMinimized) {
+            opusdm_ipc::err_log!(LOG_TAG, "foreign toplevel: activate of window {} refused: the session is locked", id.0);
             return;
         }
         let x11 = state.window_by_id(id).filter(|(_, info)| info.window.is_x11()).map(|(wl, _)| wl.clone());

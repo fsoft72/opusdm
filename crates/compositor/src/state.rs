@@ -84,6 +84,9 @@ pub enum CaptureHold {
     /// The seat session is paused (a VT switched away on DRM,
     /// `debug/session` on headless).
     Session,
+    /// The lock mode is on (`lock.rs`): nothing new of the desktop may reach
+    /// a screen share while locked.
+    Lock,
 }
 
 /// The reasons that hold the screen captures now; plain flags owned by
@@ -92,18 +95,21 @@ pub enum CaptureHold {
 pub struct CaptureHolds {
     /// `CaptureHold::Session` is on.
     session: bool,
+    /// `CaptureHold::Lock` is on.
+    lock: bool,
 }
 
 impl CaptureHolds {
     /// True when at least one reason holds the captures.
     pub fn any(&self) -> bool {
-        self.session
+        self.session || self.lock
     }
 
     /// Turns `reason` on or off; true when that changed something.
     pub fn set(&mut self, reason: CaptureHold, on: bool) -> bool {
         let flag = match reason {
             CaptureHold::Session => &mut self.session,
+            CaptureHold::Lock => &mut self.lock,
         };
         let changed = *flag != on;
         *flag = on;
@@ -112,7 +118,7 @@ impl CaptureHolds {
 
     /// The reasons on, for the log lines (`"none"` when none is).
     pub fn names(&self) -> String {
-        let names: Vec<&str> = [(self.session, "session paused")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+        let names: Vec<&str> = [(self.session, "session paused"), (self.lock, "locked")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
         if names.is_empty() { "none".to_string() } else { names.join(", ") }
     }
 }
@@ -357,8 +363,9 @@ pub struct State {
     /// input that still comes while it is false.
     pub session_active: bool,
     /// Why the screen captures are held now (`set_capture_hold`): the DRM
-    /// session is paused (or `debug/session` on headless). While any reason
-    /// holds them, the pending captures of every capture protocol stay queued and are answered on the first
+    /// session is paused (or `debug/session` on headless), the lock mode is
+    /// on (`lock.rs`). While any reason holds them, the pending captures of
+    /// every capture protocol stay queued and are answered on the first
     /// frame after the last reason goes, never failed for the hold.
     capture_holds: CaptureHolds,
     /// The seat session that switches the virtual terminal (Ctrl+Alt+Fn):
@@ -411,6 +418,9 @@ pub struct State {
     /// ext-idle-notify and idle-inhibit: the globals, the notifications and
     /// the inhibitor surfaces (`idle.rs`, which says who owns what).
     pub idle: crate::idle::Idle,
+    /// The lock mode (`lock.rs`, which says who owns what): off until the
+    /// hub sends `lock/enter`.
+    pub lock: crate::lock::LockState,
 }
 
 impl State {
@@ -507,6 +517,7 @@ impl State {
             xwayland_shell_state,
             xwayland: XWaylandState::default(),
             idle,
+            lock: crate::lock::LockState::default(),
         }
     }
 
@@ -739,7 +750,13 @@ impl State {
     /// the keyboard. An X11 window is raised in X too; an override-redirect
     /// X11 window (a menu) is never focused nor raised (nothing changes);
     /// the shown override-redirect windows stay on top.
+    /// While locked only a locker window gets the keyboard
+    /// (`lock_focus_window`): any other request leaves it with the locker.
     pub fn focus_window(&mut self, window: Option<Window>) {
+        if self.locked() {
+            self.lock_focus_window(window);
+            return;
+        }
         if window.as_ref().is_some_and(is_override_redirect) {
             opusdm_ipc::debug_log!(LOG_TAG, "focus: an override-redirect X11 window never takes the focus");
             return;
@@ -827,8 +844,15 @@ impl State {
     /// Gives the keyboard to the layer surface `surface`. The active window
     /// keeps the `Activated` state (a layer never becomes the active window);
     /// every other window loses it (`map_element` may have given it to a
-    /// window mapped under an exclusive layer).
+    /// window mapped under an exclusive layer). While locked a layer
+    /// surface that is not the locker's is refused (debug line) and the
+    /// locker keeps the keyboard (`focus_locker`).
     pub fn focus_layer(&mut self, surface: &WlSurface) {
+        if self.locked() && !self.is_locker_surface(surface) {
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: keyboard focus of layer {} refused", surface.id());
+            self.focus_locker();
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             opusdm_ipc::err_log!(LOG_TAG, "focus: the seat has no keyboard");
             return;
@@ -873,7 +897,7 @@ impl State {
     /// exclusive keyboard layer) and moves a dead keyboard focus to the top
     /// window. Shown X11 windows moved in the space are configured in X
     /// (`x11_sync_geometry`). The idle timers and the inhibit state are
-    /// checked (`idle_tick`).
+    /// checked (`idle_tick`), and the lock mode (`lock_tick`).
     pub fn refresh(&mut self) {
         self.space.refresh();
         self.x11_sync_geometry();
@@ -904,6 +928,7 @@ impl State {
             self.exclusive_layer = None;
         }
         self.idle_tick();
+        self.lock_tick();
         self.check_window_menu();
         self.check_switcher();
         self.cancel_dead_drag();
@@ -1032,10 +1057,12 @@ mod tests {
         let mut holds = CaptureHolds::default();
         assert!(!holds.any());
         assert!(holds.set(CaptureHold::Session, true));
-        assert!(!holds.set(CaptureHold::Session, true), "no change");
-        assert!(holds.any());
-        assert_eq!(holds.names(), "session paused");
+        assert!(holds.set(CaptureHold::Lock, true));
+        assert!(!holds.set(CaptureHold::Lock, true), "no change");
+        assert_eq!(holds.names(), "session paused, locked");
         assert!(holds.set(CaptureHold::Session, false));
+        assert!(holds.any(), "the lock still holds them");
+        assert!(holds.set(CaptureHold::Lock, false));
         assert!(!holds.any());
         assert_eq!(holds.names(), "none");
     }

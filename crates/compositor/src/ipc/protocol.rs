@@ -104,17 +104,26 @@ pub enum After {
     Hub,
 }
 
+/// Runs the request `req` of a connection that is not the hub (see
+/// `handle_from`).
+#[cfg(test)]
+pub fn handle(state: &mut State, req: &Request) -> (Value, After) {
+    handle_from(state, req, false)
+}
+
 /// Runs the request `req` on `state` and returns its reply (`{"ok": true,
 /// ...}` or `{"error": "..."}`, logged with `err_log!`) and what the
-/// connection does next.
-pub fn handle(state: &mut State, req: &Request) -> (Value, After) {
+/// connection does next. `from_hub`: the request came on the hub
+/// connection (`IpcServer::hub`), the only one that may send `lock/enter`
+/// and `lock/exit`.
+pub fn handle_from(state: &mut State, req: &Request, from_hub: bool) -> (Value, After) {
     opusdm_ipc::debug_log!(LOG_TAG, "ipc request {} {}", req.method, req.data);
     let after = match req.method.as_str() {
         "watch" => After::Watch,
         "hotkeys/set" => After::Hub,
         _ => After::Nothing,
     };
-    match _run(state, req) {
+    match _run(state, req, from_hub) {
         Ok(Value::Object(mut fields)) => {
             fields.insert("ok".to_string(), Value::Bool(true));
             (Value::Object(fields), after)
@@ -127,8 +136,8 @@ pub fn handle(state: &mut State, req: &Request) -> (Value, After) {
     }
 }
 
-/// The work of `handle`: the extra fields of the reply, or the refusal.
-fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
+/// The work of `handle_from`: the extra fields of the reply, or the refusal.
+fn _run(state: &mut State, req: &Request, from_hub: bool) -> Result<Value, String> {
     let data = &req.data;
     match req.method.as_str() {
         "windows/list" => {
@@ -157,6 +166,15 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         }
         "desktops/switch" => state.switch_desktop(_u32(data, "index")?).map(|_| json!({})),
         "desktops/set-count" => Ok(json!({"count": state.set_desktop_count(_u32(data, "count")?)})),
+        "lock/enter" => {
+            _hub_only(from_hub, "lock/enter")?;
+            state.lock_enter(_u32(data, "pid")?).map(|_| json!({}))
+        }
+        "lock/exit" => {
+            _hub_only(from_hub, "lock/exit")?;
+            state.lock_exit();
+            Ok(json!({}))
+        }
         "session/quit" => {
             opusdm_ipc::debug_log!(LOG_TAG, "session/quit: stopping the compositor");
             state.quit.store(true, Ordering::Relaxed);
@@ -179,6 +197,7 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         "debug/screencopy" => _debug_screencopy(state, data),
         "debug/session" => _debug_session(state, _bool(data, "active")?).map(|_| json!({})),
         "debug/outputs" => _debug_outputs(state, data),
+        "debug/scene" => _debug_scene(state),
         "outputs/list" => state.outputs_list(),
         "outputs/apply" => Ok(json!({"errors": state.apply_layout(_layout(data)?, "outputs/apply")})),
         "input/apply" => {
@@ -190,6 +209,46 @@ fn _run(state: &mut State, req: &Request) -> Result<Value, String> {
         }
         other => Err(format!("unknown method '{other}'")),
     }
+}
+
+/// Refuses `method` unless it came on the hub connection.
+fn _hub_only(from_hub: bool, method: &str) -> Result<(), String> {
+    if from_hub { return Ok(()); }
+    Err(format!("{method} is only accepted from the hub connection (hotkeys/set, then watch)"))
+}
+
+/// `debug/scene`: what the scene of each output draws now
+/// (`backend::scene::scene_items`, the parts as open in the state): per
+/// output its `name`, `black` (the lock backdrop), the window ids,
+/// the layer namespaces and the compositor parts (`menu`, `switcher`,
+/// `preview`), front to back. Refused unless the compositor runs with test
+/// input (`--headless`).
+fn _debug_scene(state: &State) -> Result<Value, String> {
+    use crate::backend::scene::{scene_items, PartsShown, SceneItem};
+    if !state.test_input { return Err("debug/scene is only available with --headless".to_string()); }
+    let parts = PartsShown { switcher: state.switcher.is_some(), menu: state.menu.is_some(), preview: state.snap_preview.is_some() };
+    let outputs: Vec<Value> = state
+        .outputs
+        .iter()
+        .map(|output| {
+            let (mut black, mut windows, mut layers, mut names) = (false, Vec::new(), Vec::new(), Vec::new());
+            for item in scene_items(state, output, parts) {
+                match item {
+                    SceneItem::LockBackdrop => black = true,
+                    SceneItem::Window(w) => {
+                        let id = crate::xwayland::window_wl(&w).and_then(|wl| state.windows.get(&wl)).map(|i| i.id.0);
+                        windows.push(json!(id));
+                    }
+                    SceneItem::Layer(l) => layers.push(json!(l.namespace())),
+                    SceneItem::Menu => names.push(json!("menu")),
+                    SceneItem::Switcher => names.push(json!("switcher")),
+                    SceneItem::Preview => names.push(json!("preview")),
+                }
+            }
+            json!({"name": output.name(), "black": black, "windows": windows, "layers": layers, "parts": names})
+        })
+        .collect();
+    Ok(json!({"outputs": outputs, "locked": state.locked()}))
 }
 
 /// The `"settings"` of an `input/apply` request: input settings as

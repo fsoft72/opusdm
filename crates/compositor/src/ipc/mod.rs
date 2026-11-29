@@ -30,7 +30,10 @@
 //! `err_log!("hub disconnected")`; the hotkey table (in `State::hotkeys`)
 //! stays, and a matched hub hotkey is logged as "no hub connected" and
 //! swallowed until a new hub connects. `hotkey` events go to the hub only,
-//! never to the other watchers (the panel).
+//! never to the other watchers (the panel). The hub connection is the only
+//! one that may send `lock/enter` / `lock/exit`; `lock` events go to the hub
+//! only, and a connection that becomes the hub while the lock mode is on
+//! gets `{"event":"lock","state":"locked"}` right after its reply.
 
 pub mod frame;
 pub mod protocol;
@@ -462,7 +465,8 @@ fn _on_readable(state: &mut State, id: u64) -> PostAction {
                 break;
             }
         };
-        let (reply, after) = protocol::handle(state, &request);
+        let was_hub = state.ipc.hub == Some(id);
+        let (reply, after) = protocol::handle_from(state, &request, was_hub);
         state.ipc._send(id, &reply);
         match after {
             After::Watch => {
@@ -472,6 +476,11 @@ fn _on_readable(state: &mut State, id: u64) -> PostAction {
             }
             After::Hub => state.ipc._hotkeys_sent(id),
             After::Nothing => {}
+        }
+        if !was_hub && state.ipc.hub == Some(id) && state.locked() {
+            // A hub restarted while locked adopts the lock (`lock.rs`).
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: new hub on connection {id} told the session is locked");
+            state.ipc._send(id, &serde_json::json!({"event": "lock", "state": "locked"}));
         }
     }
     state.notify_watchers();

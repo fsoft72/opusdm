@@ -70,10 +70,17 @@ impl XdgShellHandler for State {
     /// dismissed (`popup_done`), when the root of the popup is not a mapped
     /// toplevel or layer surface, when an exclusive keyboard layer holds the
     /// keyboard and the popup is not one of its own (the layer keeps the
-    /// keyboard), when the seat has no keyboard or pointer, or when another
-    /// grab is active that this request does not descend from.
+    /// keyboard), when the seat has no keyboard or pointer, when another
+    /// grab is active that this request does not descend from, or while
+    /// locked for a popup that is not the locker's (it would take the
+    /// keyboard).
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
         let id = surface.wl_surface().id();
+        if self.locked() && !self.is_locker_surface(surface.wl_surface()) {
+            opusdm_ipc::err_log!(LOG_TAG, "popup grab {id} refused: the session is locked, popup dismissed");
+            surface.send_popup_done();
+            return;
+        }
         let Some(seat) = Seat::<State>::from_resource(&seat) else {
             opusdm_ipc::err_log!(LOG_TAG, "popup grab {id} refused: unknown seat, popup dismissed");
             surface.send_popup_done();
@@ -589,7 +596,8 @@ impl State {
 /// takes the next cascade position (of its frame, when it is decorated), a
 /// window unmapped by a null buffer its old one.
 /// An xdg-activation request that came before the map is applied then.
-/// Mapping ends show-desktop mode without restoring its windows.
+/// Mapping ends show-desktop mode without restoring its windows. While
+/// locked the keyboard stays with the locker (`focus_locker`).
 pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     let found = state.unmapped.iter().position(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface));
     let Some(index) = found else { return };
@@ -639,7 +647,12 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     opusdm_ipc::debug_log!(LOG_TAG, "map toplevel {} {}x{} at {x},{y}", surface.id(), size.w, size.h);
     state.leave_show_desktop("a window was mapped");
     state.space.map_element(window.clone(), (x, y), true);
-    state.focus_window(Some(window));
+    if state.locked() {
+        // The locker picks its window; any other window stays out of the locked scene and unfocused.
+        state.focus_locker();
+    } else {
+        state.focus_window(Some(window));
+    }
     state.foreign_list_sync();
     state.foreign_toplevels_sync();
     if !activate { return; }

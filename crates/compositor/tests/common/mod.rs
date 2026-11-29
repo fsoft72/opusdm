@@ -1275,6 +1275,11 @@ impl TestClient {
         self.app.keyboard_focus.clone()
     }
 
+    /// Surface that has this client's pointer, from `wl_pointer` enter / leave.
+    pub fn pointer_focus(&self) -> Option<WlSurface> {
+        self.app.pointer.as_ref().map(|p| p.0.clone())
+    }
+
     /// Every pointer button press this client got so far: the surface with
     /// the pointer and the surface-local position at that moment.
     pub fn pointer_presses(&self) -> Vec<(WlSurface, f64, f64)> {

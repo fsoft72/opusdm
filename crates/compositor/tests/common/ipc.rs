@@ -139,6 +139,19 @@ pub fn ipc_hub(comp: &Compositor, data: Value) -> (IpcWatch, Value) {
 }
 
 impl IpcWatch {
+    /// Sends the request `method` with `data` on this connection (the hub's
+    /// own requests, such as `lock/enter`) and returns its reply: the
+    /// first message that is not an event (the events that come before it
+    /// are dropped); panics when none comes within `REQUEST_TIMEOUT`.
+    pub fn request(&mut self, method: &str, data: Value) -> Value {
+        _send(&mut self.stream, method, data);
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        loop {
+            let message = _read_message(&mut self.stream, deadline).unwrap_or_else(|| panic!("no reply to {method}"));
+            if message.get("event").is_none() { return message; }
+        }
+    }
+
     /// The next event, waiting at most `timeout`; `None` on timeout or when
     /// the compositor closed the connection.
     pub fn next_event(&mut self, timeout: Duration) -> Option<Value> {

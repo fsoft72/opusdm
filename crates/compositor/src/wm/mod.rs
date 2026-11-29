@@ -59,6 +59,12 @@ impl State {
         !info.minimized && info.desktop == desktops.current() && has_buffer(&info.window)
     }
 
+    /// True when the window `info` belongs in the space: it is shown
+    /// (`is_shown`), or it is a locker window with a buffer while locked.
+    fn _belongs_in_space(&self, info: &WindowInfo) -> bool {
+        Self::is_shown(info, &self.desktops) || (self.is_locker_info(info) && has_buffer(&info.window))
+    }
+
     /// Re-maps exactly the shown windows, in `stack` order, and unmaps the
     /// rest (a hidden window keeps its position and loses its popups and the
     /// `Activated` state). When the window with the keyboard (or the root of
@@ -66,10 +72,12 @@ impl State {
     /// the topmost shown window gets it; an exclusive keyboard layer keeps it.
     /// Override-redirect X11 windows (menus, not in the table) stay where
     /// they are, on top.
+    /// While locked the locker windows are shown on every desktop, even
+    /// minimized (`_belongs_in_space`).
     pub fn sync_space(&mut self) {
         let in_space: Vec<Window> = self.space.elements().filter(|w| !is_override_redirect(w)).cloned().collect();
         for window in in_space {
-            let shown = self._info_of(&window).is_some_and(|i| Self::is_shown(i, &self.desktops));
+            let shown = self._info_of(&window).is_some_and(|i| self._belongs_in_space(i));
             if !shown {
                 self._hide(&window);
             }
@@ -79,7 +87,7 @@ impl State {
                 opusdm_ipc::err_log!(LOG_TAG, "sync space: window {} is in the stack but not in the table", id.0);
                 continue;
             };
-            if !Self::is_shown(info, &self.desktops) || self.unmapped.contains(&info.window) { continue; }
+            if !self._belongs_in_space(info) || self.unmapped.contains(&info.window) { continue; }
             let wl = wl.clone();
             let window = info.window.clone();
             let loc = match self.space.element_location(&window) {
@@ -103,7 +111,17 @@ impl State {
     /// state, raises it to the top of the stack and gives it the keyboard.
     /// It leaves show-desktop mode without restoring the other windows.
     /// A window without a buffer yet is only raised (it maps on top).
+    /// While locked only a locker window is activated (it gets the
+    /// keyboard, nothing else changes); any other is refused (every caller
+    /// logs the error: xdg-activation, foreign-toplevel,
+    /// `_NET_ACTIVE_WINDOW`, IPC `window/activate`).
     pub fn activate_window(&mut self, id: WindowId) -> Result<(), String> {
+        if self.locked() {
+            let locker = self.window_by_id(id).filter(|(_, info)| self.is_locker_info(info)).map(|(_, info)| info.window.clone());
+            let Some(window) = locker else { return Err(format!("activate: window {} refused, the session is locked", id.0)) };
+            self.lock_focus_window(Some(window));
+            return Ok(());
+        }
         let info = self._info_by_id_mut(id).ok_or_else(|| format!("activate: unknown window {}", id.0))?;
         info.minimized = false;
         let desktop = info.desktop;

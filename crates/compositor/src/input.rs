@@ -197,8 +197,10 @@ impl State {
 
     /// What is under `pos` (space coordinates), searched in `HIT_ORDER`:
     /// a surface (popups before their parent) or, among the windows, the
-    /// frame of a decorated window, which covers what is below it.
+    /// frame of a decorated window, which covers what is below it. While
+    /// locked only the locker windows are hit (`_locker_hit`).
     pub fn under(&self, pos: Point<f64, Logical>) -> Option<Under> {
+        if self.locked() { return self._locker_hit(pos).map(Under::Surface); }
         first_hit(|slot| match slot {
             HitSlot::Overlay => self._layer_hit(Layer::Overlay, pos).map(Under::Surface),
             HitSlot::Fullscreen => self._fullscreen_hit(pos).map(Under::Surface),
@@ -315,7 +317,8 @@ impl State {
                         _ => None,
                     };
                     self._click_focus(hit.as_ref());
-                    if let Some(Hit { surface, location: origin, owner: HitOwner::Window(window) }) = hit {
+                    // No Alt move / resize of the locker windows while locked.
+                    if let Some(Hit { surface, location: origin, owner: HitOwner::Window(window) }) = hit.filter(|_| !self.locked()) {
                         self._alt_grab(window, Some((surface, origin)), button, location, serial);
                     }
                 }
@@ -568,6 +571,7 @@ impl State {
             self.swallowed_keys.insert(keycode);
             return FilterResult::Intercept(KeyRoute::Vt(vt));
         }
+        if self.locked() { return self._locked_filter(keycode, mods, handle); }
         // A switcher or a menu whose window went since the last refresh must not eat this key.
         self.check_switcher();
         if self.switcher.is_some() { return self._switcher_filter(keycode, mods, handle); }
@@ -581,6 +585,27 @@ impl State {
         let Some((binding, name)) = self._lookup_key(mods, handle) else { return FilterResult::Forward };
         self.swallowed_keys.insert(keycode);
         FilterResult::Intercept(KeyRoute::Binding(binding, combo_text(mods, &name)))
+    }
+
+    /// The filter of a key press while locked (after the safety bindings):
+    /// only the quit binding runs; a key that matches any other binding (a
+    /// hub hotkey, a built-in, the window menu) runs nothing (debug line)
+    /// and goes to the locker, which has the keyboard, like every other key.
+    /// The repeat press of a key swallowed before the lock stays swallowed.
+    fn _locked_filter(&mut self, keycode: Keycode, mods: &ModifiersState, handle: &KeysymHandle<'_>) -> FilterResult<KeyRoute> {
+        if self.swallowed_keys.contains(&keycode) { return FilterResult::Intercept(KeyRoute::Swallowed); }
+        let mods = mods_of(mods);
+        match self._lookup_key(mods, handle) {
+            Some((Binding::Quit, name)) => {
+                self.swallowed_keys.insert(keycode);
+                FilterResult::Intercept(KeyRoute::Binding(Binding::Quit, combo_text(mods, &name)))
+            }
+            Some((binding, name)) => {
+                opusdm_ipc::debug_log!(LOG_TAG, "hotkey {}: {binding:?} not run, the session is locked", combo_text(mods, &name));
+                FilterResult::Forward
+            }
+            None => FilterResult::Forward,
+        }
     }
 
     /// The filter of a key press while the window menu is open: a modifier
@@ -739,6 +764,21 @@ impl State {
             return false;
         };
         keyboard.modifier_state().alt
+    }
+
+    /// While locked: hit on the locker windows, topmost first (their
+    /// surfaces and popups, in their bounding box and input region, no
+    /// frame); nothing else is ever hit.
+    fn _locker_hit(&self, pos: Point<f64, Logical>) -> Option<Hit> {
+        for window in self.locker_windows().iter().rev() {
+            let Some(loc) = self.space.element_location(window) else { continue };
+            let render_loc = loc - window.geometry().loc;
+            let in_bbox = self.space.element_bbox(window).is_some_and(|bbox| bbox.to_f64().contains(pos));
+            if in_bbox && window.is_in_input_region(&(pos - render_loc.to_f64())) {
+                return _window_hit(window, render_loc, pos);
+            }
+        }
+        None
     }
 
     /// Hit on the layer surfaces of `layer` of the output under `pos`

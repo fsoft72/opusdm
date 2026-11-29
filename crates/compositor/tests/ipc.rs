@@ -956,3 +956,27 @@ fn windows_list_entries_have_a_unique_non_empty_foreign_id() {
     assert!(ids.iter().all(|id| !id.is_empty()), "{list}");
     assert_ne!(ids[0], ids[1], "one identifier per window");
 }
+
+#[test]
+fn lock_enter_is_refused_from_a_non_hub_connection() {
+    let comp = Compositor::start();
+    let pid = std::process::id();
+    for method in ["lock/enter", "lock/exit"] {
+        let reply = ipc_request(&comp, method, json!({"pid": pid}));
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("hub")), "{method} from a plain connection: {reply}");
+    }
+    // A watcher that never sent hotkeys/set (the panel) is not the hub either.
+    let mut panel = ipc_watch(&comp);
+    let reply = panel.request("lock/enter", json!({"pid": pid}));
+    assert!(reply["error"].is_string(), "lock/enter from a watcher: {reply}");
+    // The hub may; bad pids are refused.
+    let (mut hub, _) = common::ipc::ipc_hub(&comp, json!({"hotkeys": []}));
+    for bad in [json!({}), json!({"pid": 0}), json!({"pid": 1}), json!({"pid": "x"})] {
+        let reply = hub.request("lock/enter", bad.clone());
+        assert!(reply["error"].is_string(), "lock/enter {bad}: {reply}");
+    }
+    assert_eq!(hub.request("lock/enter", json!({"pid": pid}))["ok"], true);
+    let reply = ipc_request(&comp, "lock/exit", json!({}));
+    assert!(reply["error"].is_string(), "lock/exit from a plain connection while locked: {reply}");
+    assert_eq!(hub.request("lock/exit", json!({}))["ok"], true);
+}

@@ -15,6 +15,7 @@ mod input_config;
 mod input;
 mod ipc;
 mod layout;
+mod lock;
 mod menu;
 mod opacity;
 mod outputs;

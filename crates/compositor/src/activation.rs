@@ -210,9 +210,15 @@ impl XdgActivationHandler for State {
     /// the active window) and leaves an unmapped one alone (it gets the
     /// focus when it maps), with a debug line; on a mapped window that is
     /// not active it is honoured instead when it was created during the
-    /// hub hotkey grace still open (`_take_grace`).
+    /// hub hotkey grace still open (`_take_grace`). While locked a request
+    /// for a surface that is not the locker's is refused (logged): nothing
+    /// is raised, focused, marked urgent or kept pending.
     fn request_activation(&mut self, token: XdgActivationToken, data: XdgActivationTokenData, surface: WlSurface) {
         self.xdg_activation_state.remove_token(&token);
+        if self.locked() && !self.is_locker_surface(&surface) {
+            opusdm_ipc::err_log!(LOG_TAG, "activation of {} refused: the session is locked", surface.id());
+            return;
+        }
         let age = data.timestamp.elapsed();
         if !_is_fresh(age) {
             opusdm_ipc::err_log!(LOG_TAG, "activation of {} refused: token expired ({age:?} old)", surface.id());
@@ -280,7 +286,12 @@ impl State {
     /// is already the active window), unless the hub hotkey grace is open:
     /// then it is activated and the grace consumed. A window that is not
     /// shown yet (it gets the focus when it maps) or unknown is a debug line.
+    /// Refused while locked (logged): the locker is never an X11 window.
     pub fn x11_request_activation(&mut self, window: u32, source: u32) {
+        if self.locked() {
+            opusdm_ipc::err_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for {window:#x} (source {source}) refused: the session is locked");
+            return;
+        }
         let Some(wl) = self.x11_key_of_id(window) else {
             let why = if self.x11_is_pending(window) { "not shown yet, it gets the focus when it shows" } else { "not a managed window" };
             opusdm_ipc::debug_log!(LOG_TAG, "_NET_ACTIVE_WINDOW for {window:#x} (source {source}) ignored: {why}");

@@ -7,7 +7,7 @@ mod capture;
 mod drm;
 mod headless;
 mod nested;
-mod scene;
+pub mod scene;
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;

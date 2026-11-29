@@ -6481,3 +6481,421 @@ fn keepalive_answers_of_an_idle_source_are_a_second_apart() {
         assert!(gap >= CAPTURE_KEEPALIVE - KEEPALIVE_SLACK, "keepalive answers {gap:?} apart: {readies:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Lock mode (`lock.rs`): `lock/enter` / `lock/exit` from the hub connection.
+// ---------------------------------------------------------------------------
+
+/// Environment variable that turns `lock_helper_client` into a real client.
+const LOCK_HELPER_ENV: &str = "OPUSDM_COMPOSITOR_LOCK_HELPER_SOCKET";
+
+/// Line the lock helper prints once its window is mapped.
+const LOCK_HELPER_READY: &str = "LOCK_HELPER_MAPPED";
+
+/// Prefix of the state lines of the lock helper (`keys=N presses=N focus=B`).
+const LOCK_HELPER_STATE: &str = "LOCK_HELPER_STATE";
+
+/// How long a test waits for something that must NOT happen while locked.
+const LOCKED_QUIET: Duration = Duration::from_millis(400);
+
+/// A `sleep 30` child: a live pid with no window, given to `lock/enter` as
+/// the locker when the test's own windows must all be "other" windows.
+/// Killed and reaped when dropped.
+struct NoWindowLocker(std::process::Child);
+
+impl NoWindowLocker {
+    /// Starts the `sleep 30` child.
+    fn start() -> NoWindowLocker {
+        NoWindowLocker(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"))
+    }
+
+    /// Its pid.
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for NoWindowLocker {
+    /// Kills and reaps the child (an error when it is already gone is fine).
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A hub connection (`hotkeys/set` with no hotkey, then `watch`).
+fn lock_hub(comp: &Compositor) -> common::ipc::IpcWatch {
+    ipc_hub(comp, json!({"hotkeys": []})).0
+}
+
+/// Sends `lock/enter {"pid": pid}` on the hub connection `hub` and checks the reply.
+fn lock_enter(hub: &mut common::ipc::IpcWatch, pid: u32) {
+    let reply = hub.request("lock/enter", json!({"pid": pid}));
+    assert_eq!(reply["ok"], true, "lock/enter refused: {reply}");
+}
+
+/// Sends `lock/exit` on the hub connection `hub` and checks the reply.
+fn lock_exit(hub: &mut common::ipc::IpcWatch) {
+    let reply = hub.request("lock/exit", json!({}));
+    assert_eq!(reply["ok"], true, "lock/exit refused: {reply}");
+}
+
+/// The scene of the output `name` as `debug/scene` reports it.
+fn scene_of(comp: &Compositor, name: &str) -> serde_json::Value {
+    let reply = ipc_request(comp, "debug/scene", json!({}));
+    assert_eq!(reply["ok"], true, "debug/scene refused: {reply}");
+    let outputs = reply["outputs"].as_array().expect("outputs");
+    outputs.iter().find(|o| o["name"] == name).unwrap_or_else(|| panic!("no output {name} in {reply}")).clone()
+}
+
+/// The `windows/list` entries whose pid is `pid`.
+fn windows_of_pid(comp: &Compositor, pid: u32) -> Vec<serde_json::Value> {
+    let list = ipc_request(comp, "windows/list", json!({}));
+    list["windows"].as_array().expect("windows").iter().filter(|w| w["pid"] == u64::from(pid)).cloned().collect()
+}
+
+/// The lock helper process: a client of another pid that maps one window
+/// and reports what its window gets on stdout. Killed and reaped when
+/// dropped.
+struct LockHelper {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl LockHelper {
+    /// Starts the helper on the Wayland socket of `comp` and waits until it
+    /// has mapped its window.
+    fn start(comp: &Compositor) -> LockHelper {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", "lock_helper_client", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(LOCK_HELPER_ENV, &comp.socket)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn the lock helper");
+        let stdout = child.stdout.take().expect("helper stdout");
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() { return; }
+            }
+        });
+        let mut helper = LockHelper { child, lines };
+        assert!(helper.wait_line(|l| l.ends_with(LOCK_HELPER_READY), Duration::from_secs(5)).is_some(), "the lock helper never mapped");
+        helper
+    }
+
+    /// Its pid.
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The first line (after the ones read before) that `matches`, within `timeout`.
+    fn wait_line(&mut self, matches: impl Fn(&str) -> bool, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let line = self.lines.recv_timeout(left).ok()?;
+            if matches(line.trim_end()) { return Some(line); }
+        }
+    }
+
+    /// Waits for a state line of the helper that contains `part` (`keys=2`, `focus=true`).
+    fn wait_state(&mut self, part: &str) -> bool {
+        self.wait_line(|l| l.contains(LOCK_HELPER_STATE) && l.split_whitespace().any(|w| w == part), Duration::from_secs(3)).is_some()
+    }
+}
+
+impl Drop for LockHelper {
+    /// Kills and reaps the helper.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Not a test of its own: the locker process of the lock tests. With the
+/// helper variable set it maps a 300x200 window, prints
+/// `LOCK_HELPER_READY`, then a `LOCK_HELPER_STATE keys=N presses=N
+/// focus=B pointer=B` line each time what its window got changes, for at
+/// most 30 s; without the variable it returns at once.
+#[test]
+#[ignore = "helper process of the lock mode tests"]
+fn lock_helper_client() {
+    let Some(socket) = std::env::var_os(LOCK_HELPER_ENV) else { return };
+    let mut c = TestClient::connect_to(&std::path::PathBuf::from(socket));
+    let _w = c.map_toplevel((300, 200));
+    println!("{LOCK_HELPER_READY}");
+    let mut last = String::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        c.roundtrip();
+        let line = format!(
+            "{LOCK_HELPER_STATE} keys={} presses={} focus={} pointer={}",
+            c.keys_received(),
+            c.pointer_presses().len(),
+            c.keyboard_focus().is_some(),
+            c.pointer_focus().is_some()
+        );
+        if line != last {
+            println!("{line}");
+            last = line;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn while_locked_only_the_locker_pid_gets_keyboard_and_pointer() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let other = c.map_toplevel((800, 600));
+    let mut locker = LockHelper::start(&comp);
+    let other_id = windows_of_pid(&comp, std::process::id())[0]["id"].clone();
+    let locker_win = windows_of_pid(&comp, locker.pid()).first().cloned().expect("the locker window");
+    // The other window has the keyboard before the lock.
+    assert_eq!(ipc_request(&comp, "window/activate", json!({"id": other_id}))["ok"], true);
+    assert!(c.wait_keyboard_focus(&other, Duration::from_secs(2)));
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, locker.pid());
+    assert!(locker.wait_state("focus=true"), "the locker gets the keyboard at lock/enter");
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), None, "the other window lost the keyboard");
+    // Keys go to the locker only.
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "a"}))["ok"], true);
+    assert!(locker.wait_state("keys=2"), "press and release of a reach the locker");
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 0, "the other window got no key");
+    // A click on the other window reaches nobody and gives it no focus.
+    let (ox, oy) = window_geometry(&comp, other_id.as_u64().expect("id"));
+    let (lx, ly) = (locker_win["geometry"]["x"].as_i64().expect("x"), locker_win["geometry"]["y"].as_i64().expect("y"));
+    let (lw, lh) = (locker_win["geometry"]["width"].as_i64().expect("w"), locker_win["geometry"]["height"].as_i64().expect("h"));
+    let (px, py) = (ox + 780, oy + 580);
+    assert!(px >= lx + lw || py >= ly + lh, "the probe point is outside the locker window");
+    click(&comp, px, py);
+    c.roundtrip();
+    assert!(c.pointer_presses().is_empty(), "the other window got no press");
+    assert_eq!(c.pointer_focus(), None, "the other window has no pointer");
+    assert_eq!(c.keyboard_focus(), None, "a click gives the other window no keyboard");
+    // A click on the locker reaches it.
+    click(&comp, lx + 10, ly + 10);
+    assert!(locker.wait_state("presses=1"), "the locker gets its click");
+    // After lock/exit the desktop has its keyboard again.
+    lock_exit(&mut hub);
+    assert!(c.wait_keyboard_focus(&other, Duration::from_secs(2)), "the active window gets the keyboard back after lock/exit");
+}
+
+#[test]
+fn while_locked_other_windows_and_layers_are_not_in_the_scene() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    let _panel = map_panel(&mut c);
+    let before = scene_of(&comp, "HEADLESS-1");
+    assert_eq!(before["black"], false, "{before}");
+    assert_eq!(before["windows"].as_array().map(Vec::len), Some(1), "{before}");
+    assert_eq!(before["layers"].as_array().map(Vec::len), Some(1), "{before}");
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    let locked = scene_of(&comp, "HEADLESS-1");
+    assert_eq!(locked["black"], true, "{locked}");
+    assert_eq!(locked["windows"], json!([]), "{locked}");
+    assert_eq!(locked["layers"], json!([]), "{locked}");
+    assert_eq!(locked["parts"], json!([]), "{locked}");
+    lock_exit(&mut hub);
+    assert_eq!(scene_of(&comp, "HEADLESS-1"), before, "the scene is back after lock/exit");
+}
+
+#[test]
+fn a_new_window_while_locked_stays_hidden_and_unfocused() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    let w = c.map_toplevel((400, 300));
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), None, "a window mapped while locked gets no keyboard");
+    let scene = scene_of(&comp, "HEADLESS-1");
+    assert_eq!(scene["windows"], json!([]), "{scene}");
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "a"}))["ok"], true);
+    c.roundtrip();
+    assert_eq!(c.keys_received(), 0);
+    lock_exit(&mut hub);
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)), "after lock/exit the new window is shown and focused");
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["windows"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn activation_and_foreign_activate_are_refused_while_locked() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let a = c.map_toplevel((400, 300));
+    let _b = c.map_toplevel((400, 300));
+    let token = c.activation_token();
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), None);
+    c.request_activation(&a, &token);
+    c.roundtrip();
+    assert!(comp.wait_log("refused: the session is locked", Duration::from_secs(2)), "xdg-activation refusal logged");
+    let toplevels = c.toplevels();
+    for t in &toplevels {
+        c.activate(t);
+    }
+    c.roundtrip();
+    assert!(comp.wait_log("foreign toplevel: activate of window", Duration::from_secs(2)), "foreign activate refusal logged");
+    let id = windows_of_pid(&comp, std::process::id())[0]["id"].clone();
+    let reply = ipc_request(&comp, "window/activate", json!({"id": id}));
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains("locked")), "{reply}");
+    std::thread::sleep(LOCKED_QUIET);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), None, "no activation gave a window the keyboard");
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["windows"], json!([]));
+}
+
+#[test]
+fn the_locker_dying_keeps_the_lock_and_sends_locker_gone() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    let mut sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    sleeper.0.kill().expect("kill the locker");
+    sleeper.0.wait().expect("reap the locker");
+    let gone = hub.wait_for_event("lock", Duration::from_secs(3)).expect("a lock event");
+    assert_eq!(gone["state"], "locker-gone", "{gone}");
+    let scene = scene_of(&comp, "HEADLESS-1");
+    assert_eq!((scene["black"].clone(), scene["windows"].clone()), (json!(true), json!([])), "still locked: {scene}");
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "a"}))["ok"], true);
+    c.roundtrip();
+    assert_eq!((c.keyboard_focus(), c.keys_received()), (None, 0), "no input reaches the desktop");
+}
+
+#[test]
+fn a_new_hub_connection_gets_locked() {
+    let comp = Compositor::start();
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    drop(hub);
+    let mut second = lock_hub(&comp);
+    let event = second.wait_for_event("lock", Duration::from_secs(2)).expect("a lock event for the new hub");
+    assert_eq!(event["state"], "locked", "{event}");
+    // A plain watcher (the panel) never gets it.
+    let mut panel = ipc_watch(&comp);
+    assert!(panel.wait_for_event("lock", LOCKED_QUIET).is_none(), "lock events go to the hub only");
+    lock_exit(&mut second);
+    drop(second);
+    let mut third = lock_hub(&comp);
+    assert!(third.wait_for_event("lock", LOCKED_QUIET).is_none(), "no locked event once unlocked");
+}
+
+#[test]
+fn an_output_added_while_locked_is_black() {
+    let comp = Compositor::start_outputs("1280x800");
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    let add = json!({"add": {"name": "VIRTUAL-2", "width": 1024, "height": 768, "x": 1280, "y": 0}});
+    assert_eq!(ipc_request(&comp, "debug/outputs", add)["ok"], true);
+    let scene = scene_of(&comp, "VIRTUAL-2");
+    assert_eq!(scene["black"], true, "{scene}");
+    assert_eq!((scene["windows"].clone(), scene["layers"].clone()), (json!([]), json!([])), "{scene}");
+    // Moving the other window onto the new output does not show it there.
+    let id = windows_of_pid(&comp, std::process::id())[0]["id"].clone();
+    let geo = json!({"id": id, "x": 1300, "y": 10, "width": 400, "height": 300});
+    assert_eq!(ipc_request(&comp, "window/set-geometry", geo)["ok"], true);
+    assert_eq!(scene_of(&comp, "VIRTUAL-2")["windows"], json!([]));
+}
+
+#[test]
+fn captures_are_held_while_locked_and_resume_after_exit() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    let mut capture = c.capture_frame(None);
+    c.capture_send_copy(&mut capture, (1920, 1080), Format::Xrgb8888, false);
+    let until = Instant::now() + LOCKED_QUIET;
+    while Instant::now() < until {
+        c.roundtrip();
+        let events = c.capture_events(&capture);
+        assert!(!events.ready && !events.failed, "answered while locked: {events:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(screencopy_pending(&comp, None), 1, "the copy waits while locked");
+    // A session pause and resume while locked does not release it.
+    session(&comp, false);
+    session(&comp, true);
+    std::thread::sleep(Duration::from_millis(100));
+    c.roundtrip();
+    assert!(!c.capture_events(&capture).ready, "the lock still holds the capture after a session resume");
+    lock_exit(&mut hub);
+    let events = c.capture_wait(&capture);
+    assert!(events.ready && !events.failed, "{events:?}");
+    assert!(comp.wait_log("captures paused: 0 held until the resume (locked)", Duration::from_secs(2)));
+    assert!(comp.wait_log("captures resumed: 1 held", Duration::from_secs(2)));
+}
+
+#[test]
+fn hub_hotkeys_are_not_sent_while_locked() {
+    let comp = Compositor::start_debug();
+    let (mut hub, set) = ipc_hub(&comp, json!({"hotkeys": [{"key": "Ctrl+backslash", "function": "terminal"}]}));
+    assert_eq!(set["errors"], json!([]), "{set}");
+    let sleeper = NoWindowLocker::start();
+    lock_enter(&mut hub, sleeper.pid());
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "Ctrl+backslash"}))["ok"], true);
+    assert!(!hub.wait_for_hotkey("terminal", LOCKED_QUIET), "a hub hotkey reached the hub while locked");
+    assert!(comp.wait_log("not run, the session is locked", Duration::from_secs(2)));
+    // Built-ins do not run either: Ctrl+Alt+Right (next desktop) leaves the desktop as it is.
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "Ctrl+Alt+Right"}))["ok"], true);
+    assert_eq!(ipc_request(&comp, "desktops/list", json!({}))["current"], 0);
+    lock_exit(&mut hub);
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "Ctrl+backslash"}))["ok"], true);
+    assert!(hub.wait_for_hotkey("terminal", Duration::from_secs(2)), "hotkeys work again after lock/exit");
+}
+
+#[test]
+fn the_vt_keys_and_the_quit_binding_still_work_while_locked() {
+    let mut comp = Compositor::start_debug();
+    let sleeper = NoWindowLocker::start();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, sleeper.pid());
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "Ctrl+Alt+F2"}))["ok"], true);
+    assert!(comp.wait_log("VT switch to 2: no seat session", Duration::from_secs(2)), "the VT key still switches while locked");
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"key": "Ctrl+Alt+BackSpace"}))["ok"], true);
+    assert!(comp.wait_exit(Duration::from_secs(5)).is_some(), "the quit binding still stops the compositor while locked");
+}
+
+#[test]
+fn shown_is_sent_after_the_locker_has_a_buffer_on_every_output() {
+    let comp = Compositor::start_outputs("1280x800,1280x800+1280+0");
+    let mut hub = lock_hub(&comp);
+    // The locker is this test process: every window of this client is a locker window.
+    lock_enter(&mut hub, std::process::id());
+    let mut c = TestClient::new(&comp);
+    let _first = c.map_toplevel((400, 300));
+    assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "no shown with a locker window on one output of two");
+    let second = c.map_toplevel((400, 300));
+    let id = windows_of_pid(&comp, std::process::id()).iter().map(|w| w["id"].clone()).max_by_key(|v| v.as_u64()).expect("ids");
+    let geo = json!({"id": id, "x": 1400, "y": 10, "width": 400, "height": 300});
+    assert_eq!(ipc_request(&comp, "window/set-geometry", geo)["ok"], true);
+    let shown = hub.wait_for_event("lock", Duration::from_secs(2)).expect("shown once both outputs have a locker window");
+    assert_eq!(shown["state"], "shown", "{shown}");
+    assert!(hub.wait_for_event("lock", LOCKED_QUIET).is_none(), "shown is sent once");
+    let scene = scene_of(&comp, "HEADLESS-2");
+    assert_eq!(scene["black"], true, "{scene}");
+    assert_eq!(scene["windows"].as_array().map(Vec::len), Some(2), "both locker windows are in the locked scene: {scene}");
+    drop(second);
+}

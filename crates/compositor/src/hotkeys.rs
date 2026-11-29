@@ -250,9 +250,15 @@ fn _builtin_combo(name: &str, text: &str, default: &str, errors: &mut Vec<String
 impl State {
     /// Runs the binding `binding`, matched by the key `combo` (for the logs).
     /// A hub hotkey forwarded to the hub opens the activation grace
-    /// (`open_hub_hotkey_grace`); the built-in bindings do not.
+    /// (`open_hub_hotkey_grace`); the built-in bindings do not. While
+    /// locked only the quit binding runs (the key filter lets no other
+    /// through; this guard logs one that would get here).
     pub fn run_binding(&mut self, binding: Binding, combo: &str) {
         opusdm_ipc::debug_log!(LOG_TAG, "hotkey {combo}: {binding:?}");
+        if self.locked() && binding != Binding::Quit {
+            opusdm_ipc::err_log!(LOG_TAG, "hotkey {combo}: {binding:?} not run, the session is locked");
+            return;
+        }
         match binding {
             Binding::Quit => {
                 opusdm_ipc::err_log!(LOG_TAG, "hotkey {combo}: quit binding, stopping the compositor");
