@@ -56,7 +56,13 @@
 //! and its popups (as above). A change elsewhere on the screen, a move of
 //! the window or the pointer does not wake a window capture
 //! (`window_capture_elements` is its list). A frame waiting for new content
-//! stays in the queue; nothing blocks the event loop.
+//! stays in the queue; nothing blocks the event loop. The keepalive: a
+//! waiting frame is answered anyway once the last ready of its session is
+//! `CAPTURE_KEEPALIVE` (1 s) old, so an idle source still sends one frame
+//! per second per session (one render and copy), never more: a consumer
+//! that lost a frame (xdg-desktop-portal-wlr drops one while its PipeWire
+//! stream renegotiates) gets the picture of a static window or an idle
+//! screen within a second instead of never. The pause holds keepalives too.
 //!
 //! The answer: `transform(normal)`, `damage` of the whole buffer,
 //! `presentation_time` (monotonic now) and `ready`. A buffer that is not shm
@@ -86,7 +92,8 @@
 //! its window (never the window or its handle: the window table and
 //! `WindowInfo::foreign` own those), so a window that goes is never kept
 //! alive by a capture. `ImageCapture` keeps a handle of each live
-//! session (`sessions`: its source, options, size, frame and last hash)
+//! session (`sessions`: its source, options, size, frame, last hash, the
+//! `Instant` of its last ready and its ready / keepalive counters)
 //! and of each frame waiting for the backend (`pending`), only to answer
 //! them. A session leaves `sessions` when its object is destroyed (by the
 //! client, or by wayland-server for a client that died: `destroyed`); a
@@ -99,7 +106,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData},
@@ -150,6 +157,13 @@ pub const TOPLEVEL_SOURCE_VERSION: u32 = 1;
 
 /// Version of the `ext_image_copy_capture_manager_v1` global.
 pub const COPY_CAPTURE_VERSION: u32 = 1;
+
+/// A frame waiting on a source with no new content is answered anyway
+/// once the last ready of its session is this old (the keepalive): a
+/// consumer that lost a frame (xdg-desktop-portal-wlr drops one while its
+/// PipeWire stream renegotiates) still gets the picture of a static window
+/// or an idle screen. At most one such answer per session per period.
+pub const CAPTURE_KEEPALIVE: Duration = Duration::from_secs(1);
 
 /// Bytes of one `Xrgb8888` / `Argb8888` pixel.
 const BYTES_PER_PIXEL: i32 = 4;
@@ -240,6 +254,40 @@ struct SessionEntry {
     last: Option<u64>,
     /// Content hash of the frame handed to the backend, kept as `last` on ready.
     offered: Option<u64>,
+    /// When its last frame was ready (`None` before the first one): the keepalive clock.
+    last_ready: Option<Instant>,
+    /// True when the frame handed to the backend is a keepalive (nothing new).
+    offered_keepalive: bool,
+    /// Frames of the session answered `ready`, and how many of them were keepalives
+    /// (the debug line when the session is destroyed).
+    readies: u64,
+    /// See `readies`.
+    keepalives: u64,
+}
+
+impl SessionEntry {
+    /// A new entry of `session`, with no source yet and no frame answered.
+    fn new(session: ExtImageCopyCaptureSessionV1, paint_cursors: bool) -> SessionEntry {
+        SessionEntry {
+            session,
+            source: None,
+            paint_cursors,
+            size: (0, 0),
+            frame: None,
+            last: None,
+            offered: None,
+            last_ready: None,
+            offered_keepalive: false,
+            readies: 0,
+            keepalives: 0,
+        }
+    }
+
+    /// True when a frame of this session with nothing new on its source
+    /// may be answered now: its last ready is `CAPTURE_KEEPALIVE` old.
+    fn keepalive_due(&self) -> bool {
+        self.last_ready.is_some_and(|t| t.elapsed() >= CAPTURE_KEEPALIVE)
+    }
 }
 
 /// The two globals, the live sessions and the frames waiting for the backend.
@@ -312,7 +360,9 @@ impl State {
     /// (debug line); a frame of a stopped or destroyed session gets
     /// `failed(stopped)`, one whose buffer is gone or no longer of the
     /// session size `failed(buffer_constraints)` (logged); a frame whose
-    /// source has no new content since its session's last ready stays queued.
+    /// source has no new content since its session's last ready stays queued
+    /// until that ready is `CAPTURE_KEEPALIVE` old (then it is taken: the
+    /// keepalive).
     pub fn take_pending_image_captures(&mut self) -> Vec<PendingImageCapture> {
         self._check_image_sessions();
         if self.captures_paused() || self.image_capture.pending.is_empty() { return Vec::new(); }
@@ -344,13 +394,18 @@ impl State {
                     }
                 },
             };
-            if hash.is_some() && last == hash {
+            let idle = hash.is_some() && last == hash;
+            let Some(entry) = self.image_capture.sessions.get_mut(index) else {
+                opusdm_ipc::err_log!(LOG_TAG, "image copy: session index {index} of frame {} vanished, the frame waits", c.frame.id());
+                self.image_capture.pending.push(c);
+                continue;
+            };
+            if idle && !entry.keepalive_due() {
                 self.image_capture.pending.push(c);
                 continue;
             }
-            if let Some(entry) = self.image_capture.sessions.get_mut(index) {
-                entry.offered = hash;
-            }
+            entry.offered = hash;
+            entry.offered_keepalive = idle;
             taken.push(c);
         }
         taken
@@ -394,10 +449,16 @@ impl State {
         let secs = now.as_secs();
         c.frame.presentation_time((secs >> 32) as u32, (secs & 0xffff_ffff) as u32, now.subsec_nanos());
         c.frame.ready();
+        let mut keepalive = false;
         if let Some(entry) = self.image_capture.sessions.get_mut(index) {
             entry.last = entry.offered.take();
+            entry.last_ready = Some(Instant::now());
+            keepalive = std::mem::take(&mut entry.offered_keepalive);
+            entry.readies += 1;
+            entry.keepalives += u64::from(keepalive);
         }
-        opusdm_ipc::debug_log!(LOG_TAG, "image copy: frame {} ready ({w}x{h})", c.frame.id());
+        let kind = if keepalive { ", keepalive: nothing new" } else { "" };
+        opusdm_ipc::debug_log!(LOG_TAG, "image copy: frame {} ready ({w}x{h}{kind})", c.frame.id());
     }
 
     /// Stops every session of `output` (`stopped`, one log line each with
@@ -731,7 +792,7 @@ fn _write_buffer(buffer: &WlBuffer, size: (i32, i32), pixels: &[u8]) -> Result<(
 /// constraints, or `stopped` (logged) when the source is gone already.
 fn _new_session(state: &mut State, session: ExtImageCopyCaptureSessionV1, source: Option<CaptureSource>, paint_cursors: bool) {
     let size = source.as_ref().map(|s| state._source_size(s));
-    let entry = SessionEntry { session: session.clone(), source: None, paint_cursors, size: (0, 0), frame: None, last: None, offered: None };
+    let entry = SessionEntry::new(session.clone(), paint_cursors);
     state.image_capture.sessions.push(entry);
     let index = state.image_capture.sessions.len() - 1;
     let (source, size) = match (source, size) {
@@ -986,7 +1047,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for State {
         match request {
             Request::GetCaptureSession { session } => {
                 let session = data_init.init(session, ());
-                let entry = SessionEntry { session: session.clone(), source: None, paint_cursors: false, size: (0, 0), frame: None, last: None, offered: None };
+                let entry = SessionEntry::new(session.clone(), false);
                 state.image_capture.sessions.push(entry);
                 _stopped_at_creation(&session, "cursor sessions are not supported");
             }
@@ -1032,8 +1093,10 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
     /// table; a frame of it still queued gets `failed(stopped)` at the next
     /// servicing (or goes with its client).
     fn destroyed(state: &mut State, _client: ClientId, resource: &ExtImageCopyCaptureSessionV1, _data: &()) {
+        let counts = state.image_capture.sessions.iter().find(|e| &e.session == resource).map(|e| (e.readies, e.keepalives));
         state.image_capture.sessions.retain(|e| &e.session != resource);
-        opusdm_ipc::debug_log!(LOG_TAG, "image copy: capture {} destroyed", resource.id());
+        let (readies, keepalives) = counts.unwrap_or_default();
+        opusdm_ipc::debug_log!(LOG_TAG, "image copy: capture {} destroyed ({readies} frame(s) ready, {keepalives} of them keepalives)", resource.id());
     }
 }
 

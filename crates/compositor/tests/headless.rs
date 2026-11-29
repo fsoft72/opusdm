@@ -5747,13 +5747,15 @@ fn the_pointer_wakes_only_a_session_that_paints_cursors() {
     let mut c = image_capture_client::CaptureClient::new(&comp.socket);
     let plain = c.session("HEADLESS-1", false);
     let cursors = c.session("HEADLESS-1", true);
-    assert!(c.capture(&plain, (1920, 1080)).0.ready);
     assert!(c.capture(&cursors, (1920, 1080)).0.ready);
-    let mut plain_frame = c.frame(&plain);
-    c.send_capture(&mut plain_frame, (1920, 1080), Format::Xrgb8888);
     let mut cursor_frame = c.frame(&cursors);
     c.send_capture(&mut cursor_frame, (1920, 1080), Format::Xrgb8888);
     assert!(!c.wait_answer(&cursor_frame, NO_ANSWER_WINDOW), "answered with nothing new");
+    // The plain session's last ready comes only now, so its 1 s keepalive
+    // is not due within the watch below (Task 7b).
+    assert!(c.capture(&plain, (1920, 1080)).0.ready);
+    let mut plain_frame = c.frame(&plain);
+    c.send_capture(&mut plain_frame, (1920, 1080), Format::Xrgb8888);
     pointer_to(&comp, 700, 500);
     assert!(c.wait_answer(&cursor_frame, ANSWER_TIMEOUT), "the pointer moved: the paint_cursors frame is answered");
     assert!(c.frame_events(&cursor_frame).ready);
@@ -6185,13 +6187,14 @@ fn only_the_window_itself_answers_a_waiting_window_frame() {
     assert!(c.capture(&cast, (400, 300)).0.ready);
     let mut frame = c.frame(&cast);
     c.send_capture(&mut frame, (400, 300), Format::Xrgb8888);
-    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered with nothing new: {:?}", c.frame_events(&frame));
+    // One watch for "nothing new" and "another window, the pointer": two
+    // would pass the 1 s keepalive of the session (Task 7b).
     other.xdg().set_title("other renamed".into());
     other.wl_surface().commit();
     w.roundtrip();
     pointer_to(&comp, 100, 100);
     pointer_to(&comp, 700, 500);
-    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "another window and the pointer are not in a window capture");
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "another window and the pointer are not in a window capture: {:?}", c.frame_events(&frame));
     let _menu = w.map_popup(&shared, Rect { x: 10, y: 10, w: 1, h: 1 }, (100, 80));
     assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "a popup of the window is its new content");
     assert!(c.frame_events(&frame).ready, "{:?}", c.frame_events(&frame));
@@ -6227,4 +6230,109 @@ fn an_x11_window_is_captured_like_an_xdg_window() {
     x.conn.flush().expect("flush");
     assert!(c.wait_stopped(&cast, X11_TIMEOUT), "unmapped in X: stopped");
     assert!(c.wait_stopped(&hidden, X11_TIMEOUT), "unmapped in X: stopped");
+}
+
+// Capture keepalive (stage 5 Task 7b): a frame waiting on an idle source is
+// answered once its session's last ready is `CAPTURE_KEEPALIVE` (1 s) old,
+// so a consumer that lost the first frame still gets the picture.
+
+/// The keepalive period of the compositor (`image_capture::CAPTURE_KEEPALIVE`).
+const CAPTURE_KEEPALIVE: Duration = Duration::from_secs(1);
+
+/// By when, from the `capture` request, an idle frame must have its keepalive answer.
+const KEEPALIVE_ANSWER: Duration = Duration::from_millis(1500);
+
+/// How long the paused session is watched for a keepalive answer that must not come.
+const PAUSED_WINDOW: Duration = Duration::from_millis(2500);
+
+/// Spacing tolerated below `CAPTURE_KEEPALIVE` between two keepalive answers
+/// (the timestamps are taken in the test client, after the dispatch).
+const KEEPALIVE_SLACK: Duration = Duration::from_millis(50);
+
+/// Queues a frame of `cast` with nothing new on its idle source and checks
+/// it gets no answer in `NO_ANSWER_WINDOW`, then a keepalive `ready` by
+/// `KEEPALIVE_ANSWER` from the `capture`.
+fn assert_keepalive_answer(c: &mut image_capture_client::CaptureClient, cast: &image_capture_client::Session, size: (i32, i32)) {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut frame = c.frame(cast);
+    c.send_capture(&mut frame, size, Format::Xrgb8888);
+    let sent = Instant::now();
+    assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered at once with nothing new: {:?}", c.frame_events(&frame));
+    assert!(c.wait_answer(&frame, KEEPALIVE_ANSWER.saturating_sub(sent.elapsed())), "no keepalive answer within {KEEPALIVE_ANSWER:?}");
+    let events = c.frame_events(&frame);
+    assert!(events.ready && events.failed.is_none(), "{events:?}");
+    assert_eq!(events.damage, vec![(0, 0, size.0, size.1)], "{events:?}");
+    assert!(sent.elapsed() >= CAPTURE_KEEPALIVE - KEEPALIVE_SLACK, "the keepalive came after {:?}", sent.elapsed());
+    c.destroy_frame(frame);
+}
+
+#[test]
+fn an_idle_window_capture_gets_a_keepalive_frame_after_a_second() {
+    let comp = Compositor::start();
+    let mut w = TestClient::new(&comp);
+    let _win = map_titled(&mut w, "static");
+    w.roundtrip();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "static"));
+    assert!(c.capture(&cast, (400, 300)).0.ready, "the first frame is answered at once");
+    assert_keepalive_answer(&mut c, &cast, (400, 300));
+}
+
+#[test]
+fn an_idle_output_capture_gets_a_keepalive_frame_after_a_second() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    assert!(c.capture(&cast, (1920, 1080)).0.ready, "the first frame is answered at once");
+    assert_keepalive_answer(&mut c, &cast, (1920, 1080));
+    let cursors = c.session("HEADLESS-1", true);
+    assert!(c.capture(&cursors, (1920, 1080)).0.ready);
+    assert_keepalive_answer(&mut c, &cursors, (1920, 1080));
+}
+
+#[test]
+fn a_paused_session_sends_no_keepalive_until_the_resume() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_debug();
+    let mut w = TestClient::new(&comp);
+    let _win = map_titled(&mut w, "static");
+    w.roundtrip();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let screen = c.session("HEADLESS-1", false);
+    let window = c.toplevel_session(&foreign_id_titled(&comp, "static"));
+    assert!(c.capture(&screen, (1920, 1080)).0.ready);
+    assert!(c.capture(&window, (400, 300)).0.ready);
+    session(&comp, false);
+    let mut screen_frame = c.frame(&screen);
+    c.send_capture(&mut screen_frame, (1920, 1080), Format::Xrgb8888);
+    let mut window_frame = c.frame(&window);
+    c.send_capture(&mut window_frame, (400, 300), Format::Xrgb8888);
+    let watched = c.wait_until(PAUSED_WINDOW, |app| {
+        [&screen_frame.frame, &window_frame.frame].iter().any(|f| app.frames.get(&wayland_client::Proxy::id(*f)).is_some_and(|e| e.ready || e.failed.is_some()))
+    });
+    assert!(!watched, "a keepalive while paused: {:?} {:?}", c.frame_events(&screen_frame), c.frame_events(&window_frame));
+    session(&comp, true);
+    assert!(c.wait_answer(&screen_frame, ANSWER_TIMEOUT), "no screen answer after the resume");
+    assert!(c.wait_answer(&window_frame, ANSWER_TIMEOUT), "no window answer after the resume");
+    assert!(c.frame_events(&screen_frame).ready, "{:?}", c.frame_events(&screen_frame));
+    assert!(c.frame_events(&window_frame).ready, "{:?}", c.frame_events(&window_frame));
+}
+
+#[test]
+fn keepalive_answers_of_an_idle_source_are_a_second_apart() {
+    let comp = Compositor::start();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let start = Instant::now();
+    let mut readies = Vec::new();
+    for _ in 0..3 {
+        assert!(c.capture(&cast, (1920, 1080)).0.ready);
+        readies.push(start.elapsed());
+    }
+    let total = start.elapsed();
+    assert!(total >= 2 * CAPTURE_KEEPALIVE - KEEPALIVE_SLACK, "three captures on an idle source took {total:?}: {readies:?}");
+    for pair in readies.windows(2) {
+        let gap = pair[1].saturating_sub(pair[0]);
+        assert!(gap >= CAPTURE_KEEPALIVE - KEEPALIVE_SLACK, "keepalive answers {gap:?} apart: {readies:?}");
+    }
 }
