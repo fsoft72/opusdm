@@ -1,13 +1,16 @@
 //! X11 only: the locker's keyboard and pointer grabs and the placement of its
 //! override-redirect windows.
 //!
-//! The grabs are made on GTK's own Xlib connection (`XGrabKeyboard` /
-//! `XGrabPointer` on the root, `owner_events` on, resolved from `libX11.so.6`
-//! with `dlopen`): an X grab sends every event to the grabbing *client*, so a
-//! grab made on a second connection would take the keys away from the GTK
-//! windows too. Placement, stacking, focus and the pointer query go through a
-//! separate x11rb connection: those requests may come from any client and
-//! their errors come back as values, never through Xlib's error handler.
+//! The grabs and the override-redirect flag are set on GTK's own Xlib
+//! connection (`XGrabKeyboard` / `XGrabPointer` on the root, `owner_events`
+//! on, `XChangeWindowAttributes`; resolved from `libX11.so.6` with `dlopen`):
+//! an X grab sends every event to the grabbing *client*, so a grab made on a
+//! second connection would take the keys away from the GTK windows too, and
+//! the override-redirect flag must reach the server before GTK's own map
+//! request on that connection. Placement, stacking, focus, the pointer query,
+//! the black backstop window and the root events go through a separate x11rb
+//! connection: those requests may come from any client and their errors come
+//! back as values, never through Xlib's error handler.
 
 use crate::LOG_TAG;
 use crate::ui::MonitorRect;
@@ -17,8 +20,10 @@ use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, InputFocus, StackMode,
+    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, InputFocus, PropMode,
+    StackMode, WindowClass,
 };
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 /// Time between two grab attempts.
@@ -84,6 +89,7 @@ const POINTER_MOTION_MASK: c_uint = 1 << 6;
 const X_TRUE: c_int = 1;
 const X_NONE: c_ulong = 0;
 const CURRENT_TIME: c_ulong = 0;
+const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
 /// The Xlib shared library (already loaded by GTK's X11 backend).
 const LIBX11: &str = "libX11.so.6";
 
@@ -91,6 +97,28 @@ type GrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c
 type GrabPointerFn =
     unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_uint, c_int, c_int, c_ulong, c_ulong, c_ulong) -> c_int;
 type FlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ChangeAttributesFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, *mut XSetWindowAttributes) -> c_int;
+
+/// Xlib `XSetWindowAttributes` (X11/Xlib.h); only `override_redirect` is used.
+#[repr(C)]
+#[derive(Default)]
+struct XSetWindowAttributes {
+    background_pixmap: c_ulong,
+    background_pixel: c_ulong,
+    border_pixmap: c_ulong,
+    border_pixel: c_ulong,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    event_mask: std::ffi::c_long,
+    do_not_propagate_mask: std::ffi::c_long,
+    override_redirect: c_int,
+    colormap: c_ulong,
+    cursor: c_ulong,
+}
 
 /// Holds (or tries to hold) the keyboard and pointer grabs on the root
 /// window of GTK's X connection. The grabs end when the process exits (the
@@ -101,6 +129,7 @@ pub struct Grabber {
     grab_keyboard: GrabKeyboardFn,
     grab_pointer: GrabPointerFn,
     flush: FlushFn,
+    change_attributes: ChangeAttributesFn,
     keyboard: bool,
     pointer: bool,
     /// Declared last: the function pointers above point into it.
@@ -127,11 +156,34 @@ impl Grabber {
                 grab_keyboard: _symbol(&lib, b"XGrabKeyboard\0")?,
                 grab_pointer: _symbol(&lib, b"XGrabPointer\0")?,
                 flush: _symbol(&lib, b"XFlush\0")?,
+                change_attributes: _symbol(&lib, b"XChangeWindowAttributes\0")?,
                 keyboard: false,
                 pointer: false,
                 _lib: lib,
             })
         }
+    }
+
+    /// Make window `xid` override-redirect (the window manager leaves it
+    /// alone), on GTK's connection: GTK's later map request on the same
+    /// connection reaches the server after it.
+    pub fn set_override_redirect(&self, xid: u32) {
+        let mut attrs = XSetWindowAttributes { override_redirect: X_TRUE, ..Default::default() };
+        // SAFETY: GTK's live Display*, on its thread; `attrs` lives across the
+        // call and only the override_redirect field is read (the mask).
+        unsafe {
+            (self.change_attributes)(self.display, c_ulong::from(xid), CW_OVERRIDE_REDIRECT, &mut attrs);
+            (self.flush)(self.display);
+        }
+    }
+
+    /// Grab both again (a grab request from the client that holds it is a
+    /// cheap no-op that answers GrabSuccess). `Err` when a grab is no longer
+    /// ours: GTK released it, or another client took it.
+    pub fn regrab(&mut self) -> Result<(), String> {
+        self.keyboard = false;
+        self.pointer = false;
+        self.try_grab()
     }
 
     /// Grab what is not held yet. `Ok` when both grabs are held, else the
@@ -210,14 +262,111 @@ unsafe fn _symbol<T: Copy>(lib: &Library, name: &[u8]) -> Result<T, String> {
 pub struct Placer {
     conn: RustConnection,
     root: u32,
+    black: u32,
+    size: (i32, i32),
+    backstop: Option<u32>,
+}
+
+/// An event of the root window the locker reacts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootEvent {
+    /// The root (the X screen) has a new size.
+    RootSize(i32, i32),
+    /// Window `.0` was mapped, moved, resized or restacked.
+    Stacking(u32),
+}
+
+/// A window side for an X request (at least 1).
+fn _dim(v: i32) -> u16 {
+    u16::try_from(v.max(1)).unwrap_or(u16::MAX)
 }
 
 impl Placer {
     /// Connect to `$DISPLAY`.
+    /// Connect to `$DISPLAY` and select the root's structure and
+    /// substructure events (root size changes, windows mapped or restacked).
     pub fn connect() -> Result<Placer, String> {
         let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("cannot connect to the X server: {e}"))?;
-        let root = conn.setup().roots.get(screen_num).map(|s| s.root).ok_or("the X server has no such screen")?;
-        Ok(Placer { conn, root })
+        let screen = conn.setup().roots.get(screen_num).ok_or("the X server has no such screen")?;
+        let (root, black) = (screen.root, screen.black_pixel);
+        let size = (i32::from(screen.width_in_pixels), i32::from(screen.height_in_pixels));
+        let mask = EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY;
+        let aux = ChangeWindowAttributesAux::new().event_mask(mask);
+        conn.change_window_attributes(root, &aux).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
+        Ok(Placer { conn, root, black, size, backstop: None })
+    }
+
+    /// The fd of the connection, for a main loop watch.
+    pub fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.conn.stream().as_raw_fd()
+    }
+
+    /// The next queued X event, without blocking. A broken connection is
+    /// logged and reads as no event.
+    pub fn poll_event(&self) -> Option<RootEvent> {
+        loop {
+            let event = match self.conn.poll_for_event() {
+                Ok(e) => e?,
+                Err(e) => {
+                    err_log!(LOG_TAG, "X connection of the locker placement failed: {e}");
+                    return None;
+                }
+            };
+            match event {
+                Event::ConfigureNotify(e) if e.window == self.root => {
+                    return Some(RootEvent::RootSize(i32::from(e.width), i32::from(e.height)));
+                }
+                Event::ConfigureNotify(e) => return Some(RootEvent::Stacking(e.window)),
+                Event::MapNotify(e) => return Some(RootEvent::Stacking(e.window)),
+                _ => continue,
+            }
+        }
+    }
+
+    /// Create and map the backstop: a black override-redirect window over the
+    /// whole root, so no part of the screen shows the desktop even when GDK
+    /// misses a monitor or between a monitor change and the rebuild. Owned by
+    /// this connection: it goes with the process.
+    pub fn create_backstop(&mut self) -> Result<u32, String> {
+        let wid = self.conn.generate_id().map_err(|e| e.to_string())?;
+        let (w, h) = self.size;
+        let aux = CreateWindowAux::new().override_redirect(1).background_pixel(self.black);
+        self.conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                wid,
+                self.root,
+                0,
+                0,
+                _dim(w),
+                _dim(h),
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &aux,
+            )
+            .map_err(|e| e.to_string())?
+            .check()
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = self.set_opaque(wid) {
+            err_log!(LOG_TAG, "cannot mark the backstop opaque: {e}; a compositor may show the desktop through it");
+        }
+        self.conn.map_window(wid).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())?;
+        self.backstop = Some(wid);
+        Ok(wid)
+    }
+
+    /// The backstop window, when it exists.
+    pub fn backstop(&self) -> Option<u32> {
+        self.backstop
+    }
+
+    /// The root changed size: the backstop follows.
+    pub fn set_root_size(&mut self, size: (i32, i32)) -> Result<(), String> {
+        self.size = size;
+        let Some(wid) = self.backstop else { return Ok(()) };
+        self.place(wid, (0, 0, size.0, size.1))
     }
 
     /// The pointer position in root coordinates, `None` when the query fails
@@ -233,14 +382,6 @@ impl Placer {
         }
     }
 
-    /// Make window `xid` override-redirect (the window manager leaves it
-    /// alone). Must run before the window is mapped; waits until the server
-    /// has handled it, so GTK's map request on its own connection comes after.
-    pub fn set_override_redirect(&self, xid: u32) -> Result<(), String> {
-        let aux = ChangeWindowAttributesAux::new().override_redirect(1);
-        self.conn.change_window_attributes(xid, &aux).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())
-    }
-
     /// Put window `xid` on `rect` and above every other window.
     pub fn place(&self, xid: u32, rect: MonitorRect) -> Result<(), String> {
         let (x, y, w, h) = rect;
@@ -250,6 +391,41 @@ impl Placer {
             .width(u32::try_from(w).unwrap_or(1).max(1))
             .height(u32::try_from(h).unwrap_or(1).max(1))
             .stack_mode(StackMode::ABOVE);
+        self.conn.configure_window(xid, &aux).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())
+    }
+
+    /// Whether the topmost children of the root are exactly the windows of
+    /// `ours` (in any order): nothing else is above the locker.
+    pub fn ours_on_top(&self, ours: &[u32]) -> Result<bool, String> {
+        let tree = self.conn.query_tree(self.root).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        let n = ours.len().min(tree.children.len());
+        let top = &tree.children[tree.children.len() - n..];
+        Ok(top.iter().all(|w| ours.contains(w)))
+    }
+
+    /// Mark window `xid` fully opaque (`_NET_WM_WINDOW_OPACITY` = max): a
+    /// compositor such as picom would otherwise draw an unfocused locker
+    /// window, or the backstop, with its inactive opacity (the desktop shows
+    /// through).
+    pub fn set_opaque(&self, xid: u32) -> Result<(), String> {
+        use x11rb::wrapper::ConnectionExt as _;
+        let atom = self
+            .conn
+            .intern_atom(false, b"_NET_WM_WINDOW_OPACITY")
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?
+            .atom;
+        self.conn
+            .change_property32(PropMode::REPLACE, xid, atom, AtomEnum::CARDINAL, &[u32::MAX])
+            .map_err(|e| e.to_string())?
+            .check()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Raise window `xid` above every other window.
+    pub fn raise(&self, xid: u32) -> Result<(), String> {
+        let aux = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
         self.conn.configure_window(xid, &aux).map_err(|e| e.to_string())?.check().map_err(|e| e.to_string())
     }
 

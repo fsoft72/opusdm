@@ -21,12 +21,12 @@ pub type MonitorRect = (i32, i32, i32, i32);
 /// CSS of the locker, on top of the OpusDM theme.
 pub const LOCK_CSS: &str = "
 window.opusdm-lock { background-color: #000000; }
-.lock-shade { background-color: rgba(0, 0, 0, 0.6); }
+.lock-shade { background-color: rgba(0, 0, 0, 0.7); }
 .lock-column, .lock-column box { background: none; }
 .lock-column spinner { color: #ffffff; }
-.lock-time { font-size: 96px; font-weight: 300; color: #ffffff; }
-.lock-date { font-size: 24px; color: #e0e0e0; }
-.lock-name { font-size: 20px; font-weight: bold; color: #ffffff; margin-top: 32px; }
+.lock-time { font-size: 96px; font-weight: 300; color: #ffffff; text-shadow: 0 2px 8px rgba(0, 0, 0, 0.9); }
+.lock-date { font-size: 24px; color: #e0e0e0; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9); }
+.lock-name { font-size: 20px; font-weight: bold; color: #ffffff; margin-top: 32px; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9); }
 .lock-status { font-size: 15px; color: #ffd27f; min-height: 22px; }
 .lock-prompt entry, .lock-prompt { min-width: 320px; }
 ";
@@ -116,9 +116,11 @@ pub struct View {
     windows: RefCell<Vec<LockWindow>>,
     prompt: RefCell<Option<Prompt>>,
     shown: RefCell<Shown>,
-    /// Bumped on every rebuild, so a paint of a destroyed window set is
-    /// ignored.
+    /// Bumped on every rebuild; only written to the debug log with each
+    /// first-frame trace (every rebuild counts its own windows).
     generation: Cell<u64>,
+    /// The clock could not be read or formatted once (logged once).
+    clock_error_logged: Cell<bool>,
 }
 
 impl View {
@@ -146,6 +148,7 @@ impl View {
             prompt: RefCell::new(None),
             shown: RefCell::new(Shown { input_enabled: true, ..Shown::default() }),
             generation: Cell::new(0),
+            clock_error_logged: Cell::new(false),
         }
     }
 
@@ -258,15 +261,33 @@ impl View {
         entry.set_placeholder_text(Some("Password"));
         let on_submit = self.hooks.on_submit.clone();
         entry.connect_activate(move |_| on_submit());
-        // Escape clears what was typed.
+        // Escape clears what was typed. The context menu (Menu, Shift+F10)
+        // and the emoji chooser (Ctrl+. / Ctrl+;) are refused before the
+        // entry sees them: their popovers would make GTK release the X grabs.
         let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let clear = entry.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key != gtk::gdk::Key::Escape { return glib::Propagation::Proceed; }
-            clear.set_text("");
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if key == gtk::gdk::Key::Escape {
+                clear.set_text("");
+                return glib::Propagation::Stop;
+            }
+            if !_opens_a_popup(key, mods) { return glib::Propagation::Proceed; }
+            debug_log!(LOG_TAG, "key {key:?} refused: it would open a popup");
             glib::Propagation::Stop
         });
         window.add_controller(keys);
+        // A secondary click would open the entry's context menu: claimed
+        // first, in the capture phase.
+        let clicks = gtk::GestureClick::new();
+        clicks.set_button(0);
+        clicks.set_propagation_phase(gtk::PropagationPhase::Capture);
+        clicks.connect_pressed(|g, _, _, _| {
+            if g.current_button() == gtk::gdk::BUTTON_PRIMARY { return; }
+            debug_log!(LOG_TAG, "button {} refused: it would open a popup", g.current_button());
+            g.set_state(gtk::EventSequenceState::Claimed);
+        });
+        window.add_controller(clicks);
         let status = gtk::Label::new(None);
         status.add_css_class("lock-status");
         status.set_wrap(true);
@@ -298,12 +319,18 @@ impl View {
 
     /// Update every clock to now.
     pub fn tick_clock(&self) {
-        let Ok(now) = glib::DateTime::now_local() else {
-            err_log!(LOG_TAG, "cannot read the local time; the clock is not updated");
-            return;
+        let texts = glib::DateTime::now_local()
+            .map_err(|e| e.to_string())
+            .and_then(|now| Ok((now.format(TIME_FORMAT).map_err(|e| e.to_string())?, now.format(DATE_FORMAT).map_err(|e| e.to_string())?)));
+        let (time, date) = match texts {
+            Ok((t, d)) => (t.to_string(), d.split_whitespace().collect::<Vec<_>>().join(" ")),
+            Err(e) => {
+                if !self.clock_error_logged.replace(true) {
+                    err_log!(LOG_TAG, "cannot read or format the local time ({e}); the clock is left as it is (logged once)");
+                }
+                return;
+            }
         };
-        let time = now.format(TIME_FORMAT).map(|s| s.to_string()).unwrap_or_default();
-        let date = now.format(DATE_FORMAT).map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         for w in self.windows.borrow().iter() {
             w.time.set_text(&time);
             w.date.set_text(&date);
@@ -381,6 +408,17 @@ impl View {
     }
 }
 
+/// Whether `key` with `mods` opens a popup of a GTK text entry: the context
+/// menu (Menu, Shift+F10) or the emoji chooser (Ctrl+period, Ctrl+semicolon).
+fn _opens_a_popup(key: gtk::gdk::Key, mods: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::{Key, ModifierType};
+    let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+    let shift = mods.contains(ModifierType::SHIFT_MASK);
+    key == Key::Menu
+        || (shift && key == Key::F10)
+        || (ctrl && matches!(key, Key::period | Key::semicolon | Key::KP_Decimal))
+}
+
 /// The label with the user's name.
 fn _name_label(name: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(name));
@@ -418,6 +456,18 @@ mod tests {
         assert_eq!(password_monitor(&rects, Some((3000, 1500))), 0, "in no monitor: the first");
         assert_eq!(password_monitor(&rects, None), 0, "no pointer (Wayland): the first");
         assert_eq!(password_monitor(&[], Some((5, 5))), 0);
+    }
+
+    #[test]
+    fn popup_keys_are_recognised() {
+        use gtk::gdk::{Key, ModifierType as M};
+        assert!(_opens_a_popup(Key::Menu, M::empty()));
+        assert!(_opens_a_popup(Key::F10, M::SHIFT_MASK));
+        assert!(!_opens_a_popup(Key::F10, M::empty()));
+        assert!(_opens_a_popup(Key::period, M::CONTROL_MASK));
+        assert!(_opens_a_popup(Key::semicolon, M::CONTROL_MASK));
+        assert!(!_opens_a_popup(Key::period, M::empty()), "a plain dot is typed");
+        assert!(!_opens_a_popup(Key::a, M::CONTROL_MASK));
     }
 
     #[test]

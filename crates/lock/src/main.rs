@@ -35,6 +35,10 @@ const X11_RESTACK_EVERY: Duration = Duration::from_secs(1);
 const FOCUS_ERROR_AFTER: u32 = 3;
 /// After that, an error line every this many failed attempts.
 const FOCUS_ERROR_EVERY: u32 = 60;
+/// Shortest gap between two restacks caused by root events.
+const RESTACK_MIN_GAP: Duration = Duration::from_millis(50);
+/// A "keeps going above" line every this many event-driven restacks.
+const RAISE_WAR_LOG_EVERY: u32 = 100;
 /// After a map, the X11 placement is repeated at these delays (ms).
 const X11_PLACE_DELAYS_MS: [u64; 4] = [0, 50, 250, 1000];
 /// How long the sandbox-only fake authenticator takes to answer.
@@ -241,8 +245,14 @@ fn write_pid_file() -> Option<PathBuf> {
         err_log!(LOG_TAG, "XDG_RUNTIME_DIR is not set: no pid file, a new hub cannot adopt this locker");
         return None;
     };
-    if let Err(e) = std::fs::write(&path, format!("{}\n", std::process::id())) {
+    // Written to a temp file and renamed: a reader never sees a half file.
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", opusdm_lock::proto::PID_FILE_NAME, std::process::id()));
+    let written = std::fs::write(&tmp, format!("{}\n", std::process::id())).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
         err_log!(LOG_TAG, "cannot write the pid file {}: {e}", path.display());
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            debug_log!(LOG_TAG, "no temp pid file {} to remove: {e}", tmp.display());
+        }
         return None;
     }
     Some(path)
@@ -253,8 +263,9 @@ struct X11Parts {
     /// `Err` with the reason when the Xlib grab functions could not be
     /// loaded: the lock then never counts as shown (logged on every retry).
     grabber: RefCell<Result<x11grab::Grabber, String>>,
-    /// `None` when the x11rb connection failed (logged): no placement.
-    placer: Option<x11grab::Placer>,
+    /// `None` when the x11rb connection failed (logged): no placement, no
+    /// backstop.
+    placer: Option<RefCell<x11grab::Placer>>,
     policy: RefCell<x11grab::GrabPolicy>,
 }
 
@@ -276,6 +287,11 @@ struct Controller {
     grabbed: Cell<bool>,
     /// Consecutive failed attempts to focus the X11 password window.
     focus_failures: Cell<u32>,
+    /// X11 event-driven restacks: when the last one ran, how many so far,
+    /// and whether a deferred one is queued.
+    last_event_restack: Cell<std::time::Instant>,
+    event_restacks: Cell<u32>,
+    restack_pending: Cell<bool>,
     shown_sent: Cell<bool>,
     unlocking: Cell<bool>,
     pid_file: Option<PathBuf>,
@@ -423,9 +439,107 @@ impl Controller {
         glib::timeout_add_local_once(wait, move || ctrl.grab_step());
     }
 
-    /// X11: place, raise and (password window) focus every locker window.
-    fn restack(&self) {
-        let Some(placer) = self.x11.as_ref().and_then(|x| x.placer.as_ref()) else { return };
+    /// X11: re-take the grabs once held (GTK on the same connection could
+    /// have dropped them); a grab that is gone is logged and the retry loop
+    /// starts again.
+    fn check_grabs(self: &Rc<Self>) {
+        if !self.grabbed.get() { return; }
+        let Some(x) = &self.x11 else { return };
+        let outcome = match &mut *x.grabber.borrow_mut() {
+            Ok(g) => g.regrab(),
+            Err(e) => Err(format!("no grab possible: {e}")),
+        };
+        let Err(reason) = outcome else { return };
+        err_log!(LOG_TAG, "ERROR: grabs lost ({reason}); retrying until they are held again");
+        self.grabbed.set(false);
+        *x.policy.borrow_mut() = x11grab::GrabPolicy::new();
+        self.grab_step();
+    }
+
+    /// X11: handle the queued root events: a new root size resizes the
+    /// backstop; a foreign window mapped or restacked puts the locker back on
+    /// top at once. Our own windows' events are ignored (no restack loop).
+    fn pump_x_events(self: &Rc<Self>) {
+        let Some(cell) = self.x11.as_ref().and_then(|x| x.placer.as_ref()) else { return };
+        // A few rounds: a restack may queue events of a window raised meanwhile.
+        for _ in 0..3 {
+            let ours: Vec<u32> = self.view.x11_windows().iter().map(|w| w.0).chain(cell.borrow().backstop()).collect();
+            let mut restack = false;
+            let mut root_size = None;
+            while let Some(event) = cell.borrow().poll_event() {
+                match event {
+                    x11grab::RootEvent::RootSize(w, h) => root_size = Some((w, h)),
+                    x11grab::RootEvent::Stacking(win) if !ours.contains(&win) => {
+                        debug_log!(LOG_TAG, "window {win:#x} was mapped or restacked");
+                        restack = true;
+                    }
+                    x11grab::RootEvent::Stacking(_) => {}
+                }
+            }
+            if let Some((w, h)) = root_size {
+                err_log!(LOG_TAG, "the X screen is now {w}x{h}: resizing the backstop");
+                if let Err(e) = cell.borrow_mut().set_root_size((w, h)) {
+                    err_log!(LOG_TAG, "cannot resize the backstop: {e}");
+                }
+                restack = true;
+            }
+            if !restack { return; }
+            // Restacking only when something really is above the locker: a
+            // window manager that reorders its own windows below us must not
+            // start a raise loop.
+            match cell.borrow().ours_on_top(&ours) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => err_log!(LOG_TAG, "cannot read the window stack ({e}): restacking anyway"),
+            }
+            if !self._restack_allowed_now() { return; }
+            debug_log!(LOG_TAG, "a window is above the locker: restacking");
+            self.restack();
+        }
+    }
+
+    /// Rate limit of the event-driven restack: at once when the last one is
+    /// `RESTACK_MIN_GAP` old, else one deferred restack. A window that keeps
+    /// raising itself is logged (once per `RAISE_WAR_LOG_EVERY` restacks).
+    fn _restack_allowed_now(self: &Rc<Self>) -> bool {
+        let now = std::time::Instant::now();
+        let since = now.duration_since(self.last_event_restack.get());
+        if since >= RESTACK_MIN_GAP {
+            self.last_event_restack.set(now);
+            let n = self.event_restacks.get().saturating_add(1);
+            self.event_restacks.set(n);
+            if n.is_multiple_of(RAISE_WAR_LOG_EVERY) {
+                err_log!(LOG_TAG, "another window keeps going above the locker ({n} restacks so far)");
+            }
+            return true;
+        }
+        if self.restack_pending.replace(true) { return false; }
+        let c = self.clone();
+        glib::timeout_add_local_once(RESTACK_MIN_GAP - since, move || {
+            c.restack_pending.set(false);
+            c.last_event_restack.set(std::time::Instant::now());
+            c.restack();
+        });
+        false
+    }
+
+    /// X11: put the backstop and then every locker window on top, focus the
+    /// password window and re-take the grabs.
+    fn restack(self: &Rc<Self>) {
+        self._place_windows();
+        self.check_grabs();
+    }
+
+    /// X11: raise the backstop, then place and raise every locker window
+    /// above it, and focus the password window.
+    fn _place_windows(&self) {
+        let Some(cell) = self.x11.as_ref().and_then(|x| x.placer.as_ref()) else { return };
+        let placer = cell.borrow();
+        if let Some(backstop) = placer.backstop() {
+            if let Err(e) = placer.raise(backstop) {
+                err_log!(LOG_TAG, "cannot raise the backstop {backstop:#x}: {e}");
+            }
+        }
         for (xid, rect, with_prompt) in self.view.x11_windows() {
             if let Err(e) = placer.place(xid, rect) {
                 err_log!(LOG_TAG, "cannot place locker window {xid:#x}: {e}");
@@ -450,7 +564,7 @@ impl Controller {
 
     /// Open the windows again for the current monitors.
     fn rebuild(&self, display: &gtk::gdk::Display) {
-        let pointer = self.x11.as_ref().and_then(|x| x.placer.as_ref()).and_then(|p| p.pointer());
+        let pointer = self.x11.as_ref().and_then(|x| x.placer.as_ref()).and_then(|p| p.borrow().pointer());
         self.view.rebuild(display, pointer);
     }
 }
@@ -482,9 +596,16 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
             if let Err(e) = &grabber {
                 err_log!(LOG_TAG, "ERROR: cannot set up the X11 grabs: {e}; the lock will never be complete");
             }
-            let placer = x11grab::Placer::connect()
+            let mut placer = x11grab::Placer::connect()
                 .map_err(|e| err_log!(LOG_TAG, "ERROR: {e}; the locker windows are left to the window manager"))
                 .ok();
+            // The backstop goes up first, before any locker window.
+            if let Some(p) = placer.as_mut() {
+                if let Err(e) = p.create_backstop() {
+                    err_log!(LOG_TAG, "ERROR: cannot create the black backstop window: {e}");
+                }
+            }
+            let placer = placer.map(RefCell::new);
             Some(X11Parts { grabber: RefCell::new(grabber), placer, policy: RefCell::new(x11grab::GrabPolicy::new()) })
         }
         None => None,
@@ -538,13 +659,18 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
             let w = with_ctrl.clone();
             Rc::new(move |win: &gtk::Window| {
                 w(&|c| {
-                    let Some(placer) = c.x11.as_ref().and_then(|x| x.placer.as_ref()) else { return };
+                    let Some(x) = &c.x11 else { return };
                     let Some(xid) = opusdm_ui::x11_window_id(win) else {
                         err_log!(LOG_TAG, "a realized locker window has no X11 id; the window manager may stack it");
                         return;
                     };
-                    if let Err(e) = placer.set_override_redirect(xid) {
-                        err_log!(LOG_TAG, "cannot make locker window {xid:#x} override-redirect: {e}");
+                    match &*x.grabber.borrow() {
+                        Ok(g) => g.set_override_redirect(xid),
+                        Err(e) => err_log!(LOG_TAG, "cannot make locker window {xid:#x} override-redirect: {e}"),
+                    }
+                    let Some(placer) = &x.placer else { return };
+                    if let Err(e) = placer.borrow().set_opaque(xid) {
+                        err_log!(LOG_TAG, "cannot mark locker window {xid:#x} opaque: {e}");
                     }
                 })
             })
@@ -583,6 +709,9 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
         painted: Cell::new(false),
         grabbed: Cell::new(false),
         focus_failures: Cell::new(0),
+        last_event_restack: Cell::new(std::time::Instant::now()),
+        event_restacks: Cell::new(0),
+        restack_pending: Cell::new(false),
         shown_sent: Cell::new(false),
         unlocking: Cell::new(false),
         pid_file: write_pid_file(),
@@ -637,12 +766,27 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
             });
         });
     }
-    // X11: grabs and periodic restacking.
+    // X11: grabs, root events (restack at once when another window maps or
+    // moves, backstop follows the root size) and a periodic restack that
+    // also re-takes the grabs.
     if ctrl.x11.is_some() {
         ctrl.grab_step();
+        let fd = ctrl.x11.as_ref().and_then(|x| x.placer.as_ref()).map(|p| p.borrow().fd());
+        if let Some(fd) = fd {
+            let c = ctrl.clone();
+            glib::source::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, cond| {
+                if cond.intersects(glib::IOCondition::HUP | glib::IOCondition::ERR) {
+                    err_log!(LOG_TAG, "the placement X connection closed: no more root events (the 1 s restack goes on)");
+                    return glib::ControlFlow::Break;
+                }
+                c.pump_x_events();
+                glib::ControlFlow::Continue
+            });
+        }
         let c = ctrl.clone();
         glib::timeout_add_local(X11_RESTACK_EVERY, move || {
             c.restack();
+            c.pump_x_events();
             glib::ControlFlow::Continue
         });
     }
