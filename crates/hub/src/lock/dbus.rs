@@ -287,8 +287,9 @@ pub enum SaverStatus {
 /// The served screen saver (see the module doc).
 pub struct ScreenSaver {
     shared: Arc<Shared>,
-    /// The connection, once the service thread has it.
-    conn: Arc<OnceLock<zbus::blocking::Connection>>,
+    /// The `ActiveChanged` values for the signal thread, in order (`None`
+    /// when that thread could not start, logged).
+    active_tx: Option<mpsc::Sender<bool>>,
     status: Arc<Mutex<SaverStatus>>,
     #[cfg(test)]
     errors: Errors,
@@ -340,27 +341,27 @@ impl ScreenSaver {
             errors.error(format!("lock: {e}; D-Bus ScreenSaver inhibitors do not hold the dim and the lock"));
             set_status(&status, SaverStatus::Failed);
         }
+        let active_tx = start_active_signals(conn);
         ScreenSaver {
             shared,
-            conn,
+            active_tx,
             status,
             #[cfg(test)]
             errors,
         }
     }
 
-    /// The screen is locked (`true`) or not: `GetActive` and the
-    /// `ActiveChanged` signal on both paths (once serving).
+    /// The screen is locked (`true`) or not: `GetActive` at once, and the
+    /// `ActiveChanged` signal on both paths (once serving) from the signal
+    /// thread, so the caller (the hub owner loop) never waits on the bus.
     pub fn set_active(&self, active: bool) {
         if self.shared.active.swap(active, Ordering::Relaxed) == active { return; }
-        let Some(conn) = self.conn.get() else {
-            opusdm_ipc::debug_log!(LOG_TAG, "lock: ScreenSaver not serving, ActiveChanged({active}) not sent");
+        let Some(tx) = &self.active_tx else {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: no ScreenSaver signal thread, ActiveChanged({active}) not sent");
             return;
         };
-        for path in SCREENSAVER_PATHS {
-            if let Err(e) = conn.emit_signal(None::<&str>, path, SCREENSAVER_NAME, "ActiveChanged", &(active,)) {
-                opusdm_ipc::err_log!(LOG_TAG, "lock: cannot send ScreenSaver.ActiveChanged({active}) at {path}: {e}");
-            }
+        if tx.send(active).is_err() {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: the ScreenSaver signal thread is gone, ActiveChanged({active}) not sent");
         }
     }
 
@@ -372,6 +373,36 @@ impl ScreenSaver {
     /// The status now.
     pub fn status(&self) -> SaverStatus {
         self.status.lock().map(|s| *s).unwrap_or(SaverStatus::Failed)
+    }
+}
+
+/// Start the thread that sends `ActiveChanged` on both paths for every
+/// value it gets, in order, on the served connection in `conn` (not sent,
+/// debug line, while not serving). It owns its receiver and a handle on the
+/// connection cell; it ends when the [`ScreenSaver`] (its sender) is
+/// dropped. `None` (logged) when it cannot start.
+fn start_active_signals(conn: Arc<OnceLock<zbus::blocking::Connection>>) -> Option<mpsc::Sender<bool>> {
+    let (tx, rx) = mpsc::channel::<bool>();
+    let spawned = spawn_named("opusdm-lock-screensaver-signal", move || {
+        for active in rx {
+            let Some(conn) = conn.get() else {
+                opusdm_ipc::debug_log!(LOG_TAG, "lock: ScreenSaver not serving, ActiveChanged({active}) not sent");
+                continue;
+            };
+            for path in SCREENSAVER_PATHS {
+                if let Err(e) = conn.emit_signal(None::<&str>, path, SCREENSAVER_NAME, "ActiveChanged", &(active,)) {
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: cannot send ScreenSaver.ActiveChanged({active}) at {path}: {e}");
+                }
+            }
+        }
+        opusdm_ipc::debug_log!(LOG_TAG, "lock: the ScreenSaver signal thread stopped (the service handle was dropped)");
+    });
+    match spawned {
+        Ok(()) => Some(tx),
+        Err(e) => {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: {e}; ScreenSaver.ActiveChanged is never sent (GetActive still answers)");
+            None
+        }
     }
 }
 
@@ -694,12 +725,17 @@ impl LogindWorker {
 
     /// `PrepareForSleep(true)`: the controller locks; the inhibitor goes
     /// when it says the lock is safe, or after the safe wait.
+    /// In the degraded case (no inhibitor held) the controller is told
+    /// first, so a slow logind answer to the late `Inhibit` never delays
+    /// the lock.
     fn before_sleep(&mut self) {
         self.sleeping = true;
         self.suspend += 1;
         let n = self.suspend;
-        if self.want && self.fd.is_none() {
-            opusdm_ipc::err_log!(LOG_TAG, "lock: logind is about to suspend and no sleep inhibitor is held: taking one now");
+        let degraded = self.want && self.fd.is_none();
+        if degraded {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: logind is about to suspend and no sleep inhibitor is held: locking first, then taking one");
+            (self.sink)(LockEvent::Suspend);
             self.take();
         }
         if self.want && self.fd.is_none() {
@@ -720,7 +756,7 @@ impl LogindWorker {
                 self.drop_fd("no safe-wait timer");
             }
         }
-        (self.sink)(LockEvent::Suspend);
+        if !degraded { (self.sink)(LockEvent::Suspend); }
     }
 
     /// `PrepareForSleep(false)`: the machine is back: the inhibitor again.
@@ -857,6 +893,8 @@ mod tests {
         taken: Arc<Mutex<Vec<(String, String, std::io::PipeReader)>>>,
         /// Refuse `Inhibit` while set.
         refuse: Arc<AtomicBool>,
+        /// `Inhibit` answers after this many ms (a slow logind).
+        delay_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -864,6 +902,7 @@ mod tests {
         /// `Inhibit(what, who, why, mode)`.
         fn inhibit(&self, what: String, _who: String, _why: String, mode: String) -> zbus::fdo::Result<OwnedFd> {
             if self.refuse.load(Ordering::Relaxed) { return Err(zbus::fdo::Error::AccessDenied("refused by the test".into())); }
+            std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::Relaxed)));
             let (reader, writer) = std::io::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
             self.taken.lock().unwrap().push((what, mode, reader));
             Ok(std::os::fd::OwnedFd::from(writer).into())
@@ -890,6 +929,7 @@ mod tests {
         conn: zbus::blocking::Connection,
         taken: Arc<Mutex<Vec<(String, String, std::io::PipeReader)>>>,
         refuse: Arc<AtomicBool>,
+        delay_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl FakeLogind {
@@ -897,15 +937,16 @@ mod tests {
         fn start(bus: &PrivateBus) -> FakeLogind {
             let taken = Arc::new(Mutex::new(Vec::new()));
             let refuse = Arc::new(AtomicBool::new(false));
+            let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
                 .unwrap()
-                .serve_at(LOGIN_PATH, FakeManager { taken: taken.clone(), refuse: refuse.clone() })
+                .serve_at(LOGIN_PATH, FakeManager { taken: taken.clone(), refuse: refuse.clone(), delay_ms: delay_ms.clone() })
                 .unwrap()
                 .name(LOGIN_SERVICE)
                 .unwrap()
                 .build()
                 .unwrap();
-            FakeLogind { conn, taken, refuse }
+            FakeLogind { conn, taken, refuse, delay_ms }
         }
 
         /// Emit `PrepareForSleep(start)`.
@@ -1053,9 +1094,23 @@ mod tests {
         // GetActive follows the lock; SimulateUserActivity is activity.
         let active: bool = call(&browser, "/ScreenSaver", "GetActive", &()).body().deserialize().unwrap();
         assert!(!active);
+        let (signal_tx, signal_rx) = mpsc::channel();
+        for path in SCREENSAVER_PATHS {
+            let proxy = zbus::blocking::Proxy::new(&browser, SCREENSAVER_NAME, path, SCREENSAVER_NAME).unwrap();
+            let signals = proxy.receive_signal("ActiveChanged").unwrap();
+            let tx = signal_tx.clone();
+            std::thread::spawn(move || {
+                for signal in signals {
+                    let _ = tx.send((path, signal.body().deserialize::<bool>().unwrap()));
+                }
+            });
+        }
         saver.set_active(true);
         let active: bool = call(&browser, "/org/freedesktop/ScreenSaver", "GetActive", &()).body().deserialize().unwrap();
-        assert!(active);
+        assert!(active, "GetActive at once");
+        let mut got: Vec<_> = (0..2).map(|_| signal_rx.recv_timeout(WAIT).expect("ActiveChanged from the signal thread")).collect();
+        got.sort();
+        assert_eq!(got, vec![("/ScreenSaver", true), ("/org/freedesktop/ScreenSaver", true)], "ActiveChanged(true) on both paths");
         call(&browser, "/ScreenSaver", "SimulateUserActivity", &());
         assert!(wait_event(&rx, &LockEvent::UserActivity));
     }
@@ -1224,6 +1279,11 @@ mod tests {
         fake.prepare_for_sleep(true);
         assert!(feed_until(&mut c, &rx, &LockEvent::Suspend), "the suspend is told with no inhibitor");
         assert_eq!(c.state(), LockState::Locked, "and locks");
+        // The suspend is told before the late take, so its error follows.
+        let deadline = Instant::now() + WAIT;
+        while !logind.errors.lines().iter().any(|l| l.contains("suspend without a sleep inhibitor")) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let errors = logind.errors.lines();
         assert!(errors.iter().any(|l| l.contains("cannot take the logind sleep delay inhibitor")), "{errors:?}");
         assert!(errors.iter().any(|l| l.contains("suspend without a sleep inhibitor")), "{errors:?}");
@@ -1239,9 +1299,13 @@ mod tests {
         let (sink2, rx2) = self::sink();
         let _logind = connected(Logind::start(LogindOptions { inhibit_retry: Duration::from_secs(60), ..options(bus.bus(), Some("7"), true, SUSPEND_SAFE_WAIT) }, sink2));
         fake.refuse.store(false, Ordering::Relaxed);
+        // A slow logind: the lock is told first, the take follows.
+        fake.delay_ms.store(1500, Ordering::Relaxed);
+        let start = Instant::now();
         fake.prepare_for_sleep(true);
         assert!(wait_event(&rx2, &LockEvent::Suspend));
-        assert_eq!(fake.taken(), 1, "taken at the suspend, before it is told");
+        assert!(start.elapsed() < Duration::from_millis(1000), "the slow Inhibit never delays the lock: {:?}", start.elapsed());
+        assert!(fake.wait_taken(1), "taken at the suspend, after the lock is told");
         assert!(!fake.released_within(0, Duration::from_millis(200)), "and held for the lock");
     }
 
