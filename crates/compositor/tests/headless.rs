@@ -7098,6 +7098,39 @@ fn a_locker_client_that_disconnects_is_forgotten_at_once() {
 }
 
 #[test]
+fn a_locker_window_that_maps_after_lock_enter_is_watched_for_its_disconnect() {
+    let comp = Compositor::start_debug();
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, std::process::id());
+    // Two locker clients (this pid): the second maps after lock/enter and
+    // after the first, with no lock/enter in between.
+    let mut first = TestClient::new(&comp);
+    let w1 = first.map_toplevel((400, 300));
+    let mut second = TestClient::new(&comp);
+    let w2 = second.map_toplevel((400, 300));
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["windows"].as_array().map(Vec::len), Some(2), "both locker windows drawn");
+    // The first goes: the second is still connected, the locker stays.
+    drop(w1);
+    drop(first);
+    let quiet = Instant::now() + LOCKED_QUIET;
+    while let Some(left) = quiet.checked_duration_since(Instant::now()) {
+        let Some(event) = hub.wait_for_lock(left) else { break };
+        assert_ne!(event["state"], "locker-gone", "the second locker client was recorded at its map: {event}");
+    }
+    assert!(second.wait_keyboard_focus(&w2, Duration::from_secs(2)), "the remaining locker window has the keyboard");
+    // The second goes too: every recorded client is gone.
+    drop(w2);
+    drop(second);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let gone = loop {
+        let left = deadline.checked_duration_since(Instant::now()).expect("locker-gone within 2 s");
+        let event = hub.wait_for_lock(left).expect("locker-gone");
+        if event["state"] != "shown" { break event; }
+    };
+    assert_eq!(gone["state"], "locker-gone", "{gone}");
+}
+
+#[test]
 fn an_early_fullscreen_request_is_cleared_by_one_without_output() {
     let comp = Compositor::start_outputs("1280x800,1024x768+1280+0");
     let mut c = TestClient::new(&comp);

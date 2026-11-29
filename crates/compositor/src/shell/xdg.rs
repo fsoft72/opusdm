@@ -36,7 +36,8 @@ impl XdgShellHandler for State {
     /// Tracks a new toplevel with a new id and its client pid (read once
     /// here), on the current desktop and on top of the stack; the initial configure (no size: the client decides)
     /// goes out on its initial commit, the window is mapped once its first
-    /// buffer is committed.
+    /// buffer is committed. While locked the client of a locker toplevel is
+    /// recorded at once (`lock_note_toplevel`).
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         surface.with_pending_state(|state| state.size = None);
         let wl = surface.wl_surface().clone();
@@ -48,6 +49,7 @@ impl XdgShellHandler for State {
         self.stack.push(id);
         self.unmapped.push(window);
         opusdm_ipc::debug_log!(LOG_TAG, "toplevel {} is window {}", wl.id(), id.0);
+        self.lock_note_toplevel(&wl);
     }
 
     /// Keeps the popup inside the output and tracks it; its initial configure

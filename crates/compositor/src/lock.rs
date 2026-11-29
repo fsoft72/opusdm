@@ -34,7 +34,11 @@
 //! only (`is_locker_surface`): never an X11 window (its `_NET_WM_PID` is set
 //! by the client itself), never `WindowInfo::pid` alone. The ids of the
 //! locker's Wayland clients are kept (plain `ClientId`s, no client object)
-//! to notice their disconnect.
+//! to notice their disconnect: they are recorded at `lock/enter`, when a
+//! toplevel is created or maps while locked (`lock_note_toplevel`, every
+//! locker map goes through `focus_locker`) and at every `focus_locker`,
+//! never per frame; `lock_tick` only asks whether the recorded ids are
+//! still connected.
 
 use std::time::{Duration, Instant};
 
@@ -423,10 +427,10 @@ impl State {
     }
 
     /// Forgets a locker whose process is gone and tells the hub
-    /// (`locker-gone`); the lock stays.
+    /// (`locker-gone`); the lock stays. The client ids were recorded when
+    /// the windows came (no credentials read here, every frame).
     fn _check_locker_alive(&mut self) {
         let Some(pid) = self.lock.pid else { return };
-        self._note_locker_clients();
         let backend = self.display_handle.backend_handle();
         let disconnected = !self.lock.clients.is_empty() && self.lock.clients.iter().all(|c| backend.get_client_data(c.clone()).is_err());
         let why = if disconnected {
@@ -445,6 +449,17 @@ impl State {
         }
         self.focus_locker();
         self.refresh_pointer_focus();
+    }
+
+    /// While locked: a new toplevel (`surface`, not mapped yet) of the
+    /// locker has its client recorded at once, so a disconnect before its
+    /// map is noticed too.
+    pub fn lock_note_toplevel(&mut self, surface: &WlSurface) {
+        if !self.lock.on { return; }
+        let Some(id) = self._locker_client_of(surface) else { return };
+        if self.lock.clients.contains(&id) { return; }
+        opusdm_ipc::debug_log!(LOG_TAG, "lock: locker client {id:?} seen (new toplevel)");
+        self.lock.clients.push(id);
     }
 
     /// Records the client ids of the locker windows (once each).
