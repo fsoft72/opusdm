@@ -141,9 +141,10 @@ pub enum LockAction {
     /// Watch the adopted locker `pid` (not a child of this hub): send
     /// `LockerGone(pid)` when it ends.
     WatchLocker(u32),
-    /// End the stale locker `pid` of an older hub (native adoption: a new
-    /// locker replaces it, so it never shows after the unlock).
-    StopLocker(u32),
+    /// End the locker `pid`: the stale locker of an older hub (native
+    /// adoption: a new locker replaces it, so it never shows after the
+    /// unlock), or the current locker the compositor lost (`why`).
+    StopLocker { pid: u32, why: StopWhy },
     /// Native: `lock/enter {"pid"}`; `None` is `"pid": null`, the lock
     /// with no locker (black, no input target), sent at once on every lock.
     EnterNative(Option<u32>),
@@ -175,6 +176,16 @@ pub enum LockAction {
     /// The idle timers: native `idle/set`, X11 the idle poll. While locked
     /// the lock timer is the screen-off timer and nothing dims.
     SetIdle { dim_secs: u32, lock_secs: u32 },
+}
+
+/// Why a locker is ended ([`LockAction::StopLocker`]), for the log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWhy {
+    /// The locker of a previous hub, replaced by a new one.
+    Stale,
+    /// The current locker lost the compositor (`locker-gone`) while its
+    /// process still runs; its exit starts a new one.
+    LockerGone,
 }
 
 /// The lock state machine. Pure: see the module doc.
@@ -359,7 +370,7 @@ impl Lock {
     /// replaced locker is ignored).
     fn compositor_locker_gone(&mut self, pid: Option<u32>) -> Vec<LockAction> {
         if self.state != LockState::Locked || pid.is_none() || pid != self.locker { return Vec::new(); }
-        pid.map(LockAction::StopLocker).into_iter().collect()
+        pid.map(|pid| LockAction::StopLocker { pid, why: StopWhy::LockerGone }).into_iter().collect()
     }
 
     /// Release a waiting suspend when the lock is safe.
@@ -460,7 +471,7 @@ impl Lock {
             (_, stale) => {
                 self.spawning = true;
                 actions.push(LockAction::SpawnLocker);
-                if let Some(pid) = stale { actions.push(LockAction::StopLocker(pid)); }
+                if let Some(pid) = stale { actions.push(LockAction::StopLocker { pid, why: StopWhy::Stale }); }
             }
         }
         actions.push(self.idle_timers());
@@ -526,6 +537,8 @@ pub trait LockSystem {
     fn perform(&mut self, action: &LockAction);
     /// The state is now `state` (the ScreenSaver `GetActive` answer).
     fn state_changed(&mut self, _state: LockState) {}
+    /// The current locker said it is on screen (once per locker).
+    fn locker_shown(&mut self) {}
 }
 
 /// The state machine and the system that runs its actions. Owned by the
@@ -559,9 +572,11 @@ impl Controller {
         let mut events = VecDeque::from([event]);
         while let Some(event) = events.pop_front() {
             let before = self.lock.state();
+            let shown_before = self.lock.shown;
             let what = format!("{event:?}");
             let actions = self.lock.on(event);
             let after = self.lock.state();
+            if !shown_before && self.lock.shown { self.system.locker_shown(); }
             if before != after {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: {before:?} -> {after:?} ({what})");
                 self.system.state_changed(after);
@@ -719,7 +734,7 @@ mod tests {
         // A stale locker of the old hub is replaced and ended.
         let mut lock = machine(Session::Native);
         let actions = lock.on(LockEvent::HubAdoptLocked { live_locker: Some(77) });
-        assert_eq!(actions, vec![HoldNotifications, SpawnLocker, StopLocker(77), SetIdle { dim_secs: 0, lock_secs: 30 }]);
+        assert_eq!(actions, vec![HoldNotifications, SpawnLocker, StopLocker { pid: 77, why: StopWhy::Stale }, SetIdle { dim_secs: 0, lock_secs: 30 }]);
         // Locked already (the compositor connection came back): the
         // compositor gets our locker again.
         let mut lock = locked(Session::Native);
@@ -815,7 +830,7 @@ mod tests {
     #[test]
     fn a_locker_that_lost_its_display_is_ended_only_when_current() {
         let mut lock = locked(Session::Native);
-        assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: Some(LOCKER) }), vec![StopLocker(LOCKER)]);
+        assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: Some(LOCKER) }), vec![StopLocker { pid: LOCKER, why: StopWhy::LockerGone }]);
         assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: Some(LOCKER + 9) }), vec![], "an old locker");
         assert_eq!(lock.on(LockEvent::CompositorLockerGone { pid: None }), vec![]);
         lock.on(LockEvent::LockerUnlocked { pid: LOCKER });
@@ -880,6 +895,8 @@ mod tests {
         states: std::sync::Arc<std::sync::Mutex<Vec<LockState>>>,
         next_pid: u32,
         fail: bool,
+        /// How many times `locker_shown` was called.
+        shown: std::sync::Arc<std::sync::Mutex<u32>>,
     }
 
     impl LockSystem for FakeSystem {
@@ -900,13 +917,18 @@ mod tests {
         fn state_changed(&mut self, state: LockState) {
             self.states.lock().unwrap().push(state);
         }
+
+        /// Count the call.
+        fn locker_shown(&mut self) {
+            *self.shown.lock().unwrap() += 1;
+        }
     }
 
     #[test]
     fn the_controller_feeds_the_spawned_pid_back() {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let system = FakeSystem { log: log.clone(), states: states.clone(), next_pid: 100, fail: false };
+        let system = FakeSystem { log: log.clone(), states: states.clone(), next_pid: 100, fail: false, shown: Default::default() };
         let mut c = Controller::new(Session::Native, config(), Box::new(system));
         c.handle(LockEvent::Hotkey);
         assert_eq!(*log.lock().unwrap(), vec![EnterNative(None), HoldNotifications, SpawnLocker, SetIdle { dim_secs: 0, lock_secs: 30 }, EnterNative(Some(101))]);
@@ -914,9 +936,25 @@ mod tests {
         assert_eq!(c.state(), LockState::Unlocked);
         assert_eq!(*states.lock().unwrap(), vec![LockState::Locked, LockState::Unlocked], "each state change reaches the system");
         let log2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut c = Controller::new(Session::X11, config(), Box::new(FakeSystem { log: log2.clone(), states: Default::default(), next_pid: 0, fail: true }));
+        let mut c = Controller::new(Session::X11, config(), Box::new(FakeSystem { log: log2.clone(), states: Default::default(), next_pid: 0, fail: true, shown: Default::default() }));
         c.handle(LockEvent::Hotkey);
         assert_eq!(log2.lock().unwrap().last(), Some(&RetryLockerLater("no binary".into())));
         assert_eq!(c.state(), LockState::Locked);
+    }
+
+    #[test]
+    fn the_system_hears_once_that_the_current_locker_is_shown() {
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let system = FakeSystem { log: Default::default(), states: Default::default(), next_pid: 100, fail: false, shown: shown.clone() };
+        let mut c = Controller::new(Session::X11, config(), Box::new(system));
+        c.handle(LockEvent::Hotkey);
+        c.handle(LockEvent::LockerShown { pid: 999 });
+        assert_eq!(*shown.lock().unwrap(), 0, "not the current locker");
+        c.handle(LockEvent::LockerShown { pid: 101 });
+        c.handle(LockEvent::LockerShown { pid: 101 });
+        assert_eq!(*shown.lock().unwrap(), 1, "once per locker");
+        c.handle(LockEvent::LockerGone(101));
+        c.handle(LockEvent::LockerShown { pid: 102 });
+        assert_eq!(*shown.lock().unwrap(), 2, "the next locker too");
     }
 }

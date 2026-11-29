@@ -17,7 +17,7 @@
 use super::dbus::{Bus, Logind, LogindOptions, ScreenSaver, CONNECT_WARN, INHIBIT_RETRY, SUSPEND_SAFE_WAIT};
 use super::native::NativeLink;
 use super::x11::{X11Cmd, X11Link};
-use super::{EventSink, LockAction, LockEvent, LockState, LockSystem, Session, LOG_TAG};
+use super::{EventSink, LockAction, LockEvent, LockState, LockSystem, Session, StopWhy, LOG_TAG};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -107,8 +107,9 @@ pub struct RealSystem {
     hub_sock: PathBuf,
     notify: Option<mpsc::Sender<NotifyMsg>>,
     last_spawn: Option<Instant>,
-    /// Failed locker starts in a row (for the rate-limited error line).
-    spawn_failures: u32,
+    /// Failed or short-lived locker starts in a row (the rate-limited
+    /// error line).
+    failures: SpawnFailures,
     /// The `org.freedesktop.ScreenSaver` service (it may end up not
     /// serving: another owner of the name or a bus failure, logged).
     screensaver: Option<ScreenSaver>,
@@ -126,6 +127,74 @@ enum NotifyMsg {
 
 /// Failed locker starts logged one by one, then one line every this many.
 const SPAWN_FAILURE_LOG_EVERY: u32 = 10;
+/// Failed locker starts logged one by one before the rate limit.
+const SPAWN_FAILURE_LOG_FIRST: u32 = 3;
+
+/// The locker starts that went wrong in a row: a start that failed, or a
+/// locker that died within [`MIN_RESPAWN_GAP`] of its start (the next start
+/// is refused, then retried). The count goes back to 0 only when a locker
+/// proved it works: it sent `Shown`, the session was unlocked, or it lived
+/// past [`MIN_RESPAWN_GAP`] (its replacement started at once, not from a
+/// retry). Plain data, owned by [`RealSystem`].
+#[derive(Debug, Default)]
+struct SpawnFailures {
+    /// Failures in a row.
+    count: u32,
+    /// A retry is out: the next start is that retry (the count stays).
+    retrying: bool,
+    /// The last refused start came right after a locker start, with no
+    /// unlock in between: that locker died at start.
+    died_at_start: bool,
+    /// The session was unlocked since the last locker start.
+    unlocked_since_start: bool,
+}
+
+impl SpawnFailures {
+    /// A locker started: a start that is not a retry means the previous
+    /// locker (if any) lived past the gap, so the count goes back to 0.
+    fn started(&mut self) {
+        if !std::mem::take(&mut self.retrying) { self.count = 0; }
+        self.unlocked_since_start = false;
+    }
+
+    /// A start was refused within [`MIN_RESPAWN_GAP`] of the last one.
+    fn refused_early(&mut self) {
+        self.died_at_start = !self.unlocked_since_start;
+    }
+
+    /// A start failed for another reason (the program could not run).
+    fn start_error(&mut self) {
+        self.died_at_start = false;
+    }
+
+    /// A retry is scheduled: the failure number, and whether it is logged
+    /// (failures 1 to [`SPAWN_FAILURE_LOG_FIRST`], then every
+    /// [`SPAWN_FAILURE_LOG_EVERY`]th).
+    fn retry(&mut self) -> (u32, bool) {
+        self.count = self.count.saturating_add(1);
+        self.retrying = true;
+        let n = self.count;
+        (n, n <= SPAWN_FAILURE_LOG_FIRST || n.is_multiple_of(SPAWN_FAILURE_LOG_EVERY))
+    }
+
+    /// The locker works (it sent `Shown`, or the session was unlocked).
+    fn worked(&mut self) {
+        self.count = 0;
+    }
+
+    /// The session was unlocked.
+    fn unlocked(&mut self) {
+        self.count = 0;
+        self.unlocked_since_start = true;
+    }
+
+    /// Whether the start line of the current failure run is logged (the
+    /// same rate limit as the failure line).
+    fn log_start(&self) -> bool {
+        let n = self.count;
+        !self.retrying || n <= SPAWN_FAILURE_LOG_FIRST || n.is_multiple_of(SPAWN_FAILURE_LOG_EVERY)
+    }
+}
 
 impl RealSystem {
     /// A system for `session`, sending its events to `sink`; the locker
@@ -141,7 +210,7 @@ impl RealSystem {
             let options = LogindOptions { bus, session_id, want: lock_on_suspend, safe_wait: SUSPEND_SAFE_WAIT, inhibit_retry: INHIBIT_RETRY, connect_warn: CONNECT_WARN };
             Logind::start(options, sink.clone())
         });
-        RealSystem { session, sink, hub_sock, notify, last_spawn: None, spawn_failures: 0, screensaver, logind }
+        RealSystem { session, sink, hub_sock, notify, last_spawn: None, failures: SpawnFailures::default(), screensaver, logind }
     }
 
     /// Run `f` on the logind client (logged when there is none).
@@ -185,21 +254,26 @@ impl RealSystem {
         }
     }
 
-    /// End the stale locker `pid` of an older hub.
-    fn stop(&self, pid: u32) {
+    /// End the locker `pid` (`why`: the stale locker of an older hub, or
+    /// the current locker the compositor lost).
+    fn stop(&self, pid: u32, why: StopWhy) {
+        let what = match why {
+            StopWhy::Stale => "the stale locker of the previous hub",
+            StopWhy::LockerGone => "the current locker, which lost the compositor",
+        };
         if !is_locker_process(pid) {
-            opusdm_ipc::debug_log!(LOG_TAG, "lock: the stale locker {pid} is already gone");
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: {what} (pid {pid}) is already gone");
             return;
         }
-        opusdm_ipc::err_log!(LOG_TAG, "lock: ending the stale locker of the previous hub (pid {pid}); a new one replaces it");
+        opusdm_ipc::err_log!(LOG_TAG, "lock: ending {what} (pid {pid}); a new one replaces it");
         let Ok(raw) = libc::pid_t::try_from(pid) else {
-            opusdm_ipc::err_log!(LOG_TAG, "lock: the stale locker pid {pid} does not fit a pid_t, not ended");
+            opusdm_ipc::err_log!(LOG_TAG, "lock: the locker pid {pid} does not fit a pid_t, not ended");
             return;
         };
         // SAFETY: kill has no memory preconditions; `raw` was checked to be
         // a live opusdm-lock of this user just above.
         if unsafe { libc::kill(raw, libc::SIGTERM) } != 0 {
-            opusdm_ipc::err_log!(LOG_TAG, "lock: cannot end the stale locker {pid}: {}", std::io::Error::last_os_error());
+            opusdm_ipc::err_log!(LOG_TAG, "lock: cannot end {what} (pid {pid}): {}", std::io::Error::last_os_error());
         }
     }
 
@@ -259,16 +333,28 @@ impl LockSystem for RealSystem {
     fn spawn_locker(&mut self) -> Result<u32, String> {
         if let Some(last) = self.last_spawn {
             if last.elapsed() < MIN_RESPAWN_GAP {
+                self.failures.refused_early();
                 return Err(format!("the last locker started {} ms ago; waiting before the next", last.elapsed().as_millis()));
             }
         }
         self.last_spawn = Some(Instant::now());
-        let child = Command::new(LOCKER_BIN).args(locker_args(&self.hub_sock)).spawn().map_err(|e| format!("cannot start {LOCKER_BIN}: {e}"))?;
+        let child = match Command::new(LOCKER_BIN).args(locker_args(&self.hub_sock)).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                self.failures.start_error();
+                return Err(format!("cannot start {LOCKER_BIN}: {e}"));
+            }
+        };
         let pid = child.id();
-        self.spawn_failures = 0;
+        let logged = self.failures.log_start();
+        self.failures.started();
         // The child is reaped by the hub's SIGCHLD handler (ChildExited).
         drop(child);
-        opusdm_ipc::err_log!(LOG_TAG, "lock: started the locker (pid {pid})");
+        if logged {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: started the locker (pid {pid})");
+        } else {
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: started the locker (pid {pid}), again");
+        }
         Ok(pid)
     }
 
@@ -277,14 +363,15 @@ impl LockSystem for RealSystem {
         match action {
             LockAction::SpawnLocker => opusdm_ipc::err_log!(LOG_TAG, "lock: SpawnLocker reached perform (controller bug)"),
             LockAction::RetryLockerLater(reason) => {
-                self.spawn_failures = self.spawn_failures.saturating_add(1);
-                let n = self.spawn_failures;
-                if n <= 3 || n.is_multiple_of(SPAWN_FAILURE_LOG_EVERY) {
+                let (n, logged) = self.failures.retry();
+                if logged {
                     let screen = match self.session {
                         SessionLink::Native(_) => "the screen is locked black WITHOUT a password prompt",
                         SessionLink::X11(_) => "the desktop is NOT covered (X11 has no lock without the locker)",
                     };
-                    opusdm_ipc::err_log!(LOG_TAG, "lock: the locker did not start ({reason}; failure {n}): {screen}; trying again every {} ms", RETRY_DELAY.as_millis());
+                    let what = if self.failures.died_at_start { "died at start" } else { "did not start" };
+                    let more = if n < SPAWN_FAILURE_LOG_FIRST { String::new() } else { format!("; from now on one line every {SPAWN_FAILURE_LOG_EVERY} failures") };
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: the locker {what} ({reason}; failure {n}): {screen}; trying again every {} ms{more}", RETRY_DELAY.as_millis());
                 }
                 self.later(RETRY_DELAY, LockEvent::RetryLocker);
             }
@@ -292,7 +379,7 @@ impl LockSystem for RealSystem {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: adopted the running locker (pid {pid})");
                 self.watch(*pid);
             }
-            LockAction::StopLocker(pid) => self.stop(*pid),
+            LockAction::StopLocker { pid, why } => self.stop(*pid, *why),
             LockAction::HoldNotifications => self.notifications(true),
             LockAction::ReleaseNotifications => self.notifications(false),
             LockAction::ReleaseSuspendInhibitor => self.with_logind("the suspend release", Logind::release),
@@ -304,9 +391,20 @@ impl LockSystem for RealSystem {
         }
     }
 
-    /// `GetActive` / `ActiveChanged` of the ScreenSaver service.
+    /// `GetActive` / `ActiveChanged` of the ScreenSaver service; an
+    /// unlock ends a run of failed locker starts.
     fn state_changed(&mut self, state: LockState) {
+        if state == LockState::Unlocked { self.failures.unlocked(); }
         if let Some(saver) = &self.screensaver { saver.set_active(state == LockState::Locked); }
+    }
+
+    /// The current locker is on screen: it works, the failure count goes
+    /// back to 0.
+    fn locker_shown(&mut self) {
+        if self.failures.count > 0 {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: the locker is on screen after {} failed start(s)", self.failures.count);
+        }
+        self.failures.worked();
     }
 }
 
@@ -396,9 +494,18 @@ fn watch_notify_owner(tx: mpsc::Sender<NotifyMsg>) {
             }
         };
         for signal in signals {
-            let new_owner = signal.args().ok().map(|a| a.new_owner().is_some());
-            if new_owner != Some(true) { continue; }
-            if tx.send(NotifyMsg::OwnerChanged).is_err() { return; }
+            let new_owner = match signal.args() {
+                Ok(args) => args.new_owner().is_some(),
+                Err(e) => {
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: a NameOwnerChanged signal of {name} could not be read ({e}); skipped");
+                    continue;
+                }
+            };
+            if !new_owner { continue; }
+            if tx.send(NotifyMsg::OwnerChanged).is_err() {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: the notification hold thread is gone; the watch of {name} ends");
+                return;
+            }
         }
         opusdm_ipc::err_log!(LOG_TAG, "lock: the watch of {name} ended");
     });
@@ -455,5 +562,57 @@ mod tests {
             assert_eq!(args.len(), 2);
         }
         assert!(cfg!(debug_assertions) || args.len() == 2, "release builds take no extra arguments");
+    }
+
+    #[test]
+    fn a_locker_dying_at_start_counts_up_and_is_rate_limited() {
+        let mut f = SpawnFailures::default();
+        // The lock: the first locker starts.
+        f.started();
+        let (mut logged, mut starts) = (Vec::new(), Vec::new());
+        for _ in 0..25 {
+            // It dies at once: the next start is refused, then retried.
+            f.refused_early();
+            assert!(f.died_at_start, "died at start");
+            let (n, log) = f.retry();
+            if log { logged.push(n); }
+            // The retry starts a locker: the count stays.
+            if f.log_start() { starts.push(n); }
+            f.started();
+        }
+        assert_eq!(f.count, 25, "never reset by a start that dies");
+        assert_eq!(logged, vec![1, 2, 3, 10, 20]);
+        assert_eq!(starts, logged, "the start line is rate-limited the same way");
+        // It is shown at last: back to 0.
+        f.worked();
+        assert_eq!(f.count, 0);
+    }
+
+    #[test]
+    fn a_locker_that_lived_past_the_gap_resets_the_count() {
+        let mut f = SpawnFailures::default();
+        f.started();
+        f.refused_early();
+        assert_eq!(f.retry(), (1, true));
+        f.started();
+        // This one lived: when it ends, its replacement starts at once (no
+        // retry), so the count goes back to 0.
+        f.started();
+        assert_eq!(f.count, 0);
+        assert!(f.log_start());
+    }
+
+    #[test]
+    fn a_start_error_and_a_quick_relock_are_not_called_a_death_at_start() {
+        let mut f = SpawnFailures::default();
+        f.start_error();
+        f.retry();
+        assert!(!f.died_at_start, "the program could not run");
+        let mut f = SpawnFailures::default();
+        f.started();
+        f.unlocked();
+        f.refused_early();
+        assert!(!f.died_at_start, "a lock right after an unlock");
+        assert_eq!(f.count, 0);
     }
 }
