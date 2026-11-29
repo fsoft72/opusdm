@@ -212,7 +212,7 @@ fn _sanitise_scale(config: &mut MonitorConfig, drawn: bool, errors: &mut Vec<Str
         errors.push(format!("{}: scale {} is not supported, scale 1 used", config.name, config.scale));
         config.scale = SCALE_ONE;
     } else if !(MIN_WL_SCALE..=MAX_WL_SCALE).contains(&wl) {
-        errors.push(format!("{}: scale {} (Wayland scale {wl}) is outside {MIN_WL_SCALE}..{MAX_WL_SCALE}, scale 1 used", config.name, config.scale));
+        errors.push(format!("{}: scale {} (Wayland scale {wl}) is outside {MIN_WL_SCALE}..{MAX_WL_SCALE} (a factor from 1.00 down to 0.25 makes things larger), scale 1 used", config.name, config.scale));
         config.scale = SCALE_ONE;
     }
 }
