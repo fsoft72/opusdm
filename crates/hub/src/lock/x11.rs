@@ -21,13 +21,18 @@ use x11rb::protocol::screensaver::ConnectionExt as _;
 
 /// Poll interval after a dim or lock event (input must undim quickly).
 const FAST_POLL: Duration = Duration::from_millis(200);
-/// Longest wait between two polls while a timer runs.
+/// Wait between two polls in the short in-between states (a timer set but
+/// none due: nothing to count down to).
 const SLOW_POLL: Duration = Duration::from_secs(1);
 /// Wait for a command when no timer runs.
 const IDLE_WAIT: Duration = Duration::from_secs(5);
 /// Poll interval while the monitors are off (the X server wakes them on
 /// input by itself; the hub only needs to notice it).
 const SCREEN_OFF_POLL: Duration = Duration::from_secs(2);
+/// Server idle time below the expected one (the last value plus the wall
+/// time since that poll) by more than this, in ms, means input happened
+/// during a long wait even when the idle time grew.
+const INPUT_SLACK_MS: u64 = 500;
 /// File in `$XDG_RUNTIME_DIR` holding the backlight saved by the dim, so a
 /// hub killed while dimmed is undone by the next hub.
 pub const BACKLIGHT_STATE_FILE: &str = "opusdm-lock-backlight";
@@ -101,10 +106,20 @@ impl IdleTracker {
     }
 
     /// The server says nobody touched anything for `idle_ms`: the events
-    /// that are due (none while inhibited).
+    /// that are due (none while inhibited). [`IdleTracker::update_after`]
+    /// with no wall time since the last poll.
     pub fn update(&mut self, idle_ms: u64) -> Vec<LockEvent> {
+        self.update_after(idle_ms, 0)
+    }
+
+    /// [`IdleTracker::update`] for a poll `elapsed_ms` after the last one:
+    /// an idle time smaller than the last one, or (a long wait) smaller
+    /// than the last one plus `elapsed_ms` by more than
+    /// [`INPUT_SLACK_MS`], is input since the last poll.
+    pub fn update_after(&mut self, idle_ms: u64, elapsed_ms: u64) -> Vec<LockEvent> {
         let mut events = Vec::new();
-        if idle_ms < self.last_ms {
+        let expected = self.last_ms.saturating_add(elapsed_ms);
+        if idle_ms < self.last_ms || idle_ms.saturating_add(INPUT_SLACK_MS) < expected {
             // Input since the last poll: a new idle period.
             self.base_ms = 0;
             if self.dim_sent || self.lock_sent { events.push(LockEvent::Active); }
@@ -128,14 +143,20 @@ impl IdleTracker {
         events
     }
 
-    /// How long to wait before the next poll.
+    /// How long to wait before the next poll: after a dim or lock event
+    /// [`FAST_POLL`] (input must undim quickly); a new period not started
+    /// yet (after `set` / `inhibit`) [`FAST_POLL`] too; otherwise the whole
+    /// time left to the next timer (at least [`FAST_POLL`]). Input during
+    /// that wait only moves the deadline later (the idle time read then is
+    /// smaller), so no poll in between is needed: the next one computes
+    /// the time left again.
     pub fn next_poll(&self) -> Duration {
-        if self.dim_sent || self.lock_sent { return FAST_POLL; }
+        if self.dim_sent || self.lock_sent || self.restart { return FAST_POLL; }
         if self.inhibited { return IDLE_WAIT; }
         let idle = self.last_ms.saturating_sub(self.base_ms);
         let due = [self.dim_ms, self.lock_ms].into_iter().filter(|t| *t > idle).min();
         match due {
-            Some(t) => Duration::from_millis(t - idle).clamp(FAST_POLL, SLOW_POLL),
+            Some(t) => Duration::from_millis(t - idle).max(FAST_POLL),
             None if self.dim_ms == 0 && self.lock_ms == 0 => IDLE_WAIT,
             None => SLOW_POLL,
         }
@@ -164,9 +185,21 @@ impl Dimmer {
     /// Put back a backlight value that a previous hub saved and never
     /// restored (killed while dimmed), then forget it. Logged.
     pub fn restore_leftover(&mut self) {
-        let Some(file) = &self.state_file else { return };
-        let Ok(text) = std::fs::read_to_string(file) else { return };
-        let _ = std::fs::remove_file(file);
+        let Some(file) = &self.state_file else {
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: no runtime dir for the saved backlight, nothing to restore");
+            return;
+        };
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: cannot read {} ({e}): a backlight left dimmed by a previous hub is not restored", file.display());
+                return;
+            }
+        };
+        if let Err(e) = std::fs::remove_file(file) {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: cannot remove {} ({e}): its value may be restored again by the next hub", file.display());
+        }
         let Ok(percent) = text.trim().parse::<u8>() else {
             opusdm_ipc::err_log!(LOG_TAG, "lock: {} holds {text:?}, not a backlight value; ignored", file.display());
             return;
@@ -296,7 +329,7 @@ pub fn start(sink: EventSink) -> Result<X11Link, String> {
             let state_file = opusdm_ipc::lock::pid_file().and_then(|p| p.parent().map(|d| d.join(BACKLIGHT_STATE_FILE)));
             let mut dimmer = Dimmer::new(backlight(), state_file);
             dimmer.restore_leftover();
-            let mut worker = Worker { conn, root, saver: saver.is_ok(), dimmer, idle: IdleTracker::default(), sink, dpms_enabled_by_us: false, screen_off: false };
+            let mut worker = Worker { conn, root, saver: saver.is_ok(), dimmer, idle: IdleTracker::default(), sink, dpms_enabled_by_us: false, screen_off: false, last_poll: None };
             worker.run(&rx);
         })
         .map_err(|e| format!("cannot start the X11 idle worker: {e}"))?;
@@ -316,6 +349,8 @@ struct Worker {
     dpms_enabled_by_us: bool,
     /// The monitors were switched off (the idle poll slows down).
     screen_off: bool,
+    /// When the idle time was last read (input detection over long waits).
+    last_poll: Option<Instant>,
 }
 
 impl Worker {
@@ -380,7 +415,10 @@ impl Worker {
     /// Read the idle time and send the events that are due.
     fn poll(&mut self) -> Result<(), String> {
         let info = self.conn.screensaver_query_info(self.root).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
-        for event in self.idle.update(u64::from(info.ms_since_user_input)) {
+        let now = Instant::now();
+        let elapsed = self.last_poll.map_or(0, |t| u64::try_from(now.duration_since(t).as_millis()).unwrap_or(u64::MAX));
+        self.last_poll = Some(now);
+        for event in self.idle.update_after(u64::from(info.ms_since_user_input), elapsed) {
             (self.sink)(event);
         }
         Ok(())
@@ -536,5 +574,68 @@ mod tests {
         assert!(!d.on());
         assert!(!d.step());
         d.off();
+    }
+
+    #[test]
+    fn the_idle_poll_waits_the_whole_time_left_and_input_moves_the_deadline() {
+        let mut t = IdleTracker::default();
+        t.set(300, 600);
+        assert_eq!(t.next_poll(), FAST_POLL, "the new period starts at the next poll");
+        assert_eq!(t.update(0), vec![]);
+        assert_eq!(t.next_poll(), Duration::from_secs(300), "the whole time to the dim");
+        // The poll comes at the deadline but the user typed meanwhile: the
+        // server idle time is small, the dim is 300 s after that input.
+        assert_eq!(t.update(40_000), vec![]);
+        assert_eq!(t.next_poll(), Duration::from_secs(260));
+        assert_eq!(t.update(300_000), vec![LockEvent::IdleDim]);
+        assert_eq!(t.next_poll(), FAST_POLL, "dimmed: input must undim quickly");
+        // Input: a new period, the whole time again.
+        assert_eq!(t.update(100), vec![LockEvent::Active]);
+        assert_eq!(t.next_poll(), Duration::from_millis(299_900));
+        // Dim off: the lock timer.
+        t.set(0, 600);
+        t.update(1_000);
+        assert_eq!(t.next_poll(), Duration::from_secs(600));
+        // Never below the fast poll.
+        t.update(600_900);
+        assert_eq!(t.next_poll(), FAST_POLL);
+        // Inhibited: the long wait; no timers: the long wait.
+        t.inhibit(true);
+        t.update(600_000);
+        assert_eq!(t.next_poll(), IDLE_WAIT);
+        let mut t = IdleTracker::default();
+        t.set(0, 0);
+        t.update(0);
+        assert_eq!(t.next_poll(), IDLE_WAIT);
+    }
+
+    #[test]
+    fn a_leftover_backlight_file_that_cannot_be_read_is_logged_not_fatal() {
+        let td = tempfile::tempdir().unwrap();
+        // A directory in place of the file: read_to_string fails (not NotFound).
+        let file = td.path().join(BACKLIGHT_STATE_FILE);
+        std::fs::create_dir(&file).unwrap();
+        let fake = FakeBackend::new(50);
+        let applied = fake.applied_handle();
+        let mut d = Dimmer::new(Some(Box::new(fake)), Some(file.clone()));
+        d.restore_leftover();
+        assert!(applied.lock().unwrap().is_empty(), "nothing restored");
+        assert!(file.exists(), "left in place");
+    }
+
+    #[test]
+    fn input_during_a_long_wait_is_seen_even_when_the_idle_time_grew() {
+        let mut t = IdleTracker::default();
+        t.set(0, 600);
+        // The period starts on a session idle for 300 s (an inhibitor ended).
+        assert_eq!(t.update(300_000), vec![]);
+        assert_eq!(t.next_poll(), Duration::from_secs(600));
+        // 600 s later the server says 500 s: the user typed 100 s after the
+        // start. The lock is 600 s after that input, not after the start.
+        assert_eq!(t.update_after(500_000, 600_000), vec![]);
+        assert_eq!(t.next_poll(), Duration::from_secs(100));
+        // No input: the idle time grew with the wall time (jitter is fine).
+        assert_eq!(t.update_after(599_800, 100_000), vec![]);
+        assert_eq!(t.update_after(600_000, 200), vec![LockEvent::IdleLock]);
     }
 }
