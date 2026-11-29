@@ -2985,6 +2985,15 @@ fn the_viewporter_global_is_advertised() {
 }
 
 #[test]
+fn a_surface_gets_the_preferred_scale_of_its_output() {
+    let comp = Compositor::start();
+    let mut a = TestClient::new(&comp);
+    assert!(a.has_global("wp_fractional_scale_manager_v1"), "wp_fractional_scale_manager_v1 is advertised");
+    let wa = a.map_toplevel((400, 300));
+    assert_eq!(a.preferred_scale(&wa), Some(120), "scale 1 is 120 / 120");
+}
+
+#[test]
 fn the_primary_selection_goes_to_the_client_that_takes_the_keyboard() {
     let comp = Compositor::start();
     let mut a = TestClient::new(&comp);

@@ -52,6 +52,10 @@ use wayland_client::{
     },
     event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
     zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
@@ -698,6 +702,8 @@ struct ClientApp {
     workspaces_published: Vec<TestWorkspace>,
     /// Workspace groups not removed yet.
     workspace_groups: Vec<ExtWorkspaceGroupHandleV1>,
+    /// Last `wp_fractional_scale_v1.preferred_scale` (in 1/120) per surface.
+    preferred_scales: HashMap<ObjectId, u32>,
     /// Events of every screen capture frame, by frame id.
     captures: HashMap<ObjectId, CaptureEvents>,
     /// Serial of the last `wl_pointer.button` press (for `start_drag`).
@@ -828,6 +834,7 @@ impl TestClient {
             workspaces: Vec::new(),
             workspaces_published: Vec::new(),
             workspace_groups: Vec::new(),
+            preferred_scales: HashMap::new(),
             captures: HashMap::new(),
             button_serial: 0,
             offer_mimes: HashMap::new(),
@@ -1502,6 +1509,22 @@ impl TestClient {
         self.advertised.iter().any(|name| name == interface)
     }
 
+    /// Asks for the `wp_fractional_scale_v1` of `surface` and returns the
+    /// preferred scale (in 1/120) the compositor sent for it; `None` when
+    /// the compositor has no `wp_fractional_scale_manager_v1` or sent none.
+    pub fn preferred_scale(&mut self, surface: &impl HasSurface) -> Option<u32> {
+        let wl_surface = surface.wl_surface().clone();
+        let manager: WpFractionalScaleManagerV1 = {
+            let globals = registry_queue_init::<ClientApp>(&self.conn).ok()?.0;
+            globals.bind(&self.qh, 1..=1, ()).ok()?
+        };
+        let object = manager.get_fractional_scale(&wl_surface, &self.qh, wl_surface.id());
+        self.roundtrip();
+        let scale = self.app.preferred_scales.get(&wl_surface.id()).copied();
+        object.destroy();
+        scale
+    }
+
     /// True when the compositor has `zwp_primary_selection_device_manager_v1`.
     pub fn has_primary_selection(&self) -> bool {
         self.primary_manager.is_some()
@@ -1834,6 +1857,19 @@ impl Dispatch<XdgActivationTokenV1, Arc<std::sync::Mutex<Option<String>>>> for C
         if let xdg_activation_token_v1::Event::Done { token } = event {
             *cell.lock().expect("token lock") = Some(token);
         }
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for ClientApp {
+    /// The manager has no events.
+    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: wp_fractional_scale_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpFractionalScaleV1, ObjectId> for ClientApp {
+    /// Records the preferred scale (in 1/120) of the surface `surface`.
+    fn event(app: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, surface: &ObjectId, _: &Connection, _: &QueueHandle<Self>) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else { return };
+        app.preferred_scales.insert(surface.clone(), scale);
     }
 }
 
