@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{allocator::dmabuf::Dmabuf, renderer::utils::with_renderer_surface_state},
-    delegate_output, delegate_seat,
+    delegate_output, delegate_seat, delegate_viewporter,
     desktop::{layer_map_for_output, utils::send_frames_surface_tree, PopupManager, Space, Window},
     input::{
         keyboard::{KeyboardHandle, Keycode},
@@ -34,6 +34,7 @@ use smithay::{
             xdg::{decoration::XdgDecorationState, XdgShellState},
         },
         shm::ShmState,
+        viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
         xwayland_shell::XWaylandShellState,
     },
@@ -276,6 +277,9 @@ pub struct State {
     pub xdg_activation_state: XdgActivationState,
     /// `zxdg_decoration_manager_v1`: server side decorations (see `decor`).
     pub xdg_decoration_state: XdgDecorationState,
+    /// The `wp_viewporter` global (crop and scale of a client buffer; the
+    /// renderer reads the viewport of every surface). Owned for the whole run.
+    pub viewporter_state: ViewporterState,
     /// Colours and metrics of the frame of the decorated windows, read once
     /// at startup from OpusDMTheme (`DecorTheme::load`).
     pub decor_theme: DecorTheme,
@@ -450,6 +454,7 @@ impl State {
         let layer_shell_state = WlrLayerShellState::new::<State>(display);
         let xdg_activation_state = XdgActivationState::new::<State>(display);
         let xdg_decoration_state = XdgDecorationState::new::<State>(display);
+        let viewporter_state = ViewporterState::new::<State>(display);
         let shm_state = ShmState::new::<State>(display, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<State>(display);
         let mut seat_state = SeatState::new();
@@ -482,6 +487,7 @@ impl State {
             layer_shell_state,
             xdg_activation_state,
             xdg_decoration_state,
+            viewporter_state,
             decor_theme: DecorTheme::load(),
             title_layout: TitleLayout::parse(&CompositorConfig::default().title_layout),
             frame_pointer: FramePointer::default(),
@@ -1087,6 +1093,7 @@ impl OutputHandler for State {
 }
 
 delegate_output!(State);
+delegate_viewporter!(State);
 
 #[cfg(test)]
 mod tests {

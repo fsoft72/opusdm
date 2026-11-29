@@ -777,6 +777,8 @@ pub struct TestClient {
     /// Data sources of this client, kept alive for the whole client.
     data_sources: Vec<wl_data_source::WlDataSource>,
     primary_sources: Vec<ZwpPrimarySelectionSourceV1>,
+    /// Interface names of the globals the compositor advertised at connect.
+    advertised: Vec<String>,
 }
 
 impl TestClient {
@@ -852,6 +854,7 @@ impl TestClient {
             let device = m.get_device(&seat, &qh, ());
             (m, device)
         });
+        let advertised = globals.contents().with_list(|list| list.iter().map(|g| g.interface.clone()).collect());
         let mut client = TestClient {
             conn,
             queue,
@@ -868,6 +871,7 @@ impl TestClient {
             primary_manager,
             data_sources: Vec::new(),
             primary_sources: Vec::new(),
+            advertised,
         };
         client.roundtrip();
         client
@@ -1490,6 +1494,12 @@ impl TestClient {
         // Dropping the slot buffer destroys its `wl_buffer` and frees the slot.
         drop(capture.buffer);
         self.conn.flush().expect("flush");
+    }
+
+    /// True when the compositor advertised a global of `interface` (for
+    /// example `wp_viewporter`) when this client connected.
+    pub fn has_global(&self, interface: &str) -> bool {
+        self.advertised.iter().any(|name| name == interface)
     }
 
     /// True when the compositor has `zwp_primary_selection_device_manager_v1`.

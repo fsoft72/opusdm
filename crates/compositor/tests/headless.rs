@@ -2978,6 +2978,13 @@ fn the_clipboard_goes_to_the_client_that_takes_the_keyboard() {
 }
 
 #[test]
+fn the_viewporter_global_is_advertised() {
+    let comp = Compositor::start();
+    let a = TestClient::new(&comp);
+    assert!(a.has_global("wp_viewporter"), "wp_viewporter is advertised");
+}
+
+#[test]
 fn the_primary_selection_goes_to_the_client_that_takes_the_keyboard() {
     let comp = Compositor::start();
     let mut a = TestClient::new(&comp);
