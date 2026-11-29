@@ -24,7 +24,7 @@ pub(crate) fn start() {
         opusdm_ipc::debug_log!("opusdm-hub", "the native compositor applies input.json itself");
         return;
     }
-    // Wayland without labwc or Wayfire: the compositor owns the input settings.
+    // Non-native Wayland: the compositor owns the input settings.
     if session_problem().is_some() { return; }
     let spawned = std::thread::Builder::new().name("input-apply".to_string()).spawn(|| {
         let backend = for_session();

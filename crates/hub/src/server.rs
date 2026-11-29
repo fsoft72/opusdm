@@ -470,7 +470,7 @@ struct Hub {
     owner_tx: Sender<OwnerMsg>,
     /// The X11 grabs, created lazily on the first non-empty global set.
     global_keys: Option<crate::global_keys::GlobalKeys>,
-    /// The Wayland global hotkeys (labwc keybinds or the portal), created
+    /// The Wayland global hotkeys (the native compositor or the portal), created
     /// lazily like the X11 grabs.
     wayland_keys: Option<crate::global_keys_wl::GlobalKeysWl>,
     /// The X11 connection (or, on Wayland, every global hotkey backend)

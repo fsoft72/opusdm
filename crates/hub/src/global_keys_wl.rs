@@ -1,16 +1,11 @@
 //! System-global hotkeys (F-03) on Wayland, where no client may grab keys.
-//! Three ways, picked by the session:
+//! Two ways, picked by the session:
 //!
 //! - **opusdm-compositor** (it exports `OPUSDM_COMPOSITOR_SOCKET` for its
 //!   children, see [`under_native`]): the global hotkeys are sent to the
 //!   compositor (`hotkeys/set`) on its private IPC, which reports each press
 //!   on the same connection (see `opusdm_wayland::native::watch_hotkeys`).
-//! - **labwc** (it sets `LABWC_PID` for its children): the global hotkeys
-//!   become labwc keybinds that start `opusdm-hub --run FUNCTION` (see
-//!   `remote`). They live in a marked block inside `<keyboard>` of labwc's
-//!   `rc.xml` (see `opusdm_wayland::labwc`), rewritten when the hotkeys
-//!   change, after which labwc reloads it.
-//! - **other compositors**: the `org.freedesktop.portal.GlobalShortcuts`
+//! - **other Wayland compositors**: the `org.freedesktop.portal.GlobalShortcuts`
 //!   portal (KDE Plasma, GNOME 48+, Hyprland), which asks the user once to
 //!   confirm the shortcuts and then reports each press.
 //!
@@ -18,15 +13,11 @@
 //! inert, as on a session without X.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use opusdm_ipc::bindings::{parse_key, Hotkey};
 use opusdm_ipc::function::FunctionId;
-
-/// Name of the OpusDM block of labwc's `rc.xml` that holds the hotkeys.
-pub const BLOCK_NAME: &str = "global hotkeys";
 
 /// Called with the function of each global hotkey pressed.
 pub type OnHit = Box<dyn Fn(FunctionId) + Send + Sync>;
@@ -50,15 +41,13 @@ pub enum GlobalKeysWl {
     /// The hotkey table of opusdm-compositor; the handle feeds the writer
     /// thread of `watch_hotkeys`, whose hotkey thread reports the presses.
     Native(opusdm_wayland::native::HotkeyWatch),
-    /// Keybinds in labwc's `rc.xml`.
-    Labwc { rc: PathBuf, hub: PathBuf, sock: PathBuf },
     /// The GlobalShortcuts portal; the thread rebinds what it is sent.
     Portal(mpsc::Sender<Vec<Hotkey>>),
 }
 
 impl GlobalKeysWl {
-    /// Pick the backend: opusdm-compositor when the hub runs under it, then
-    /// labwc, else the portal. `None` (logged) when there is none.
+    /// Pick the backend: opusdm-compositor when the hub runs under it, else
+    /// the portal. `None` (logged) when there is none.
     ///
     /// Ownership (native): the returned value is kept by the hub owner
     /// thread for the whole run; the hotkey thread of `watch_hotkeys` owns
@@ -73,10 +62,6 @@ impl GlobalKeysWl {
                     None
                 }
             };
-        }
-        if opusdm_wayland::labwc::under_labwc() {
-            let hub = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("opusdm-hub"));
-            return Some(GlobalKeysWl::Labwc { rc: opusdm_wayland::labwc::rc_path(), hub, sock: opusdm_ipc::sockpath::hub_sock_path() });
         }
         match portal::start(on_hit) {
             Ok(tx) => Some(GlobalKeysWl::Portal(tx)),
@@ -96,82 +81,11 @@ impl GlobalKeysWl {
                     opusdm_ipc::err_log!("opusdm-hub", "cannot send the global hotkeys to opusdm-compositor: {e}");
                 }
             }
-            GlobalKeysWl::Labwc { rc, hub, sock } => {
-                if let Err(e) = sync_labwc(rc, globals, hub, sock) {
-                    opusdm_ipc::err_log!("opusdm-hub", "cannot write the global hotkeys into {}: {e}", rc.display());
-                }
-            }
             GlobalKeysWl::Portal(tx) => {
                 let _ = tx.send(globals.to_vec());
             }
         }
     }
-}
-
-// --------------------------------------------------------------------------
-// labwc
-// --------------------------------------------------------------------------
-
-/// A hotkey text (`Ctrl+Alt+u`) as a labwc key (`C-A-u`): `S`, `C`, `A`, `W`
-/// for Shift, Ctrl, Alt, Super, then the XKB key name (the same names GDK
-/// uses). `None` when the text does not parse.
-pub fn labwc_key(key: &str) -> Option<String> {
-    let combo = parse_key(key).ok()?;
-    let mut out = String::new();
-    for (on, letter) in [(combo.mods.shift, "S-"), (combo.mods.ctrl, "C-"), (combo.mods.alt, "A-"), (combo.mods.sup, "W-")] {
-        if on { out.push_str(letter); }
-    }
-    out.push_str(&combo.name);
-    Some(out)
-}
-
-/// `text` quoted for a shell-like command line (labwc splits `Execute`
-/// commands that way).
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
-/// The content of the OpusDM block of `rc.xml` for `globals`: one keybind
-/// per hotkey running `hub --run FUNCTION --sock SOCK`. Empty when there are
-/// no global hotkeys. The second value lists the key texts that
-/// do not parse, for the log.
-pub fn labwc_block(globals: &[Hotkey], hub: &Path, sock: &Path) -> (String, Vec<String>) {
-    let mut lines = Vec::new();
-    let mut bad = Vec::new();
-    for hotkey in globals {
-        let Some(key) = labwc_key(&hotkey.key) else {
-            bad.push(hotkey.key.clone());
-            continue;
-        };
-        let command = format!(
-            "{} --run {} --sock {}",
-            shell_quote(&hub.to_string_lossy()),
-            shell_quote(&hotkey.function),
-            shell_quote(&sock.to_string_lossy())
-        );
-        lines.push(format!(
-            "    <keybind key=\"{}\">\n      <action name=\"Execute\" command=\"{}\" />\n    </keybind>\n",
-            opusdm_wayland::labwc::xml_escape(&key),
-            opusdm_wayland::labwc::xml_escape(&command)
-        ));
-    }
-    (lines.concat(), bad)
-}
-
-/// Bring the OpusDM block of `rc` in line with `globals` and have labwc
-/// reload it when the file changed.
-fn sync_labwc(rc: &Path, globals: &[Hotkey], hub: &Path, sock: &Path) -> Result<(), String> {
-    use opusdm_wayland::labwc;
-    let (block, bad) = labwc_block(globals, hub, sock);
-    for key in bad {
-        opusdm_ipc::err_log!("opusdm-hub", "global hotkey '{key}' cannot be written as a labwc keybind");
-    }
-    let current = labwc::read(rc)?;
-    let updated = labwc::with_block(current.as_deref(), labwc::Section::Keyboard, BLOCK_NAME, &block)?;
-    if labwc::write_if_changed(rc, current.as_deref(), &updated)? {
-        labwc::reload()?;
-    }
-    Ok(())
 }
 
 // --------------------------------------------------------------------------
@@ -326,23 +240,9 @@ mod tests {
     }
 
     #[test]
-    fn keys_become_labwc_and_portal_names() {
-        assert_eq!(labwc_key("Ctrl+Alt+u").as_deref(), Some("C-A-u"));
-        assert_eq!(labwc_key("Super+Shift+Return").as_deref(), Some("S-W-Return"));
-        assert_eq!(labwc_key("Ctrl+backslash").as_deref(), Some("C-backslash"));
-        assert_eq!(labwc_key("Hyper+x"), None);
+    fn keys_become_portal_names() {
         assert_eq!(portal_trigger("Ctrl+Shift+space").as_deref(), Some("SHIFT+CTRL+space"));
         assert_eq!(portal_trigger("Super+e").as_deref(), Some("LOGO+e"));
-    }
-
-    #[test]
-    fn the_block_runs_the_hub_with_quoted_arguments() {
-        let (block, bad) = labwc_block(&[hotkey("Ctrl+Print", "exec:opusdm-shot"), hotkey("bad+key", "x")], Path::new("/opt/o dm/opusdm-hub"), Path::new("/run/h.sock"));
-        assert_eq!(bad, ["bad+key"]);
-        assert!(block.starts_with("    <keybind key=\"C-Print\">\n"));
-        assert!(block.contains("command=\"&apos;/opt/o dm/opusdm-hub&apos; --run &apos;exec:opusdm-shot&apos; --sock &apos;/run/h.sock&apos;\""));
-        assert!(block.ends_with("    </keybind>\n"));
-        assert_eq!(labwc_block(&[], Path::new("h"), Path::new("s")).0, "");
     }
 
     #[test]
