@@ -1,4 +1,4 @@
-//! Framing of the JSON IPC sockets of Wayfire and of opusdm-compositor:
+//! Framing of the JSON IPC sockets of opusdm-compositor:
 //! every message is a 4 byte little-endian length followed by that many
 //! bytes of JSON. A request is `{"method": ..., "data": {...}}`.
 
@@ -59,6 +59,6 @@ mod tests {
     fn the_json_error_names_the_peer() {
         let (mut a, mut b) = UnixStream::pair().unwrap();
         a.write_all(&frame(b"nope")).unwrap();
-        assert!(receive_from(&mut b, 1024, "Wayfire").unwrap_err().starts_with("bad JSON from Wayfire: "));
+        assert!(receive_from(&mut b, 1024, "Peer").unwrap_err().starts_with("bad JSON from Peer: "));
     }
 }

@@ -1,5 +1,5 @@
 //! The Wayland side of the screen manager: `wlr-randr` (the
-//! `wlr-output-management` protocol of labwc, sway and other wlroots
+//! `wlr-output-management` protocol of sway and other wlroots
 //! compositors). It reads `wlr-randr --json` into the same model the
 //! `xrandr` parser fills, and sets a whole layout with one call.
 //!

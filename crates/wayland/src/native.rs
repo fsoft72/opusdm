@@ -4,14 +4,14 @@
 //! requests, follows the changes ([`watch`]) and receives the global hotkeys
 //! of the hub ([`watch_hotkeys`]).
 //!
-//! Wire format (the Wayfire framing, see `frame.rs`): a 4 byte little-endian
+//! Wire format (the length-prefixed JSON framing, see `frame.rs`): a 4 byte little-endian
 //! length, then JSON. A request is `{"method": ..., "data": {...}}`; the
 //! reply is `{"ok": true, ...}` or `{"error": "..."}`. After `watch` the
 //! connection also receives events, objects with an `"event"` key; replies
 //! never have one, so the reader routes on that key.
 //!
-//! Nothing here is used unless [`under_native`] is true: the labwc, Wayfire
-//! and X11 sessions never reach this module.
+//! Nothing here is used unless [`under_native`] is true: the other Wayland
+//! sessions and the X11 session never reach this module.
 
 use std::ffi::OsString;
 use std::net::Shutdown;

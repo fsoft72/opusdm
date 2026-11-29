@@ -1,4 +1,4 @@
-//! Screenshots on Wayland through `wlr-screencopy` (labwc, sway and other
+//! Screenshots on Wayland through `wlr-screencopy` (sway and other
 //! wlroots compositors): every output is copied into shared memory and
 //! returned as opaque RGBA with its place in the compositor's layout.
 //!
