@@ -49,7 +49,8 @@
 //! inhibition, a new `idle/set`) sends `"active"` and clears the overlay.
 //! The inhibit state counts both a shown Wayland inhibitor surface and the
 //! external inhibitors the hub reports (`idle/inhibit {"count"}`, D-Bus
-//! ScreenSaver clients); it holds the hub timers and the
+//! ScreenSaver clients; dropped to 0 when the hub that reported it goes
+//! or is replaced); it holds the hub timers and the
 //! `get_idle_notification` ones alike. While locked only the locker's own
 //! surfaces can inhibit: nothing else is shown.
 //!
@@ -114,12 +115,15 @@ struct HubIdle {
     dimmed_at: Option<Instant>,
     /// External inhibitors reported by the hub.
     external: u32,
+    /// The hub connection that reported `external`: when the hub goes or
+    /// another one takes its place the count is dropped (`idle_tick`).
+    external_from: Option<u64>,
 }
 
 impl HubIdle {
     /// No timer, no inhibitor.
     fn new(now: Instant) -> HubIdle {
-        HubIdle { dim: None, lock: None, since: now, dim_sent: false, lock_sent: false, dimmed_at: None, external: 0 }
+        HubIdle { dim: None, lock: None, since: now, dim_sent: false, lock_sent: false, dimmed_at: None, external: 0, external_from: None }
     }
 
     /// True when a timer is set.
@@ -307,7 +311,21 @@ impl State {
             opusdm_ipc::debug_log!(LOG_TAG, "idle: external inhibitors {} -> {count}", self.idle.hub.external);
         }
         self.idle.hub.external = count;
+        self.idle.hub.external_from = self.ipc.hub_id();
         self.idle_tick();
+    }
+
+    /// Drops the external inhibitor count when the hub that reported it is
+    /// gone or replaced (a new hub starts from 0 and may never send
+    /// `idle/inhibit {"count":0}`): logged; the inhibit state follows in
+    /// the same tick.
+    fn _drop_stale_external(&mut self) {
+        if self.idle.hub.external == 0 { return; }
+        let hub = self.ipc.hub_id();
+        if hub.is_some() && hub == self.idle.hub.external_from { return; }
+        opusdm_ipc::err_log!(LOG_TAG, "idle: the hub that reported {} external inhibitor(s) is gone, the count is reset to 0", self.idle.hub.external);
+        self.idle.hub.external = 0;
+        self.idle.hub.external_from = None;
     }
 
     /// The opacity of the dim overlay now (`None`: not dimmed).
@@ -330,6 +348,7 @@ impl State {
     /// surface, `_idle_surface_shown`, or an external inhibitor) and sends
     /// the `idled` and the hub events that are due.
     pub fn idle_tick(&mut self) {
+        self._drop_stale_external();
         let hub_idle = self.idle.hub.timers_set() || self.idle.hub.external > 0;
         if self.idle.notifications.is_empty() && self.idle.inhibitors.is_empty() && !self.idle.inhibited && !hub_idle { return; }
         let now = Instant::now();

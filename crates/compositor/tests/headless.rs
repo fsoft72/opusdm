@@ -7231,3 +7231,29 @@ fn outputs_power_off_pauses_captures_and_on_resumes() {
     assert_eq!(scene_all(&comp)["outputs_off"], false, "input powers the outputs on");
     assert!(comp.wait_log("outputs: powered on (input)", Duration::from_secs(2)));
 }
+
+#[test]
+fn the_external_inhibitor_count_goes_with_the_hub() {
+    let comp = Compositor::start_debug();
+    let mut old = lock_hub(&comp);
+    hub_ok(&mut old, "idle/inhibit", json!({"count": 1}));
+    hub_ok(&mut old, "idle/set", json!({"dim_secs": 1, "lock_secs": 0}));
+    assert_eq!(next_idle(&mut old, Duration::from_millis(1600)), None, "inhibited by the external count");
+    drop(old);
+    assert!(comp.wait_log("the count is reset to 0", Duration::from_secs(2)), "the count of a dead hub is dropped");
+    let mut new = lock_hub(&comp);
+    assert_eq!(next_idle(&mut new, IDLE_EVENT_WAIT).as_deref(), Some("dim"), "the timers run again for the new hub");
+}
+
+#[test]
+fn a_new_hub_drops_the_external_count_of_the_old_one() {
+    let comp = Compositor::start_debug();
+    let mut old = lock_hub(&comp);
+    hub_ok(&mut old, "idle/inhibit", json!({"count": 2}));
+    hub_ok(&mut old, "idle/set", json!({"dim_secs": 1, "lock_secs": 0}));
+    // A live update: the new hub connects while the old connection is still open.
+    let mut new = lock_hub(&comp);
+    assert!(comp.wait_log("the count is reset to 0", Duration::from_secs(2)));
+    assert_eq!(next_idle(&mut new, IDLE_EVENT_WAIT).as_deref(), Some("dim"));
+    drop(old);
+}

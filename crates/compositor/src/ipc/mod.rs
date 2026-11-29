@@ -221,6 +221,12 @@ impl IpcServer {
         self._forget_hub(id);
     }
 
+    /// The connection id of the hub now (`None`: no hub). Ids are never
+    /// reused while the compositor runs, so a new hub has a new id.
+    pub fn hub_id(&self) -> Option<u64> {
+        self.hub
+    }
+
     /// Sends `event` to the hub. False (nothing sent) when there is no hub.
     pub fn send_to_hub(&mut self, event: &Value) -> bool {
         let Some(id) = self.hub.filter(|id| self.conns.get(id).is_some_and(|c| c.watch)) else { return false };
