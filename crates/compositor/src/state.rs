@@ -87,6 +87,9 @@ pub enum CaptureHold {
     /// The lock mode is on (`lock.rs`): nothing new of the desktop may reach
     /// a screen share while locked.
     Lock,
+    /// The outputs are powered off (`outputs/power {"on": false}`): the
+    /// DRM backend draws nothing, so the captures wait for the power on.
+    OutputsOff,
 }
 
 /// The reasons that hold the screen captures now; plain flags owned by
@@ -97,12 +100,14 @@ pub struct CaptureHolds {
     session: bool,
     /// `CaptureHold::Lock` is on.
     lock: bool,
+    /// `CaptureHold::OutputsOff` is on.
+    outputs_off: bool,
 }
 
 impl CaptureHolds {
     /// True when at least one reason holds the captures.
     pub fn any(&self) -> bool {
-        self.session || self.lock
+        self.session || self.lock || self.outputs_off
     }
 
     /// Turns `reason` on or off; true when that changed something.
@@ -110,6 +115,7 @@ impl CaptureHolds {
         let flag = match reason {
             CaptureHold::Session => &mut self.session,
             CaptureHold::Lock => &mut self.lock,
+            CaptureHold::OutputsOff => &mut self.outputs_off,
         };
         let changed = *flag != on;
         *flag = on;
@@ -118,7 +124,7 @@ impl CaptureHolds {
 
     /// The reasons on, for the log lines (`"none"` when none is).
     pub fn names(&self) -> String {
-        let names: Vec<&str> = [(self.session, "session paused"), (self.lock, "locked")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+        let names: Vec<&str> = [(self.session, "session paused"), (self.lock, "locked"), (self.outputs_off, "outputs off")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
         if names.is_empty() { "none".to_string() } else { names.join(", ") }
     }
 }
@@ -429,6 +435,9 @@ pub struct State {
     /// The lock mode (`lock.rs`, which says who owns what): off until the
     /// hub sends `lock/enter`.
     pub lock: crate::lock::LockState,
+    /// True while the outputs are powered off (`outputs/power`,
+    /// `State::outputs_power`); plain flag owned here for the whole run.
+    pub outputs_off: bool,
 }
 
 impl State {
@@ -526,6 +535,7 @@ impl State {
             xwayland: XWaylandState::default(),
             idle,
             lock: crate::lock::LockState::default(),
+            outputs_off: false,
         }
     }
 
@@ -652,6 +662,28 @@ impl State {
             (true, false) => opusdm_ipc::debug_log!(LOG_TAG, "captures resumed: {held} held answered on the next frame"),
             _ => opusdm_ipc::debug_log!(LOG_TAG, "captures still held ({reasons}): {reason:?} {}", if on { "added" } else { "removed" }),
         }
+    }
+
+    /// `outputs/power {"on"}` from the hub, or any input while the outputs
+    /// are off (`idle_activity`, `why` for the log): powers every output
+    /// off or on through the output backend (DRM: the CRTCs cleared, then
+    /// a full redraw at power on; nested and headless: a logged no-op) and
+    /// holds the screen captures while off (`CaptureHold::OutputsOff`).
+    /// Nothing when the outputs already are in that state (traced). An
+    /// error when the backend refused: the outputs stay as they were.
+    pub fn outputs_power(&mut self, on: bool, why: &str) -> Result<(), String> {
+        if self.outputs_off != on {
+            opusdm_ipc::debug_log!(LOG_TAG, "outputs: power {} ({why}): already so", if on { "on" } else { "off" });
+            return Ok(());
+        }
+        match self.screens.backend.as_mut() {
+            Some(backend) => backend.set_power(on)?,
+            None => opusdm_ipc::debug_log!(LOG_TAG, "outputs: power {on} ({why}): no output backend (unit test), state only"),
+        }
+        self.outputs_off = !on;
+        self.set_capture_hold(CaptureHold::OutputsOff, !on);
+        opusdm_ipc::debug_log!(LOG_TAG, "outputs: powered {} ({why})", if on { "on" } else { "off" });
+        Ok(())
     }
 
     /// Releases, at `time`, every held pointer button and key through
@@ -1073,5 +1105,16 @@ mod tests {
         assert!(holds.set(CaptureHold::Lock, false));
         assert!(!holds.any());
         assert_eq!(holds.names(), "none");
+    }
+
+    #[test]
+    fn outputs_off_is_a_hold_reason_of_its_own() {
+        let mut holds = CaptureHolds::default();
+        assert!(holds.set(CaptureHold::OutputsOff, true));
+        assert!(holds.any());
+        assert!(holds.set(CaptureHold::Lock, true));
+        assert_eq!(holds.names(), "locked, outputs off");
+        assert!(holds.set(CaptureHold::OutputsOff, false));
+        assert!(holds.any(), "the lock still holds them");
     }
 }

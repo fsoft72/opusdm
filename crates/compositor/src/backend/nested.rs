@@ -196,6 +196,13 @@ impl OutputBackend for NestedScreens {
     fn disable(&mut self, name: &str) {
         opusdm_ipc::err_log!(LOG_TAG, "the nested output {name} cannot be turned off, it stays on");
     }
+
+    /// The host window is not a monitor to power: a logged no-op (the
+    /// window keeps showing the scene).
+    fn set_power(&mut self, on: bool) -> Result<(), String> {
+        opusdm_ipc::debug_log!(LOG_TAG, "nested: outputs power {}: no-op (the host window stays)", if on { "on" } else { "off" });
+        Ok(())
+    }
 }
 
 /// The layout of the nested output at startup: on, at the origin, primary.

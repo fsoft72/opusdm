@@ -236,6 +236,10 @@ struct Gpu {
     cursor: Option<MemoryRenderBuffer>,
     /// False while the session is paused: nothing is rendered.
     active: bool,
+    /// True while the outputs are powered off (`DrmScreens::set_power`):
+    /// nothing is rendered or queued (a queued frame would light the CRTC
+    /// again) until the power on.
+    powered_off: bool,
     /// The libinput context (one clone; the other is in the libinput event
     /// source): suspended and resumed with the session.
     libinput: Libinput,
@@ -480,6 +484,7 @@ fn _open_output(session: &mut LibSeatSession, libinput: Libinput) -> Result<Open
         errors: ErrorThrottle::default(),
         cursor,
         active: true,
+        powered_off: false,
         libinput,
         input_devices: Vec::new(),
     };
@@ -734,6 +739,8 @@ fn _on_drm_event(gpu: &SharedGpu, data: &mut LoopData, event: DrmEvent) {
 fn _frame(gpu: &mut Gpu, data: &mut LoopData, only: Option<crtc::Handle>) {
     // Not a failure: the captures wait for the resume (logged once by `set_captures_paused`).
     if !gpu.active { return; }
+    // Not a failure: the outputs are off (`set_power`), the captures wait for the power on.
+    if gpu.powered_off { return; }
     import_dmabufs(&mut gpu.renderer, &mut data.state);
     _reset_dead_cursor(&mut data.state);
     let primary = data.state.outputs.primary().clone();
@@ -978,6 +985,43 @@ impl OutputBackend for DrmScreens {
         } else {
             opusdm_ipc::debug_log!(LOG_TAG, "drm: {name} turned off, its CRTC released");
         }
+    }
+
+    /// Off: `DrmCompositor::clear` on every output (DPMS off, planes
+    /// disabled, the pending frame dropped) and no frame rendered until the
+    /// power on; while the session is paused the kernel is not touched,
+    /// only the flag is set (the CRTCs belong to another VT). On: the
+    /// state of every `DrmCompositor` reset and its buffers dropped (as at
+    /// a session resume: the next render is a full one, its commit sets
+    /// the mode again), rendered from the next frame tick. A failure on one
+    /// output is logged and the others go on.
+    fn set_power(&mut self, on: bool) -> Result<(), String> {
+        let mut gpu = _borrow(&self.gpu, "outputs power").ok_or("the GPU is not available")?;
+        if !on {
+            gpu.powered_off = true;
+            if !gpu.active {
+                opusdm_ipc::debug_log!(LOG_TAG, "drm: outputs power off while the session is paused: nothing rendered from the resume on");
+                return Ok(());
+            }
+            for out in &mut gpu.outputs {
+                match out.compositor.clear() {
+                    Ok(()) => opusdm_ipc::debug_log!(LOG_TAG, "drm: {} powered off (CRTC {:?} cleared)", out.output.name(), out.crtc),
+                    Err(e) => opusdm_ipc::err_log!(LOG_TAG, "drm: {}: power off failed ({e}): it keeps showing its last frame", out.output.name()),
+                }
+                out.pending_since = None;
+            }
+            return Ok(());
+        }
+        gpu.powered_off = false;
+        for out in &mut gpu.outputs {
+            if let Err(e) = out.compositor.reset_state() {
+                opusdm_ipc::err_log!(LOG_TAG, "drm: {}: compositor state not reset at power on: {e}", out.output.name());
+            }
+            out.compositor.reset_buffers();
+            out.pending_since = None;
+            opusdm_ipc::debug_log!(LOG_TAG, "drm: {} powered on, full redraw at the next frame", out.output.name());
+        }
+        Ok(())
     }
 }
 

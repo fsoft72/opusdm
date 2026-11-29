@@ -125,6 +125,12 @@ impl OutputBackend for HeadlessScreens {
     fn disable(&mut self, name: &str) {
         opusdm_ipc::debug_log!(LOG_TAG, "headless monitor {name} turned off");
     }
+
+    /// Nothing to power on a headless output: a logged no-op.
+    fn set_power(&mut self, on: bool) -> Result<(), String> {
+        opusdm_ipc::debug_log!(LOG_TAG, "headless: outputs power {}: no-op (no monitor)", if on { "on" } else { "off" });
+        Ok(())
+    }
 }
 
 /// The headless output number `number` (from 1) of `spec`, at its position.

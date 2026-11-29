@@ -319,6 +319,12 @@ pub trait OutputBackend {
 
     /// Turns the monitor `name` off (its output already left the state).
     fn disable(&mut self, name: &str);
+
+    /// Powers every monitor off (`on` false: nothing is shown, the layout
+    /// and the outputs stay) or on again with a full redraw
+    /// (`State::outputs_power`); every transition is logged. An error when
+    /// the backend could not do it.
+    fn set_power(&mut self, on: bool) -> Result<(), String>;
 }
 
 /// The connected monitors, the layout set now and the backend that sets it.
@@ -858,6 +864,11 @@ mod tests {
 
         fn disable(&mut self, name: &str) {
             self.calls.borrow_mut().push(format!("disable {name}"));
+        }
+
+        fn set_power(&mut self, on: bool) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("power {on}"));
+            Ok(())
         }
     }
 

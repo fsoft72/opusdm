@@ -113,6 +113,9 @@ pub fn ipc_send_raw(comp: &Compositor, bytes: &[u8]) -> bool {
 /// A `watch` connection: the events the compositor sends on it.
 pub struct IpcWatch {
     stream: UnixStream,
+    /// Events read by `request_keeping_events` before its reply, handed
+    /// out first by `next_event`.
+    kept: std::collections::VecDeque<Value>,
 }
 
 /// Opens a connection, sends `watch` and checks its `{"ok": true}` reply.
@@ -121,7 +124,7 @@ pub fn ipc_watch(comp: &Compositor) -> IpcWatch {
     _send(&mut stream, "watch", json!({}));
     let reply = _read_message(&mut stream, Instant::now() + REQUEST_TIMEOUT).expect("reply to watch");
     assert_eq!(reply["ok"], true, "watch refused: {reply}");
-    IpcWatch { stream }
+    IpcWatch { stream, kept: std::collections::VecDeque::new() }
 }
 
 /// Opens a connection that becomes the hub: sends `hotkeys/set` with
@@ -135,7 +138,7 @@ pub fn ipc_hub(comp: &Compositor, data: Value) -> (IpcWatch, Value) {
     _send(&mut stream, "watch", json!({}));
     let reply = _read_message(&mut stream, Instant::now() + REQUEST_TIMEOUT).expect("reply to watch");
     assert_eq!(reply["ok"], true, "watch refused: {reply}");
-    (IpcWatch { stream }, set)
+    (IpcWatch { stream, kept: std::collections::VecDeque::new() }, set)
 }
 
 impl IpcWatch {
@@ -152,9 +155,23 @@ impl IpcWatch {
         }
     }
 
-    /// The next event, waiting at most `timeout`; `None` on timeout or when
-    /// the compositor closed the connection.
+    /// As `request`, but the events that come before the reply are kept
+    /// (the request itself may cause one, sent before its reply) and
+    /// handed out first by `next_event`.
+    pub fn request_keeping_events(&mut self, method: &str, data: Value) -> Value {
+        _send(&mut self.stream, method, data);
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        loop {
+            let message = _read_message(&mut self.stream, deadline).unwrap_or_else(|| panic!("no reply to {method}"));
+            if message.get("event").is_none() { return message; }
+            self.kept.push_back(message);
+        }
+    }
+
+    /// The next event (a kept one first), waiting at most `timeout`;
+    /// `None` on timeout or when the compositor closed the connection.
     pub fn next_event(&mut self, timeout: Duration) -> Option<Value> {
+        if let Some(kept) = self.kept.pop_front() { return Some(kept); }
         _read_message(&mut self.stream, Instant::now() + timeout)
     }
 

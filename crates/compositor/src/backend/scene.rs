@@ -8,11 +8,14 @@
 //! list holds, in order, is decided by `scene_items` (also read by IPC
 //! `debug/scene`): while locked (`lock.rs`) only the locker windows on a
 //! solid black backdrop, the pointer of other clients and the drag icon
-//! left out.
+//! left out; while dimmed (`idle.rs`, not locked) a black overlay in
+//! front of everything but the pointer, its opacity following the ramp
+//! of `State::dim_alpha` (the screen captures get it too: one list).
 //!
 //! Ownership: a backend owns one `SceneCache` for the whole run, in the
 //! state of its frame timer (nested) or of its outputs (DRM). It keeps the
-//! snap preview buffer, the black lock backdrop and the drawn title bars
+//! snap preview buffer, the black lock backdrop, the dim overlay and the
+//! drawn title bars
 //! between frames; dropping it
 //! only drops those images (they are drawn again on the next frame of a new
 //! cache). `SceneParts` lives for one frame: built by `SceneCache::parts`,
@@ -79,6 +82,8 @@ pub enum SceneItem {
     Window(Window),
     /// The black backdrop of the lock mode, covering the whole output.
     LockBackdrop,
+    /// The dim overlay (`idle.rs`), covering the whole output, in front.
+    Dim,
 }
 
 /// Which compositor drawn parts the frame has (the switcher, the menu and
@@ -91,6 +96,8 @@ pub struct PartsShown {
     pub menu: bool,
     /// The snap zone preview is there.
     pub preview: bool,
+    /// The dim overlay is on.
+    pub dim: bool,
 }
 
 render_elements! {
@@ -142,6 +149,10 @@ pub struct SceneCache {
     /// The black backdrop of the lock mode (one buffer for the whole run,
     /// sized to the largest output, so its element keeps its id).
     lock_backdrop: SolidColorBuffer,
+    /// The dim overlay (one buffer for the whole run, sized to the largest
+    /// output; its colour carries the opacity of the ramp, so each step is
+    /// damage).
+    dim: SolidColorBuffer,
 }
 
 /// What one frame draws for the frame of a decorated window.
@@ -168,12 +179,14 @@ pub struct SceneParts<'a> {
     frames: HashMap<WindowId, DecorDraw>,
     /// The black lock backdrop while locked (`None` when not locked).
     lock_backdrop: Option<&'a SolidColorBuffer>,
+    /// The dim overlay while dimmed (`None` when not dimmed).
+    dim: Option<&'a SolidColorBuffer>,
 }
 
 impl SceneParts<'_> {
     /// Which compositor drawn parts this frame has.
     fn shown(&self) -> PartsShown {
-        PartsShown { switcher: self.switcher.is_some(), menu: self.menu.is_some(), preview: self.preview.is_some() }
+        PartsShown { switcher: self.switcher.is_some(), menu: self.menu.is_some(), preview: self.preview.is_some(), dim: self.dim.is_some() }
     }
 }
 
@@ -184,6 +197,7 @@ impl Default for SceneCache {
             snap_preview: SolidColorBuffer::new((0, 0), SNAP_PREVIEW_COLOR),
             decor: HashMap::new(),
             lock_backdrop: SolidColorBuffer::new((0, 0), LOCK_BACKDROP_COLOR),
+            dim: SolidColorBuffer::new((0, 0), _dim_color(0.0)),
         }
     }
 }
@@ -192,14 +206,19 @@ impl SceneCache {
     /// The parts of this frame: the snap zone preview sized to
     /// `State::snap_preview`, the window menu, the window switcher and the
     /// frames of the decorated windows (drawn again only when they
-    /// changed) and, while locked, the black backdrop sized to the largest
-    /// output. A part that fails to draw is logged through `errors` (rate
-    /// limited) and left out.
+    /// changed), while locked the black backdrop and while dimmed the dim
+    /// overlay at the opacity of now, both sized to the largest output. A
+    /// part that fails to draw is logged through `errors` (rate limited)
+    /// and left out.
     pub fn parts<'a>(&'a mut self, state: &mut State, errors: &mut ErrorThrottle) -> SceneParts<'a> {
-        let Self { snap_preview, decor, lock_backdrop } = self;
+        let Self { snap_preview, decor, lock_backdrop, dim } = self;
         let lock_backdrop = state.locked().then(|| {
             lock_backdrop.update(_largest_output(state), LOCK_BACKDROP_COLOR);
             &*lock_backdrop
+        });
+        let dim = state.dim_alpha().map(|alpha| {
+            dim.update(_largest_output(state), _dim_color(alpha));
+            &*dim
         });
         let preview = state.snap_preview.map(|rect| {
             snap_preview.update((rect.w, rect.h), SNAP_PREVIEW_COLOR);
@@ -208,8 +227,13 @@ impl SceneCache {
         let menu = _menu_images(state, errors);
         let switcher = _switcher_image(state, errors);
         let frames = _decor_draws(state, decor, errors);
-        SceneParts { menu, switcher, preview, frames, lock_backdrop }
+        SceneParts { menu, switcher, preview, frames, lock_backdrop, dim }
     }
+}
+
+/// The premultiplied colour of the black dim overlay at `alpha`.
+fn _dim_color(alpha: f32) -> [f32; 4] {
+    [0.0, 0.0, 0.0, alpha]
 }
 
 /// The largest width and height of the outputs, in logical and in mode
@@ -310,8 +334,10 @@ fn _output_origin(state: &State, output: &Output, errors: &mut ErrorThrottle) ->
 /// parts only when `parts` has them. Popups come with their parent, the
 /// frame of a decorated window with it. While locked: only the locker
 /// windows, topmost first, then the black backdrop (no layer, no other
-/// window, no menu, switcher or preview). The order matches the hit test
-/// of `input.rs`.
+/// window, no menu, switcher or preview, no dim: the lock is black). The
+/// dim overlay, when `parts` has it, comes first (in front of everything).
+/// The order matches the hit test of `input.rs` (the overlay takes no
+/// input: any input clears it).
 pub fn scene_items(state: &State, output: &Output, parts: PartsShown) -> Vec<SceneItem> {
     if state.locked() {
         let mut items: Vec<SceneItem> = state.locker_windows().into_iter().rev().map(SceneItem::Window).collect();
@@ -319,6 +345,7 @@ pub fn scene_items(state: &State, output: &Output, parts: PartsShown) -> Vec<Sce
         return items;
     }
     let mut items = Vec::new();
+    if parts.dim { items.push(SceneItem::Dim); }
     if parts.switcher { items.push(SceneItem::Switcher); }
     if parts.menu { items.push(SceneItem::Menu); }
     if parts.preview { items.push(SceneItem::Preview); }
@@ -382,6 +409,14 @@ where
             SceneItem::LockBackdrop => {
                 let Some(buffer) = parts.lock_backdrop else {
                     errors.log("lock backdrop", &format!("locked but the frame has no backdrop: output {} shows the clear colour", output.name()));
+                    continue;
+                };
+                let element = SolidColorRenderElement::from_buffer(buffer, (0, 0), Scale::from(1.0), 1.0, Kind::Unspecified);
+                elements.push(SceneElement::Solid(element));
+            }
+            SceneItem::Dim => {
+                let Some(buffer) = parts.dim else {
+                    errors.log("dim overlay", &format!("dimmed but the frame has no overlay: output {} is not dimmed", output.name()));
                     continue;
                 };
                 let element = SolidColorRenderElement::from_buffer(buffer, (0, 0), Scale::from(1.0), 1.0, Kind::Unspecified);

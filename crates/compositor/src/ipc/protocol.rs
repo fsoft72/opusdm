@@ -114,8 +114,8 @@ pub fn handle(state: &mut State, req: &Request) -> (Value, After) {
 /// Runs the request `req` on `state` and returns its reply (`{"ok": true,
 /// ...}` or `{"error": "..."}`, logged with `err_log!`) and what the
 /// connection does next. `from_hub`: the request came on the hub
-/// connection (`IpcServer::hub`), the only one that may send `lock/enter`
-/// and `lock/exit`.
+/// connection (`IpcServer::hub`), the only one that may send `lock/enter`,
+/// `lock/exit`, `idle/set`, `idle/inhibit` and `outputs/power`.
 pub fn handle_from(state: &mut State, req: &Request, from_hub: bool) -> (Value, After) {
     opusdm_ipc::debug_log!(LOG_TAG, "ipc request {} {}", req.method, req.data);
     let after = match req.method.as_str() {
@@ -182,6 +182,20 @@ fn _run(state: &mut State, req: &Request, from_hub: bool) -> Result<Value, Strin
             state.lock_exit();
             Ok(json!({}))
         }
+        "idle/set" => {
+            _hub_only(from_hub, "idle/set")?;
+            state.idle_set(_u32(data, "dim_secs")?, _u32(data, "lock_secs")?);
+            Ok(json!({}))
+        }
+        "idle/inhibit" => {
+            _hub_only(from_hub, "idle/inhibit")?;
+            state.idle_inhibit(_u32(data, "count")?);
+            Ok(json!({}))
+        }
+        "outputs/power" => {
+            _hub_only(from_hub, "outputs/power")?;
+            state.outputs_power(_bool(data, "on")?, "outputs/power").map(|_| json!({}))
+        }
         "session/quit" => {
             opusdm_ipc::debug_log!(LOG_TAG, "session/quit: stopping the compositor");
             state.quit.store(true, Ordering::Relaxed);
@@ -236,22 +250,26 @@ fn _hub_only(from_hub: bool, method: &str) -> Result<(), String> {
 
 /// `debug/scene`: what the scene of each output draws now
 /// (`backend::scene::scene_items`, the parts as open in the state): per
-/// output its `name`, `black` (the lock backdrop), the window ids,
+/// output its `name`, `black` (the lock backdrop), `dim` (the dim
+/// overlay, front), the window ids,
 /// the layer namespaces and the compositor parts (`menu`, `switcher`,
-/// `preview`), front to back. Refused unless the compositor runs with test
-/// input (`--headless`).
+/// `preview`), front to back; with `locked`, `dim_alpha` (the overlay
+/// opacity now, null when not dimmed) and `outputs_off`. Refused unless
+/// the compositor runs with test input (`--headless`).
 fn _debug_scene(state: &State) -> Result<Value, String> {
     use crate::backend::scene::{scene_items, PartsShown, SceneItem};
     if !state.test_input { return Err("debug/scene is only available with --headless".to_string()); }
-    let parts = PartsShown { switcher: state.switcher.is_some(), menu: state.menu.is_some(), preview: state.snap_preview.is_some() };
+    let dim = state.dim_alpha();
+    let parts = PartsShown { switcher: state.switcher.is_some(), menu: state.menu.is_some(), preview: state.snap_preview.is_some(), dim: dim.is_some() };
     let outputs: Vec<Value> = state
         .outputs
         .iter()
         .map(|output| {
-            let (mut black, mut windows, mut layers, mut names) = (false, Vec::new(), Vec::new(), Vec::new());
+            let (mut black, mut dimmed, mut windows, mut layers, mut names) = (false, false, Vec::new(), Vec::new(), Vec::new());
             for item in scene_items(state, output, parts) {
                 match item {
                     SceneItem::LockBackdrop => black = true,
+                    SceneItem::Dim => dimmed = true,
                     SceneItem::Window(w) => {
                         let id = crate::xwayland::window_wl(&w).and_then(|wl| state.windows.get(&wl)).map(|i| i.id.0);
                         windows.push(json!(id));
@@ -262,10 +280,10 @@ fn _debug_scene(state: &State) -> Result<Value, String> {
                     SceneItem::Preview => names.push(json!("preview")),
                 }
             }
-            json!({"name": output.name(), "black": black, "windows": windows, "layers": layers, "parts": names})
+            json!({"name": output.name(), "black": black, "dim": dimmed, "windows": windows, "layers": layers, "parts": names})
         })
         .collect();
-    Ok(json!({"outputs": outputs, "locked": state.locked()}))
+    Ok(json!({"outputs": outputs, "locked": state.locked(), "dim_alpha": dim, "outputs_off": state.outputs_off}))
 }
 
 /// The `"settings"` of an `input/apply` request: input settings as

@@ -7069,3 +7069,165 @@ fn a_window_unmapped_then_asking_for_fullscreen_on_an_output_maps_there() {
     let geo = &list["windows"][0]["geometry"];
     assert_eq!((geo["x"].clone(), geo["y"].clone()), (json!(1280), json!(0)), "on the requested output, not at its old place: {list}");
 }
+
+/// How long a hub idle test waits for an idle event that must come.
+const IDLE_EVENT_WAIT: Duration = Duration::from_secs(5);
+
+/// The next `idle` event on the hub connection `hub` within `timeout`: its
+/// `state` (`dim`, `lock`, `active`), `None` when none came.
+fn next_idle(hub: &mut common::ipc::IpcWatch, timeout: Duration) -> Option<String> {
+    hub.wait_for_event("idle", timeout).map(|e| e["state"].as_str().unwrap_or("?").to_string())
+}
+
+/// Sends `method` with `data` on the hub connection and checks the reply;
+/// the events that come before the reply are kept for `next_idle`.
+fn hub_ok(hub: &mut common::ipc::IpcWatch, method: &str, data: serde_json::Value) {
+    let reply = hub.request_keeping_events(method, data);
+    assert_eq!(reply["ok"], true, "{method} refused: {reply}");
+}
+
+/// `debug/scene` as a whole.
+fn scene_all(comp: &Compositor) -> serde_json::Value {
+    let reply = ipc_request(comp, "debug/scene", json!({}));
+    assert_eq!(reply["ok"], true, "debug/scene refused: {reply}");
+    reply
+}
+
+#[test]
+fn idle_dim_then_lock_events_follow_the_set_timers() {
+    let comp = Compositor::start_debug();
+    let refused = ipc_request(&comp, "idle/set", json!({"dim_secs": 1, "lock_secs": 2}));
+    assert!(refused["error"].as_str().unwrap_or("").contains("only accepted from the hub"), "{refused}");
+    let mut hub = lock_hub(&comp);
+    let set = Instant::now();
+    hub_ok(&mut hub, "idle/set", json!({"dim_secs": 1, "lock_secs": 2}));
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("dim"));
+    let dim = set.elapsed();
+    assert!(dim >= Duration::from_millis(950) && dim < Duration::from_millis(1800), "dim after {dim:?}");
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("lock"));
+    let lock = set.elapsed();
+    assert!(lock >= Duration::from_millis(1950) && lock < Duration::from_millis(2800), "lock after {lock:?}");
+    assert_eq!(next_idle(&mut hub, Duration::from_millis(1500)), None, "each event once per idle period");
+    // 0 = never: new timers end the idle period (active) and nothing more comes.
+    hub_ok(&mut hub, "idle/set", json!({"dim_secs": 0, "lock_secs": 0}));
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("active"), "new timers end the idle period");
+    assert_eq!(next_idle(&mut hub, Duration::from_millis(1500)), None, "0 never fires");
+}
+
+#[test]
+fn input_after_dim_sends_active() {
+    let comp = Compositor::start_debug();
+    let mut hub = lock_hub(&comp);
+    hub_ok(&mut hub, "idle/set", json!({"dim_secs": 1, "lock_secs": 0}));
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("dim"));
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["dim"], true);
+    let moved = Instant::now();
+    assert_eq!(ipc_request(&comp, "debug/pointer", json!({"x": 10.0, "y": 10.0}))["ok"], true);
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("active"));
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["dim"], false, "input clears the dim");
+    // The timer starts again from the input.
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("dim"));
+    assert!(moved.elapsed() >= Duration::from_millis(950), "dim again only after a full period: {:?}", moved.elapsed());
+    assert_eq!(ipc_request(&comp, "debug/key", json!({"keycode": 38}))["ok"], true);
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("active"), "a key undims too");
+}
+
+#[test]
+fn a_shown_wayland_inhibitor_stops_the_idle_events() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let mut idle = idle_client::IdleClient::on(w.wl_surface());
+    let _inhibitor = idle.inhibit(w.wl_surface());
+    let mut hub = lock_hub(&comp);
+    hub_ok(&mut hub, "idle/set", json!({"dim_secs": 1, "lock_secs": 2}));
+    assert_eq!(next_idle(&mut hub, Duration::from_millis(2600)), None, "a shown inhibitor holds the hub timers");
+    let minimized = Instant::now();
+    w.xdg().set_minimized();
+    c.roundtrip();
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("dim"), "dim once the inhibitor is hidden");
+    assert!(minimized.elapsed() >= Duration::from_millis(900), "the timer starts at the end of the inhibition: {:?}", minimized.elapsed());
+}
+
+#[test]
+fn an_external_inhibitor_count_stops_the_idle_events() {
+    let comp = Compositor::start_debug();
+    let refused = ipc_request(&comp, "idle/inhibit", json!({"count": 1}));
+    assert!(refused["error"].as_str().unwrap_or("").contains("only accepted from the hub"), "{refused}");
+    let mut hub = lock_hub(&comp);
+    hub_ok(&mut hub, "idle/inhibit", json!({"count": 1}));
+    hub_ok(&mut hub, "idle/set", json!({"dim_secs": 1, "lock_secs": 2}));
+    assert_eq!(next_idle(&mut hub, Duration::from_millis(2600)), None, "an external inhibitor holds the hub timers");
+    hub_ok(&mut hub, "idle/inhibit", json!({"count": 0}));
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("dim"), "dim once the count is 0");
+    // An inhibitor that starts while dimmed ends the idle period.
+    hub_ok(&mut hub, "idle/inhibit", json!({"count": 2}));
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("active"));
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["dim"], false);
+    assert_eq!(next_idle(&mut hub, Duration::from_millis(2600)), None, "still inhibited");
+}
+
+#[test]
+fn the_dim_overlay_is_in_the_scene_while_dimmed() {
+    let comp = Compositor::start_debug();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let before = scene_all(&comp);
+    assert_eq!(before["dim_alpha"], serde_json::Value::Null, "{before}");
+    assert_eq!(before["outputs"][0]["dim"], false);
+    let mut hub = lock_hub(&comp);
+    hub_ok(&mut hub, "idle/set", json!({"dim_secs": 1, "lock_secs": 0}));
+    assert_eq!(next_idle(&mut hub, IDLE_EVENT_WAIT).as_deref(), Some("dim"));
+    let ramp = scene_all(&comp);
+    let alpha = ramp["dim_alpha"].as_f64().expect("dim_alpha while dimmed");
+    assert!((0.0..0.6).contains(&alpha), "ramping: {alpha}");
+    let out = &ramp["outputs"][0];
+    assert_eq!(out["dim"], true, "{ramp}");
+    assert!(out["windows"].as_array().is_some_and(|ws| !ws.is_empty()), "the windows stay under the overlay: {ramp}");
+    std::thread::sleep(Duration::from_millis(2100));
+    let full = scene_all(&comp)["dim_alpha"].as_f64().expect("dim_alpha");
+    assert!((full - 0.6).abs() < 0.001, "full after 2 s: {full}");
+    // While locked the overlay is not drawn: the lock is black.
+    let sleeper = NoWindowLocker::start();
+    lock_enter(&mut hub, sleeper.pid());
+    let locked = scene_of(&comp, "HEADLESS-1");
+    assert_eq!((locked["black"].clone(), locked["dim"].clone()), (json!(true), json!(false)), "{locked}");
+    lock_exit(&mut hub);
+    assert_eq!(scene_of(&comp, "HEADLESS-1")["dim"], true, "still dimmed after the unlock until input");
+    drop(w);
+}
+
+#[test]
+fn outputs_power_off_pauses_captures_and_on_resumes() {
+    use wayland_client::protocol::wl_shm::Format;
+    let comp = Compositor::start_debug();
+    let refused = ipc_request(&comp, "outputs/power", json!({"on": false}));
+    assert!(refused["error"].as_str().unwrap_or("").contains("only accepted from the hub"), "{refused}");
+    let mut c = TestClient::new(&comp);
+    let mut hub = lock_hub(&comp);
+    hub_ok(&mut hub, "outputs/power", json!({"on": false}));
+    assert!(comp.wait_log("headless: outputs power off: no-op", Duration::from_secs(2)));
+    assert_eq!(scene_all(&comp)["outputs_off"], true);
+    let mut capture = c.capture_frame(None);
+    c.capture_send_copy(&mut capture, (1920, 1080), Format::Xrgb8888, false);
+    let until = Instant::now() + LOCKED_QUIET;
+    while Instant::now() < until {
+        c.roundtrip();
+        let events = c.capture_events(&capture);
+        assert!(!events.ready && !events.failed, "answered while the outputs are off: {events:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(screencopy_pending(&comp, None), 1, "the copy waits while the outputs are off");
+    hub_ok(&mut hub, "outputs/power", json!({"on": true}));
+    let events = c.capture_wait(&capture);
+    assert!(events.ready && !events.failed, "{events:?}");
+    assert!(comp.wait_log("captures paused: 0 held until the resume (outputs off)", Duration::from_secs(2)));
+    assert!(comp.wait_log("captures resumed: 1 held", Duration::from_secs(2)));
+    assert_eq!(scene_all(&comp)["outputs_off"], false);
+    // Any input powers them on too (the hub may be gone).
+    hub_ok(&mut hub, "outputs/power", json!({"on": false}));
+    assert_eq!(scene_all(&comp)["outputs_off"], true);
+    assert_eq!(ipc_request(&comp, "debug/pointer", json!({"x": 20.0, "y": 20.0}))["ok"], true);
+    assert_eq!(scene_all(&comp)["outputs_off"], false, "input powers the outputs on");
+    assert!(comp.wait_log("outputs: powered on (input)", Duration::from_secs(2)));
+}
