@@ -355,7 +355,9 @@ impl State {
     /// foreign-toplevel clients and the IPC `watch` connections what changed
     /// since they were last told (windows added, changed or removed,
     /// desktops changed), from the same `window_views`, so the two never
-    /// disagree. Cheap when nobody listens; called after every state change.
+    /// disagree. Not free when nobody listens: `workspaces_update` and
+    /// `foreign_list_sync` run first on every call, and only the window views
+    /// and the diffs are skipped. Called after every state change.
     pub fn notify_watchers(&mut self) {
         self.workspaces_update();
         self.foreign_list_sync();

@@ -270,6 +270,10 @@ struct SessionEntry {
     readies: u64,
     /// See `readies`.
     keepalives: u64,
+    /// What it captures, named for the always-on start / end log lines
+    /// (`output NESTED-1`, `window 3 (app foot)`); fixed at creation so the
+    /// end line still names a window that is gone by then.
+    label: String,
 }
 
 impl SessionEntry {
@@ -287,6 +291,7 @@ impl SessionEntry {
             offered_keepalive: false,
             readies: 0,
             keepalives: 0,
+            label: "no source".to_string(),
         }
     }
 
@@ -575,6 +580,14 @@ impl State {
         }
     }
 
+    /// A name of `source` for the always-on log: `output NAME`, or
+    /// `window ID (app APP_ID)` (`app ?` when the window is gone or unnamed).
+    fn _describe_source(&self, source: &CaptureSource) -> String {
+        let CaptureSource::Toplevel(id) = source else { return _label(source) };
+        let app = self.window_by_id(*id).map(|(wl, info)| window_names(&info.window, wl).0).filter(|a| !a.is_empty()).unwrap_or_else(|| "?".to_string());
+        format!("window {} (app {app})", id.0)
+    }
+
     /// The size of `source` (output size, logical = buffer pixels at scale
     /// 1); an error saying why when it is gone.
     fn _source_size(&self, source: &CaptureSource) -> Result<(i32, i32), String> {
@@ -839,12 +852,15 @@ fn _new_session(state: &mut State, session: ExtImageCopyCaptureSessionV1, source
             return;
         }
     };
+    let label = state._describe_source(&source);
     if let Some(entry) = state.image_capture.sessions.get_mut(index) {
         entry.source = Some(source.clone());
         entry.size = size;
+        entry.label = label.clone();
     }
     _send_constraints(&session, size);
-    opusdm_ipc::debug_log!(LOG_TAG, "image copy: new capture {} of {}, {}x{}, paint_cursors {paint_cursors}", session.id(), _label(&source), size.0, size.1);
+    // Always on (one line per session, none per frame): who captures what.
+    opusdm_ipc::err_log!(LOG_TAG, "image copy: new capture {} of {label}, {}x{}, paint_cursors {paint_cursors}", session.id(), size.0, size.1);
 }
 
 /// A short name of `source` for the log (`output NESTED-1`, `window 3`).
@@ -1130,10 +1146,11 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
     /// table; a frame of it still queued gets `failed(stopped)` at the next
     /// servicing (or goes with its client).
     fn destroyed(state: &mut State, _client: ClientId, resource: &ExtImageCopyCaptureSessionV1, _data: &()) {
-        let counts = state.image_capture.sessions.iter().find(|e| &e.session == resource).map(|e| (e.readies, e.keepalives));
+        let counts = state.image_capture.sessions.iter().find(|e| &e.session == resource).map(|e| (e.readies, e.keepalives, e.label.clone()));
         state.image_capture.sessions.retain(|e| &e.session != resource);
-        let (readies, keepalives) = counts.unwrap_or_default();
-        opusdm_ipc::debug_log!(LOG_TAG, "image copy: capture {} destroyed ({readies} frame(s) ready, {keepalives} of them keepalives)", resource.id());
+        let (readies, keepalives, label) = counts.unwrap_or_else(|| (0, 0, "unknown session".to_string()));
+        // Always on: the normal end of a capture, paired with "new capture".
+        opusdm_ipc::err_log!(LOG_TAG, "image copy: capture {} of {label} ended ({readies} frame(s) ready, {keepalives} of them keepalives)", resource.id());
     }
 }
 

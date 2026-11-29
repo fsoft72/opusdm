@@ -171,6 +171,7 @@ sed "s|@PREFIX@|$PREFIX|" "$DIST/opusdm-native.desktop" > "$CROOT/usr/share/wayl
 install -m 644 "$DIST/config/opusdmnative-portals.conf" "$CROOT$PREFIX/config/opusdmnative-portals.conf"
 # PipeWire client rule (copied to the user's config the first time too)
 install -m 644 "$DIST/config/pipewire-screencast.conf" "$CROOT$PREFIX/config/pipewire-screencast.conf"
+# A plain file under /etc, NOT a conffile (this script writes no DEBIAN/conffiles)
 sed "s|@PREFIX@|$PREFIX|" "$DIST/config/xdg-desktop-portal-wlr-opusdm.conf" > "$CROOT/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative"
 
 # Shared library dependencies of the compositor binary only (the scratch
