@@ -28,8 +28,32 @@ use smithay::utils::Transform;
 use crate::outputs::OutputChange;
 use crate::state::{State, LOG_TAG};
 
-/// The only scale the compositor sets (fractional scaling is not done).
+/// The layout scale of a monitor drawn at Wayland scale 1.
 const SCALE_ONE: f64 = 1.0;
+
+/// Whether the compositor draws outputs at a scale other than 1. Off until
+/// the renderer (scene, damage trackers, cursor, captures) draws at the
+/// scale of the output: with it off a scale in the layout is refused and
+/// scale 1 is used, as before.
+pub const FRACTIONAL_SCALE_DRAWN: bool = false;
+
+/// The smallest and the largest Wayland scale an output takes.
+const MIN_WL_SCALE: f64 = 1.0;
+const MAX_WL_SCALE: f64 = 4.0;
+
+/// The Wayland scale of a layout `scale` (the `xrandr --scale` factor: 0.5
+/// is Wayland scale 2), rounded to 1/120 as the `wp_fractional_scale`
+/// protocol sends it. A layout scale that is not a positive number gives 1.
+pub fn wl_scale(scale: f64) -> f64 {
+    if !scale.is_finite() || scale <= 0.0 { return 1.0; }
+    (120.0 / scale).round() / 120.0
+}
+
+/// The output scale for the Wayland scale `wl`: integer 1 when it is 1,
+/// else fractional.
+pub fn output_scale(wl: f64) -> Scale {
+    if (wl - 1.0).abs() < 1e-6 { Scale::Integer(1) } else { Scale::Fractional(wl) }
+}
 
 /// The monitor of the connector `name`: its EDID id (`edid_id_from_hex` of
 /// the lowercase hex of `edid`, the name when there is no EDID or it is too
@@ -149,9 +173,7 @@ pub fn sanitise_layout(layout: Layout, monitors: &[Monitor]) -> (Layout, Vec<Str
         configs.push(config);
     }
     for config in &mut configs {
-        if config.scale == SCALE_ONE { continue; }
-        errors.push(format!("{}: scale {} is not supported, scale 1 used", config.name, config.scale));
-        config.scale = SCALE_ONE;
+        _sanitise_scale(config, FRACTIONAL_SCALE_DRAWN, &mut errors);
     }
     if !configs.iter().any(|c| c.enabled) {
         if let Some(first) = configs.first_mut() {
@@ -178,6 +200,21 @@ pub fn sanitise_layout(layout: Layout, monitors: &[Monitor]) -> (Layout, Vec<Str
     }
     _one_primary(&mut layout);
     (layout, errors)
+}
+
+/// Keeps the scale of `config` when it is 1 or, with `drawn`, when its
+/// Wayland scale is between `MIN_WL_SCALE` and `MAX_WL_SCALE`; otherwise
+/// the scale is set to 1 and the reason goes to `errors`.
+fn _sanitise_scale(config: &mut MonitorConfig, drawn: bool, errors: &mut Vec<String>) {
+    if config.scale == SCALE_ONE { return; }
+    let wl = wl_scale(config.scale);
+    if !drawn {
+        errors.push(format!("{}: scale {} is not supported, scale 1 used", config.name, config.scale));
+        config.scale = SCALE_ONE;
+    } else if !(MIN_WL_SCALE..=MAX_WL_SCALE).contains(&wl) {
+        errors.push(format!("{}: scale {} (Wayland scale {wl}) is outside {MIN_WL_SCALE}..{MAX_WL_SCALE}, scale 1 used", config.name, config.scale));
+        config.scale = SCALE_ONE;
+    }
 }
 
 /// Gives the enabled `config` the default resolution of its monitor when
@@ -592,7 +629,7 @@ fn _kept_mode(output: &Output, config: &mut MonitorConfig, old: &MonitorConfig) 
         opusdm_ipc::err_log!(LOG_TAG, "screens: {} has no mode, it is not moved", config.name);
         return None;
     };
-    Some(OutputChange { output: output.clone(), mode, transform: transform_of(config.rotation), loc: config.pos })
+    Some(OutputChange { output: output.clone(), mode, transform: transform_of(config.rotation), scale: wl_scale(config.scale), loc: config.pos })
 }
 
 /// The change of the existing `output` to `config` (its mode set by the
@@ -611,16 +648,16 @@ fn _changed_output(
         (true, Some(mode)) => mode,
         _ => _enable(backend, output, config, errors)?,
     };
-    Ok(OutputChange { output: output.clone(), mode, transform: transform_of(config.rotation), loc: config.pos })
+    Ok(OutputChange { output: output.clone(), mode, transform: transform_of(config.rotation), scale: wl_scale(config.scale), loc: config.pos })
 }
 
 /// A new output for the monitor of `config`, its mode set by the backend
-/// and placed at `config.pos` (scale 1); `config` takes what was set, a
+/// and placed at `config.pos` (at the scale of `config`); `config` takes what was set, a
 /// fallback problem goes to `errors`.
 fn _new_output(backend: &mut dyn OutputBackend, config: &mut MonitorConfig, errors: &mut Vec<String>) -> Result<(Output, (i32, i32)), String> {
     let output = backend.new_output(&config.name).map_err(|e| format!("{}: no output: {e}", config.name))?;
     let mode = _enable(backend, &output, config, errors)?;
-    output.change_current_state(Some(mode), Some(transform_of(config.rotation)), Some(Scale::Integer(1)), Some(config.pos.into()));
+    output.change_current_state(Some(mode), Some(transform_of(config.rotation)), Some(output_scale(wl_scale(config.scale))), Some(config.pos.into()));
     output.set_preferred(mode);
     Ok((output, config.pos))
 }
@@ -768,6 +805,38 @@ mod tests {
         assert!(errors[0].contains("HDMI-1") && errors[0].contains("3840x2160"), "{errors:?}");
         let hdmi = get(&layout, "HDMI-1");
         assert_eq!((hdmi.mode, hdmi.rate, hdmi.pos), ((2560, 1440), None, (0, 0)));
+    }
+
+    #[test]
+    fn the_layout_scale_is_the_inverse_of_the_wayland_scale_in_120ths() {
+        assert_eq!(wl_scale(1.0), 1.0);
+        assert_eq!(wl_scale(0.5), 2.0);
+        assert_eq!(wl_scale(1.0 / 1.5), 1.5);
+        assert_eq!(wl_scale(1.0 / 1.25), 1.25);
+        assert_eq!(wl_scale(0.0), 1.0, "a bad scale is 1");
+        assert_eq!(wl_scale(f64::NAN), 1.0);
+        assert!(matches!(output_scale(1.0), Scale::Integer(1)));
+        assert!(matches!(output_scale(1.5), Scale::Fractional(s) if s == 1.5));
+    }
+
+    #[test]
+    fn a_scale_is_kept_only_when_it_is_drawn_and_in_range() {
+        let mut errors = Vec::new();
+        let mut config = config("HDMI-1", "e", (3840, 2160), (0, 0), false);
+        config.scale = 1.0 / 1.5;
+        _sanitise_scale(&mut config, true, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(config.scale, 1.0 / 1.5, "1.5 is kept when it is drawn");
+        _sanitise_scale(&mut config, false, &mut errors);
+        assert_eq!(config.scale, 1.0, "refused while it is not drawn");
+        assert!(errors[0].contains("not supported"), "{errors:?}");
+        for bad in [2.0, 0.2] {
+            config.scale = bad;
+            errors.clear();
+            _sanitise_scale(&mut config, true, &mut errors);
+            assert_eq!(config.scale, 1.0, "{bad} is outside 1..4");
+            assert!(errors[0].contains("outside"), "{errors:?}");
+        }
     }
 
     #[test]

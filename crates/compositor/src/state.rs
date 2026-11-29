@@ -971,6 +971,7 @@ impl State {
         }
         self.usable_area_changed(&before);
         self.drop_retired_output_globals();
+        self.refresh_preferred_scales();
         let hidden = self.hidden_layers.len();
         self.hidden_layers.retain(|h| h.layer.alive());
         if self.hidden_layers.len() != hidden {

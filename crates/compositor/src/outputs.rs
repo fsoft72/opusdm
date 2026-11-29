@@ -45,6 +45,8 @@ pub struct OutputChange {
     pub mode: OutputMode,
     /// Its new transform (rotation).
     pub transform: Transform,
+    /// Its new Wayland scale (1.0 for a normal output).
+    pub scale: f64,
     /// Its new top left corner in the global space.
     pub loc: (i32, i32),
 }
@@ -315,8 +317,9 @@ impl State {
         if self.outputs.get(&name).is_some() { return Err(format!("an output named {name} already exists")); }
         let Some(mode) = output.current_mode() else { return Err(format!("output {name} has no mode")) };
         if mode.size.w <= 0 || mode.size.h <= 0 { return Err(format!("output {name} has no size ({}x{})", mode.size.w, mode.size.h)); }
+        let scale = output.current_scale().fractional_scale();
         let size = output.current_transform().transform_size(mode.size);
-        let rect = Rect { x: loc.0, y: loc.1, w: size.w, h: size.h };
+        let rect = Rect { x: loc.0, y: loc.1, w: (f64::from(size.w) / scale).ceil() as i32, h: (f64::from(size.h) / scale).ceil() as i32 };
         if let (false, Some((other, _))) = (allow_overlap, self.output_rects().into_iter().find(|(_, r)| _overlap(*r, rect))) {
             return Err(format!("output {name} at {rect:?} overlaps output {other}"));
         }
@@ -510,7 +513,7 @@ impl State {
         self.end_drag("an output changed");
         self.end_grabs(time, "output changed");
         for c in &changes {
-            c.output.change_current_state(Some(c.mode), Some(c.transform), None, Some(c.loc.into()));
+            c.output.change_current_state(Some(c.mode), Some(c.transform), Some(crate::layout::output_scale(c.scale)), Some(c.loc.into()));
             self.space.map_output(&c.output, c.loc);
             layer_map_for_output(&c.output).arrange();
             opusdm_ipc::debug_log!(LOG_TAG, "output {} changed: {}x{} {:?} at {},{}", c.output.name(), c.mode.size.w, c.mode.size.h, c.transform, c.loc.0, c.loc.1);
@@ -538,7 +541,7 @@ impl State {
             return false;
         }
         let rect = self.output_rect(&change.output);
-        change.output.current_mode() != Some(change.mode) || change.output.current_transform() != change.transform || (rect.x, rect.y) != change.loc
+        change.output.current_mode() != Some(change.mode) || change.output.current_transform() != change.transform || (change.output.current_scale().fractional_scale() - change.scale).abs() > 1e-6 || (rect.x, rect.y) != change.loc
     }
 
     /// Destroys the globals of removed outputs once they were disabled for
