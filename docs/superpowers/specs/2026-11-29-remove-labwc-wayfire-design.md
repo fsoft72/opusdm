@@ -1,6 +1,6 @@
 # Remove the labwc and Wayfire sessions - design (short)
 
-Status: draft for owner approval.
+Status: approved by the owner 2026-11-29.
 
 ## Intent
 
