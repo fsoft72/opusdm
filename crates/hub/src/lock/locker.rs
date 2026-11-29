@@ -14,7 +14,7 @@
 //! goes back through the [`EventSink`] into the owner loop; a sink whose
 //! loop is gone drops the event (the hub is exiting then).
 
-use super::dbus::{Bus, Logind, LogindOptions, ScreenSaver, SUSPEND_SAFE_WAIT};
+use super::dbus::{Bus, Logind, LogindOptions, ScreenSaver, CONNECT_WARN, INHIBIT_RETRY, SUSPEND_SAFE_WAIT};
 use super::native::NativeLink;
 use super::x11::{X11Cmd, X11Link};
 use super::{EventSink, LockAction, LockEvent, LockState, LockSystem, Session, LOG_TAG};
@@ -109,10 +109,10 @@ pub struct RealSystem {
     last_spawn: Option<Instant>,
     /// Failed locker starts in a row (for the rate-limited error line).
     spawn_failures: u32,
-    /// The `org.freedesktop.ScreenSaver` service; `None` when another
-    /// service owns the name or the bus failed (logged).
+    /// The `org.freedesktop.ScreenSaver` service (it may end up not
+    /// serving: another owner of the name or a bus failure, logged).
     screensaver: Option<ScreenSaver>,
-    /// The logind client; `None` when logind could not be reached (logged).
+    /// The logind client; `None` in a debug build without a test bus.
     logind: Option<Logind>,
 }
 
@@ -134,19 +134,12 @@ impl RealSystem {
     pub fn new(session: SessionLink, sink: EventSink, hub_sock: PathBuf, lock_on_suspend: bool) -> RealSystem {
         let notify = start_notify_hold();
         if let Some(tx) = &notify { watch_notify_owner(tx.clone()); }
-        let screensaver = match ScreenSaver::start(&Bus::Session, sink.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                opusdm_ipc::err_log!(LOG_TAG, "lock: {e}; D-Bus ScreenSaver inhibitors do not hold the dim and the lock");
-                None
-            }
-        };
-        let logind = logind_bus().and_then(|bus| {
+        // Both return at once: their bus work runs on their own threads.
+        let screensaver = Some(ScreenSaver::start(Bus::Session, sink.clone()));
+        let logind = logind_bus().map(|bus| {
             let session_id = std::env::var("XDG_SESSION_ID").ok().filter(|id| !id.is_empty());
-            let options = LogindOptions { bus, session_id, want: lock_on_suspend, safe_wait: SUSPEND_SAFE_WAIT };
+            let options = LogindOptions { bus, session_id, want: lock_on_suspend, safe_wait: SUSPEND_SAFE_WAIT, inhibit_retry: INHIBIT_RETRY, connect_warn: CONNECT_WARN };
             Logind::start(options, sink.clone())
-                .map_err(|e| opusdm_ipc::err_log!(LOG_TAG, "lock: logind: {e}; no lock before suspend and no `loginctl lock-session`"))
-                .ok()
         });
         RealSystem { session, sink, hub_sock, notify, last_spawn: None, spawn_failures: 0, screensaver, logind }
     }

@@ -402,6 +402,9 @@ impl State {
     /// next time.
     fn _check_lock_black(&mut self) {
         if self.lock.black_sent { return; }
+        // Nested: `set_power` is a no-op, so with `outputs_off` set "black"
+        // may be reported while the host window still shows the last frame
+        // (sandbox only; DRM really draws nothing while off or paused).
         let undrawable = !self.session_active || self.outputs_off;
         if !undrawable && !self.outputs.iter().all(|o| self.lock.black_drawn.contains(&o.name())) { return; }
         if !self.ipc.send_to_hub(&json!({"event": "lock", "state": "black"})) {

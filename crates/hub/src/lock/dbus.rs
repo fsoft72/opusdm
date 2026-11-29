@@ -21,6 +21,12 @@
 //!   private bus with a fake logind in the tests and the sandbox (debug
 //!   builds never use the system logind, see `locker::logind_bus`).
 //!
+//! Nothing here blocks the caller: `ScreenSaver::start` and
+//! `Logind::start` return at once; every bus connect, name request and
+//! logind call runs on their own threads (a slow or hung bus at boot never
+//! stalls the hub owner loop; a connect still waiting after
+//! [`CONNECT_WARN`] is logged, a failed one too).
+//!
 //! Ownership: `RealSystem` (inside the controller, owned by the hub owner
 //! loop for the whole run) keeps the [`ScreenSaver`] and the [`Logind`]
 //! handles. The ScreenSaver connection is also kept by its
@@ -35,7 +41,7 @@
 use super::{EventSink, LockEvent, LOG_TAG};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::zvariant::{OwnedFd, OwnedObjectPath};
@@ -53,6 +59,47 @@ const LOGIN_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
 /// The longest wait for a safe lock before the suspend goes on anyway
 /// (logind's default `InhibitDelayMaxSec` is 5 s).
 pub const SUSPEND_SAFE_WAIT: Duration = Duration::from_millis(4500);
+/// A bus connect still not done after this long is logged (it goes on).
+pub const CONNECT_WARN: Duration = Duration::from_secs(10);
+/// Wait before taking the logind delay inhibitor again after a failure.
+pub const INHIBIT_RETRY: Duration = Duration::from_secs(30);
+/// Failed inhibitor takes logged one by one, then one line every this many.
+const INHIBIT_FAILURE_LOG_EVERY: u32 = 10;
+
+/// The error lines of a D-Bus part: logged, and kept for the tests.
+#[derive(Clone, Default)]
+struct Errors {
+    #[cfg(test)]
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Errors {
+    /// Log `line` as an error.
+    fn error(&self, line: String) {
+        opusdm_ipc::err_log!(LOG_TAG, "{line}");
+        #[cfg(test)]
+        if let Ok(mut lines) = self.lines.lock() { lines.push(line); }
+    }
+
+    /// The lines so far (tests).
+    #[cfg(test)]
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
+/// Start a timer thread that logs `what` as still waiting when `done` is
+/// not set after `after`.
+fn watch_connect(what: &'static str, done: Arc<AtomicBool>, after: Duration, errors: Errors) {
+    let spawned = spawn_named("opusdm-lock-connect-watch", move || {
+        std::thread::sleep(after);
+        if done.load(Ordering::Relaxed) { return; }
+        errors.error(format!("lock: {what}: no answer from the bus after {} ms, still waiting (the hub goes on without it)", after.as_millis()));
+    });
+    if let Err(e) = spawned {
+        opusdm_ipc::err_log!(LOG_TAG, "lock: {e}: a hung {what} would not be logged");
+    }
+}
 
 /// Which bus to connect to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,23 +175,23 @@ impl Shared {
         Some(result)
     }
 
-    /// A new inhibitor of `owner`: its cookie (never 0).
-    fn add(&self, owner: &str, application: String, reason: String) -> u32 {
-        let cookie = self.change(|list| {
+    /// A new inhibitor of `owner`: its cookie (never 0); `None` when the
+    /// list is poisoned (logged).
+    fn add(&self, owner: &str, application: String, reason: String) -> Option<u32> {
+        self.change(|list| {
             list.next = list.next.wrapping_add(1).max(1);
             while list.by_cookie.contains_key(&list.next) { list.next = list.next.wrapping_add(1).max(1); }
             let cookie = list.next;
-            opusdm_ipc::err_log!(LOG_TAG, "lock: ScreenSaver inhibitor {cookie} from {owner} ({application}: {reason}); {} held", list.by_cookie.len() + 1);
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: ScreenSaver inhibitor {cookie} from {owner} ({application}: {reason}); {} held", list.by_cookie.len() + 1);
             list.by_cookie.insert(cookie, Inhibitor { owner: owner.to_string(), application, reason });
             cookie
-        });
-        cookie.unwrap_or(0)
+        })
     }
 
     /// Drop the inhibitor `cookie` (`who` asked).
     fn remove(&self, cookie: u32, who: &str) {
         self.change(|list| match list.by_cookie.remove(&cookie) {
-            Some(i) => opusdm_ipc::err_log!(LOG_TAG, "lock: ScreenSaver inhibitor {cookie} of {} ({}) released by {who}; {} held", i.owner, i.application, list.by_cookie.len()),
+            Some(i) => opusdm_ipc::debug_log!(LOG_TAG, "lock: ScreenSaver inhibitor {cookie} of {} ({}) released by {who}; {} held", i.owner, i.application, list.by_cookie.len()),
             None => opusdm_ipc::err_log!(LOG_TAG, "lock: UnInhibit of an unknown cookie {cookie} from {who} ignored"),
         });
     }
@@ -187,7 +234,9 @@ impl ScreenSaverIface {
             opusdm_ipc::err_log!(LOG_TAG, "lock: ScreenSaver.Inhibit with no sender refused");
             return Err(zbus::fdo::Error::Failed("no sender".into()));
         };
-        let cookie = self.shared.add(sender.as_str(), application_name, reason_for_inhibit);
+        let Some(cookie) = self.shared.add(sender.as_str(), application_name, reason_for_inhibit) else {
+            return Err(zbus::fdo::Error::Failed("the inhibitor list is not usable".into()));
+        };
         // A client that left before this call was handled: its
         // NameOwnerChanged may have been seen already, so check now.
         let alive = match zbus::fdo::DBusProxy::new(conn).await {
@@ -222,58 +271,94 @@ impl ScreenSaverIface {
     }
 }
 
+/// Where the ScreenSaver service is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaverStatus {
+    /// Connecting / asking for the name.
+    Starting,
+    /// Serving the name.
+    Serving,
+    /// Another service owns the name (logged).
+    NotServing,
+    /// The bus failed (logged).
+    Failed,
+}
+
 /// The served screen saver (see the module doc).
 pub struct ScreenSaver {
-    conn: zbus::blocking::Connection,
     shared: Arc<Shared>,
+    /// The connection, once the service thread has it.
+    conn: Arc<OnceLock<zbus::blocking::Connection>>,
+    status: Arc<Mutex<SaverStatus>>,
+    #[cfg(test)]
+    errors: Errors,
 }
 
 impl ScreenSaver {
     /// Serve `org.freedesktop.ScreenSaver` on `bus`, counts to `sink`.
-    /// `Ok(None)` (logged) when another service owns the name.
-    pub fn start(bus: &Bus, sink: EventSink) -> Result<Option<ScreenSaver>, String> {
+    /// Returns at once: the connect, the name request and the client
+    /// watch run on the service thread (a bus failure or another owner of
+    /// the name is logged there).
+    pub fn start(bus: Bus, sink: EventSink) -> ScreenSaver {
+        Self::start_with(bus, sink, CONNECT_WARN)
+    }
+
+    /// [`ScreenSaver::start`] with the connect warning after `warn`.
+    fn start_with(bus: Bus, sink: EventSink, warn: Duration) -> ScreenSaver {
         let shared = Arc::new(Shared { inhibitors: Mutex::new(Inhibitors::default()), sink, active: AtomicBool::new(false) });
-        let objects = SCREENSAVER_PATHS.iter().map(|p| (*p, ScreenSaverIface { shared: shared.clone() })).collect();
-        let conn = bus.connect_serving(objects)?;
-        // The disconnect watch first: a client must never be missed.
-        let proxy = zbus::blocking::fdo::DBusProxy::new(&conn).map_err(|e| e.to_string())?;
-        let signals = proxy.receive_name_owner_changed().map_err(|e| format!("cannot watch the clients leaving the bus: {e}"))?;
-        match conn.request_name_with_flags(SCREENSAVER_NAME, RequestNameFlags::DoNotQueue.into()) {
-            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
-            // zbus reports the `Exists` answer as `NameTaken`.
-            Ok(RequestNameReply::Exists | RequestNameReply::InQueue) | Err(zbus::Error::NameTaken) => {
-                opusdm_ipc::err_log!(LOG_TAG, "lock: another service owns {SCREENSAVER_NAME}: the hub does not serve it, its inhibitors do not hold the dim and the lock");
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("cannot own {SCREENSAVER_NAME}: {e}")),
-        }
-        let watched = shared.clone();
-        std::thread::Builder::new()
-            .name("opusdm-lock-screensaver".into())
-            .spawn(move || {
-                let _proxy = proxy;
-                for signal in signals {
-                    let Ok(args) = signal.args() else {
-                        opusdm_ipc::err_log!(LOG_TAG, "lock: a NameOwnerChanged signal could not be read; skipped");
-                        continue;
-                    };
-                    let name = args.name().to_string();
-                    if !name.starts_with(':') || args.new_owner().is_some() { continue; }
-                    watched.drop_owner(&name);
+        let conn = Arc::new(OnceLock::new());
+        let status = Arc::new(Mutex::new(SaverStatus::Starting));
+        let errors = Errors::default();
+        let done = Arc::new(AtomicBool::new(false));
+        watch_connect("the org.freedesktop.ScreenSaver connect", done.clone(), warn, errors.clone());
+        let (t_shared, t_conn, t_status, t_errors) = (shared.clone(), conn.clone(), status.clone(), errors.clone());
+        let spawned = spawn_named("opusdm-lock-screensaver", move || {
+            let result = serve_screensaver(&bus, &t_shared, &t_conn);
+            done.store(true, Ordering::Relaxed);
+            let signals = match result {
+                Ok(Some(signals)) => signals,
+                Ok(None) => return set_status(&t_status, SaverStatus::NotServing),
+                Err(e) => {
+                    t_errors.error(format!("lock: {e}; D-Bus ScreenSaver inhibitors do not hold the dim and the lock"));
+                    return set_status(&t_status, SaverStatus::Failed);
                 }
-                opusdm_ipc::err_log!(LOG_TAG, "lock: the bus watch of {SCREENSAVER_NAME} ended: clients leaving the bus keep their inhibitors from now on");
-            })
-            .map_err(|e| format!("cannot start the {SCREENSAVER_NAME} watch: {e}"))?;
-        opusdm_ipc::err_log!(LOG_TAG, "lock: serving {SCREENSAVER_NAME} at {}", SCREENSAVER_PATHS.join(" and "));
-        Ok(Some(ScreenSaver { conn, shared }))
+            };
+            set_status(&t_status, SaverStatus::Serving);
+            opusdm_ipc::err_log!(LOG_TAG, "lock: serving {SCREENSAVER_NAME} at {}", SCREENSAVER_PATHS.join(" and "));
+            for signal in signals {
+                let Ok(args) = signal.args() else {
+                    opusdm_ipc::err_log!(LOG_TAG, "lock: a NameOwnerChanged signal could not be read; skipped");
+                    continue;
+                };
+                let name = args.name().to_string();
+                if !name.starts_with(':') || args.new_owner().is_some() { continue; }
+                t_shared.drop_owner(&name);
+            }
+            opusdm_ipc::err_log!(LOG_TAG, "lock: the bus watch of {SCREENSAVER_NAME} ended: clients leaving the bus keep their inhibitors from now on");
+        });
+        if let Err(e) = spawned {
+            errors.error(format!("lock: {e}; D-Bus ScreenSaver inhibitors do not hold the dim and the lock"));
+            set_status(&status, SaverStatus::Failed);
+        }
+        ScreenSaver {
+            shared,
+            conn,
+            status,
+            #[cfg(test)]
+            errors,
+        }
     }
 
     /// The screen is locked (`true`) or not: `GetActive` and the
-    /// `ActiveChanged` signal on both paths.
+    /// `ActiveChanged` signal on both paths (once serving).
     pub fn set_active(&self, active: bool) {
         if self.shared.active.swap(active, Ordering::Relaxed) == active { return; }
+        let Some(conn) = self.conn.get() else {
+            opusdm_ipc::debug_log!(LOG_TAG, "lock: ScreenSaver not serving, ActiveChanged({active}) not sent");
+            return;
+        };
         for path in SCREENSAVER_PATHS {
-            if let Err(e) = self.conn.emit_signal(None::<&str>, path, SCREENSAVER_NAME, "ActiveChanged", &(active,)) {
+            if let Err(e) = conn.emit_signal(None::<&str>, path, SCREENSAVER_NAME, "ActiveChanged", &(active,)) {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: cannot send ScreenSaver.ActiveChanged({active}) at {path}: {e}");
             }
         }
@@ -283,6 +368,44 @@ impl ScreenSaver {
     pub fn count(&self) -> usize {
         self.shared.count()
     }
+
+    /// The status now.
+    pub fn status(&self) -> SaverStatus {
+        self.status.lock().map(|s| *s).unwrap_or(SaverStatus::Failed)
+    }
+}
+
+/// Set `status` to `to`.
+fn set_status(status: &Mutex<SaverStatus>, to: SaverStatus) {
+    match status.lock() {
+        Ok(mut s) => *s = to,
+        Err(_) => opusdm_ipc::err_log!(LOG_TAG, "lock: the ScreenSaver status is poisoned ({to:?} not recorded)"),
+    }
+}
+
+/// Connect to `bus` serving both ScreenSaver objects, watch the clients
+/// leaving and ask for the name. `Ok(None)` (logged) when another service
+/// owns it; the connection goes into `cell` when served.
+fn serve_screensaver(bus: &Bus, shared: &Arc<Shared>, cell: &OnceLock<zbus::blocking::Connection>) -> Result<Option<zbus::blocking::fdo::NameOwnerChangedIterator>, String> {
+    let objects = SCREENSAVER_PATHS.iter().map(|p| (*p, ScreenSaverIface { shared: shared.clone() })).collect();
+    let conn = bus.connect_serving(objects)?;
+    // The disconnect watch first: a client must never be missed.
+    let proxy = zbus::blocking::fdo::DBusProxy::new(&conn).map_err(|e| e.to_string())?;
+    let signals = proxy.receive_name_owner_changed().map_err(|e| format!("cannot watch the clients leaving the bus: {e}"))?;
+    match conn.request_name_with_flags(SCREENSAVER_NAME, RequestNameFlags::DoNotQueue.into()) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
+        // zbus reports the `Exists` answer as `NameTaken`.
+        Ok(RequestNameReply::Exists | RequestNameReply::InQueue) | Err(zbus::Error::NameTaken) => {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: another service owns {SCREENSAVER_NAME}: the hub does not serve it, its inhibitors do not hold the dim and the lock");
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("cannot own {SCREENSAVER_NAME}: {e}")),
+    }
+    // The signal iterator keeps the connection (and the served objects).
+    if cell.set(conn).is_err() {
+        opusdm_ipc::err_log!(LOG_TAG, "lock: the ScreenSaver connection was set twice (bug)");
+    }
+    Ok(Some(signals))
 }
 
 /// What the logind worker gets.
@@ -300,15 +423,20 @@ enum LogindMsg {
     Want(bool),
     /// The safe wait of suspend number `n` ran out.
     Timeout(u64),
+    /// Time to take the delay inhibitor again after a failure.
+    Retry,
 }
 
 /// The handle on the logind worker (see the module doc).
 #[derive(Clone)]
 pub struct Logind {
     tx: mpsc::Sender<LogindMsg>,
-    /// The worker's error lines, for the tests.
+    /// Set once the worker is connected and watching (tests wait on it).
     #[cfg(test)]
-    errors: Arc<Mutex<Vec<String>>>,
+    connected: Arc<AtomicBool>,
+    /// The worker's error lines (kept for the tests).
+    #[cfg(test)]
+    errors: Errors,
 }
 
 /// How the logind client starts.
@@ -322,52 +450,65 @@ pub struct LogindOptions {
     pub want: bool,
     /// The longest wait for a safe lock ([`SUSPEND_SAFE_WAIT`]).
     pub safe_wait: Duration,
+    /// Wait before a failed inhibitor take is tried again ([`INHIBIT_RETRY`]).
+    pub inhibit_retry: Duration,
+    /// A connect still waiting after this long is logged ([`CONNECT_WARN`]).
+    pub connect_warn: Duration,
 }
 
 impl Logind {
-    /// Connect to logind and start the worker; events go to `sink`.
-    pub fn start(options: LogindOptions, sink: EventSink) -> Result<Logind, String> {
-        let conn = options.bus.connect()?;
-        let manager = zbus::blocking::Proxy::new(&conn, LOGIN_SERVICE, LOGIN_PATH, LOGIN_MANAGER_IFACE).map_err(|e| e.to_string())?;
+    /// Start the logind worker; events go to `sink`. Returns at once: the
+    /// connect, the signal watches, the session lookup and the first
+    /// inhibitor run on the worker thread (failures are logged there;
+    /// messages sent meanwhile wait in the channel).
+    pub fn start(options: LogindOptions, sink: EventSink) -> Logind {
         let (tx, rx) = mpsc::channel();
-        let sleep = manager.receive_signal("PrepareForSleep").map_err(|e| format!("cannot watch PrepareForSleep: {e}"))?;
-        let tx_sleep = tx.clone();
-        spawn_named("opusdm-lock-logind-sleep", move || {
-            for signal in sleep {
-                let start = signal.body().deserialize::<bool>();
-                let Ok(start) = start else {
-                    opusdm_ipc::err_log!(LOG_TAG, "lock: a PrepareForSleep signal without its boolean skipped");
-                    continue;
-                };
-                if tx_sleep.send(LogindMsg::PrepareForSleep(start)).is_err() { break; }
-            }
-            opusdm_ipc::err_log!(LOG_TAG, "lock: the PrepareForSleep watch ended: no lock before suspend from now on");
-        })?;
-        match session_path(&manager, options.session_id.as_deref()) {
-            Ok(path) => watch_session(&conn, path, tx.clone())?,
-            Err(e) => opusdm_ipc::err_log!(LOG_TAG, "lock: {e}; `loginctl lock-session` does not lock this session"),
-        }
-        let worker = LogindWorker {
-            manager,
-            tx: tx.clone(),
-            sink,
-            want: options.want,
-            safe_wait: options.safe_wait,
-            fd: None,
-            sleeping: false,
-            pending: None,
-            suspend: 0,
-            #[cfg(test)]
-            errors: Arc::new(Mutex::new(Vec::new())),
-        };
+        let errors = Errors::default();
+        let done = Arc::new(AtomicBool::new(false));
+        watch_connect("the logind connect", done.clone(), options.connect_warn, errors.clone());
+        let (t_tx, t_errors) = (tx.clone(), errors.clone());
         #[cfg(test)]
-        let errors = worker.errors.clone();
-        spawn_named("opusdm-lock-logind", move || worker.run(rx))?;
-        Ok(Logind {
+        let connected = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let t_connected = connected.clone();
+        let spawned = spawn_named("opusdm-lock-logind", move || {
+            let manager = connect_logind(&options, &t_tx);
+            done.store(true, Ordering::Relaxed);
+            let manager = match manager {
+                Ok(m) => {
+                    #[cfg(test)]
+                    t_connected.store(true, Ordering::Relaxed);
+                    m
+                }
+                Err(e) => return t_errors.error(format!("lock: logind: {e}; no lock before suspend and no `loginctl lock-session`")),
+            };
+            let worker = LogindWorker {
+                manager,
+                tx: t_tx,
+                sink,
+                want: options.want,
+                safe_wait: options.safe_wait,
+                inhibit_retry: options.inhibit_retry,
+                fd: None,
+                sleeping: false,
+                pending: None,
+                suspend: 0,
+                failures: 0,
+                retry_pending: false,
+                errors: t_errors,
+            };
+            worker.run(rx);
+        });
+        if let Err(e) = spawned {
+            errors.error(format!("lock: logind: {e}; no lock before suspend and no `loginctl lock-session`"));
+        }
+        Logind {
             tx,
             #[cfg(test)]
+            connected,
+            #[cfg(test)]
             errors,
-        })
+        }
     }
 
     /// Send `msg` to the worker (logged when it is gone).
@@ -392,6 +533,32 @@ impl Logind {
 /// Start a thread called `name` running `f`.
 fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|e| format!("cannot start {name}: {e}"))
+}
+
+/// Connect to logind (on the worker thread): the manager proxy, the
+/// `PrepareForSleep` watch, and the `Session.Lock` / `Unlock` watches of
+/// this session (a session that cannot be found is logged, not fatal).
+fn connect_logind(options: &LogindOptions, tx: &mpsc::Sender<LogindMsg>) -> Result<zbus::blocking::Proxy<'static>, String> {
+    let conn = options.bus.connect()?;
+    let manager = zbus::blocking::Proxy::new(&conn, LOGIN_SERVICE, LOGIN_PATH, LOGIN_MANAGER_IFACE).map_err(|e| e.to_string())?;
+    let sleep = manager.receive_signal("PrepareForSleep").map_err(|e| format!("cannot watch PrepareForSleep: {e}"))?;
+    let tx_sleep = tx.clone();
+    spawn_named("opusdm-lock-logind-sleep", move || {
+        for signal in sleep {
+            let start = signal.body().deserialize::<bool>();
+            let Ok(start) = start else {
+                opusdm_ipc::err_log!(LOG_TAG, "lock: a PrepareForSleep signal without its boolean skipped");
+                continue;
+            };
+            if tx_sleep.send(LogindMsg::PrepareForSleep(start)).is_err() { break; }
+        }
+        opusdm_ipc::err_log!(LOG_TAG, "lock: the PrepareForSleep watch ended: no lock before suspend from now on");
+    })?;
+    match session_path(&manager, options.session_id.as_deref()) {
+        Ok(path) => watch_session(&conn, path, tx.clone())?,
+        Err(e) => opusdm_ipc::err_log!(LOG_TAG, "lock: {e}; `loginctl lock-session` does not lock this session"),
+    }
+    Ok(manager)
 }
 
 /// The object path of this session: `GetSession(id)`, or without an id
@@ -437,8 +604,12 @@ struct LogindWorker {
     pending: Option<(u64, Instant)>,
     /// The number of the last suspend.
     suspend: u64,
-    #[cfg(test)]
-    errors: Arc<Mutex<Vec<String>>>,
+    inhibit_retry: Duration,
+    /// Failed inhibitor takes in a row (for the rate-limited line).
+    failures: u32,
+    /// A retry timer is out.
+    retry_pending: bool,
+    errors: Errors,
 }
 
 impl LogindWorker {
@@ -460,6 +631,10 @@ impl LogindWorker {
                 LogindMsg::Release => self.release(),
                 LogindMsg::Want(on) => self.set_want(on),
                 LogindMsg::Timeout(n) => self.timeout(n),
+                LogindMsg::Retry => {
+                    self.retry_pending = false;
+                    if self.want && !self.sleeping { self.take(); }
+                }
             }
         }
         opusdm_ipc::err_log!(LOG_TAG, "lock: the logind worker stopped");
@@ -467,9 +642,7 @@ impl LogindWorker {
 
     /// An error line (also kept for the tests).
     fn error(&self, line: String) {
-        opusdm_ipc::err_log!(LOG_TAG, "{line}");
-        #[cfg(test)]
-        if let Ok(mut errors) = self.errors.lock() { errors.push(line); }
+        self.errors.error(line);
     }
 
     /// Take the `sleep` delay inhibitor, unless held.
@@ -477,12 +650,35 @@ impl LogindWorker {
         if self.fd.is_some() { return; }
         let reply = self.manager.call_method("Inhibit", &("sleep", "OpusDM", "Lock the screen before the suspend", "delay"));
         let fd = reply.map_err(|e| e.to_string()).and_then(|m| m.body().deserialize::<OwnedFd>().map_err(|e| e.to_string()));
-        match fd {
+        let e = match fd {
             Ok(fd) => {
                 opusdm_ipc::err_log!(LOG_TAG, "lock: took the logind sleep delay inhibitor (fd {fd})");
                 self.fd = Some(fd);
+                self.failures = 0;
+                return;
             }
-            Err(e) => self.error(format!("lock: cannot take the logind sleep delay inhibitor ({e}): a suspend does not wait for the lock")),
+            Err(e) => e,
+        };
+        self.failures = self.failures.saturating_add(1);
+        let n = self.failures;
+        if n <= 3 || n.is_multiple_of(INHIBIT_FAILURE_LOG_EVERY) {
+            self.error(format!("lock: cannot take the logind sleep delay inhibitor ({e}; failure {n}): a suspend may not wait for the lock; trying again in {} s and at the next suspend", self.inhibit_retry.as_secs_f32()));
+        }
+        self.schedule_retry();
+    }
+
+    /// Send `Retry` after the retry wait (one timer at a time).
+    fn schedule_retry(&mut self) {
+        if self.retry_pending { return; }
+        let tx = self.tx.clone();
+        let wait = self.inhibit_retry;
+        let timer = spawn_named("opusdm-lock-inhibit-retry", move || {
+            std::thread::sleep(wait);
+            let _ = tx.send(LogindMsg::Retry);
+        });
+        match timer {
+            Ok(()) => self.retry_pending = true,
+            Err(e) => self.error(format!("lock: {e}: the sleep inhibitor is tried again only at the next suspend")),
         }
     }
 
@@ -502,6 +698,13 @@ impl LogindWorker {
         self.sleeping = true;
         self.suspend += 1;
         let n = self.suspend;
+        if self.want && self.fd.is_none() {
+            opusdm_ipc::err_log!(LOG_TAG, "lock: logind is about to suspend and no sleep inhibitor is held: taking one now");
+            self.take();
+        }
+        if self.want && self.fd.is_none() {
+            self.error("lock: suspend without a sleep inhibitor: it may happen before the lock is safe".into());
+        }
         opusdm_ipc::err_log!(LOG_TAG, "lock: logind is about to suspend (inhibitor held: {})", self.fd.is_some());
         if self.fd.is_some() {
             self.pending = Some((n, Instant::now()));
@@ -652,12 +855,15 @@ mod tests {
     /// of a pipe; the test keeps the read end to see the release).
     struct FakeManager {
         taken: Arc<Mutex<Vec<(String, String, std::io::PipeReader)>>>,
+        /// Refuse `Inhibit` while set.
+        refuse: Arc<AtomicBool>,
     }
 
     #[zbus::interface(name = "org.freedesktop.login1.Manager")]
     impl FakeManager {
         /// `Inhibit(what, who, why, mode)`.
         fn inhibit(&self, what: String, _who: String, _why: String, mode: String) -> zbus::fdo::Result<OwnedFd> {
+            if self.refuse.load(Ordering::Relaxed) { return Err(zbus::fdo::Error::AccessDenied("refused by the test".into())); }
             let (reader, writer) = std::io::pipe().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
             self.taken.lock().unwrap().push((what, mode, reader));
             Ok(std::os::fd::OwnedFd::from(writer).into())
@@ -668,6 +874,13 @@ mod tests {
             if id != "7" { return Err(zbus::fdo::Error::Failed(format!("no session {id}"))); }
             Ok(OwnedObjectPath::try_from(FAKE_SESSION).unwrap())
         }
+
+        /// `GetSessionByPID(pid)`: only this test process.
+        #[zbus(name = "GetSessionByPID")]
+        fn get_session_by_pid(&self, pid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
+            if pid != std::process::id() { return Err(zbus::fdo::Error::Failed(format!("no session for {pid}"))); }
+            Ok(OwnedObjectPath::try_from(FAKE_SESSION).unwrap())
+        }
     }
 
     const FAKE_SESSION: &str = "/org/freedesktop/login1/session/_37";
@@ -676,21 +889,23 @@ mod tests {
     struct FakeLogind {
         conn: zbus::blocking::Connection,
         taken: Arc<Mutex<Vec<(String, String, std::io::PipeReader)>>>,
+        refuse: Arc<AtomicBool>,
     }
 
     impl FakeLogind {
         /// Serve it.
         fn start(bus: &PrivateBus) -> FakeLogind {
             let taken = Arc::new(Mutex::new(Vec::new()));
+            let refuse = Arc::new(AtomicBool::new(false));
             let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
                 .unwrap()
-                .serve_at(LOGIN_PATH, FakeManager { taken: taken.clone() })
+                .serve_at(LOGIN_PATH, FakeManager { taken: taken.clone(), refuse: refuse.clone() })
                 .unwrap()
                 .name(LOGIN_SERVICE)
                 .unwrap()
                 .build()
                 .unwrap();
-            FakeLogind { conn, taken }
+            FakeLogind { conn, taken, refuse }
         }
 
         /// Emit `PrepareForSleep(start)`.
@@ -734,7 +949,28 @@ mod tests {
 
     /// Start a logind client on `bus` for session 7.
     fn logind(bus: &PrivateBus, want: bool, wait: Duration, sink: EventSink) -> Logind {
-        Logind::start(LogindOptions { bus: bus.bus(), session_id: Some("7".into()), want, safe_wait: wait }, sink).unwrap()
+        connected(Logind::start(options(bus.bus(), Some("7"), want, wait), sink))
+    }
+
+    /// `logind` once its worker is connected and watching.
+    fn connected(logind: Logind) -> Logind {
+        let deadline = Instant::now() + WAIT;
+        while !logind.connected.load(Ordering::Relaxed) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        assert!(logind.connected.load(Ordering::Relaxed), "the logind worker did not connect");
+        logind
+    }
+
+    /// Logind options for the tests (retry after 300 ms).
+    fn options(bus: Bus, session: Option<&str>, want: bool, wait: Duration) -> LogindOptions {
+        LogindOptions { bus, session_id: session.map(str::to_string), want, safe_wait: wait, inhibit_retry: Duration::from_millis(300), connect_warn: CONNECT_WARN }
+    }
+
+    /// A ScreenSaver on `bus`, waited until it left `Starting`.
+    fn screensaver(bus: &PrivateBus, sink: EventSink) -> ScreenSaver {
+        let saver = ScreenSaver::start(bus.bus(), sink);
+        let deadline = Instant::now() + WAIT;
+        while saver.status() == SaverStatus::Starting && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        saver
     }
 
     /// A lock system that hands the suspend release to the logind client
@@ -793,7 +1029,8 @@ mod tests {
     fn screensaver_inhibit_and_uninhibit_count() {
         let bus = PrivateBus::start();
         let (sink, rx) = sink();
-        let saver = ScreenSaver::start(&bus.bus(), sink).unwrap().expect("the name is free");
+        let saver = screensaver(&bus, sink);
+        assert_eq!(saver.status(), SaverStatus::Serving, "the name is free");
         let browser = bus.connect();
         let a: u32 = call(&browser, "/ScreenSaver", "Inhibit", &("firefox", "video")).body().deserialize().unwrap();
         assert!(wait_event(&rx, &LockEvent::Inhibitors(1)));
@@ -829,7 +1066,7 @@ mod tests {
         let other = bus.connect();
         other.request_name(SCREENSAVER_NAME).unwrap();
         let (sink, _rx) = sink();
-        assert!(ScreenSaver::start(&bus.bus(), sink).unwrap().is_none(), "another service owns the name");
+        assert_eq!(screensaver(&bus, sink).status(), SaverStatus::NotServing, "another service owns the name");
         let dbus = zbus::blocking::fdo::DBusProxy::new(&other).unwrap();
         let owner = dbus.get_name_owner(SCREENSAVER_NAME.try_into().unwrap()).unwrap();
         assert_eq!(owner.as_str(), other.unique_name().unwrap().as_str(), "the other service keeps it");
@@ -872,7 +1109,7 @@ mod tests {
         assert!(after >= Duration::from_millis(4400) && after < Duration::from_millis(5500), "after {after:?}");
         assert!(feed_until(&mut c, &rx, &LockEvent::SuspendTimeout), "the controller is told");
         assert_eq!(c.state(), LockState::Locked);
-        let errors = errors.lock().unwrap();
+        let errors = errors.lines();
         assert!(errors.iter().any(|l| l.contains("not safe within 4500 ms")), "{errors:?}");
     }
 
@@ -927,5 +1164,97 @@ mod tests {
         // Another session's Lock is not ours.
         fake.conn.emit_signal(None::<&str>, "/org/freedesktop/login1/session/_38", LOGIN_SESSION_IFACE, "Lock", &()).unwrap();
         assert!(!matches!(rx.recv_timeout(Duration::from_millis(500)), Ok(LockEvent::LogindLock)), "another session's Lock");
+    }
+
+    /// A unix socket that accepts and never answers (a hung bus).
+    fn silent_bus(dir: &std::path::Path) -> (Bus, std::os::unix::net::UnixListener) {
+        let path = dir.join("silent");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        (Bus::Address(format!("unix:path={}", path.display())), listener)
+    }
+
+    #[test]
+    fn a_hung_or_missing_bus_never_delays_the_start_and_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (silent, _listener) = silent_bus(dir.path());
+        let missing = Bus::Address(format!("unix:path={}", dir.path().join("none").display()));
+        for bus in [silent.clone(), missing.clone()] {
+            let (sink, _rx) = sink();
+            let start = Instant::now();
+            let saver = ScreenSaver::start_with(bus.clone(), sink.clone(), Duration::from_millis(300));
+            let logind = Logind::start(LogindOptions { connect_warn: Duration::from_millis(300), ..options(bus.clone(), Some("7"), true, SUSPEND_SAFE_WAIT) }, sink);
+            assert!(start.elapsed() < Duration::from_millis(100), "{bus:?}: start took {:?}", start.elapsed());
+            // Messages to a worker still connecting do not block either.
+            logind.release();
+            logind.want(false);
+            assert!(start.elapsed() < Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(600));
+            let logged = |lines: Vec<String>, what: &str| assert!(lines.iter().any(|l| l.contains(what)), "{bus:?}: {lines:?}");
+            if bus == silent {
+                logged(saver.errors.lines(), "no answer from the bus");
+                logged(logind.errors.lines(), "no answer from the bus");
+                assert_eq!(saver.status(), SaverStatus::Starting);
+            } else {
+                logged(saver.errors.lines(), "ScreenSaver inhibitors do not hold");
+                logged(logind.errors.lines(), "no lock before suspend");
+                assert_eq!(saver.status(), SaverStatus::Failed);
+            }
+            saver.set_active(true);
+        }
+    }
+
+    #[test]
+    fn the_session_is_found_by_pid_without_xdg_session_id() {
+        let bus = PrivateBus::start();
+        let fake = FakeLogind::start(&bus);
+        let (sink, rx) = sink();
+        let _logind = connected(Logind::start(options(bus.bus(), None, false, SUSPEND_SAFE_WAIT), sink));
+        fake.session_signal("Lock");
+        assert!(wait_event(&rx, &LockEvent::LogindLock), "Session.Lock of the session found by GetSessionByPID");
+    }
+
+    #[test]
+    fn a_suspend_without_an_inhibitor_still_locks_and_the_take_is_retried() {
+        let bus = PrivateBus::start();
+        let fake = FakeLogind::start(&bus);
+        fake.refuse.store(true, Ordering::Relaxed);
+        let (sink, rx) = sink();
+        let logind = logind(&bus, true, SUSPEND_SAFE_WAIT, sink);
+        let mut c = controller(&logind);
+        fake.prepare_for_sleep(true);
+        assert!(feed_until(&mut c, &rx, &LockEvent::Suspend), "the suspend is told with no inhibitor");
+        assert_eq!(c.state(), LockState::Locked, "and locks");
+        let errors = logind.errors.lines();
+        assert!(errors.iter().any(|l| l.contains("cannot take the logind sleep delay inhibitor")), "{errors:?}");
+        assert!(errors.iter().any(|l| l.contains("suspend without a sleep inhibitor")), "{errors:?}");
+        assert_eq!(fake.taken(), 0);
+        // Resumed, logind answers again: the retry timer takes it.
+        fake.prepare_for_sleep(false);
+        fake.refuse.store(false, Ordering::Relaxed);
+        assert!(fake.wait_taken(1), "taken by the retry");
+        // Refused at start, then the next suspend takes it at once.
+        let bus = PrivateBus::start();
+        let fake = FakeLogind::start(&bus);
+        fake.refuse.store(true, Ordering::Relaxed);
+        let (sink2, rx2) = self::sink();
+        let _logind = connected(Logind::start(LogindOptions { inhibit_retry: Duration::from_secs(60), ..options(bus.bus(), Some("7"), true, SUSPEND_SAFE_WAIT) }, sink2));
+        fake.refuse.store(false, Ordering::Relaxed);
+        fake.prepare_for_sleep(true);
+        assert!(wait_event(&rx2, &LockEvent::Suspend));
+        assert_eq!(fake.taken(), 1, "taken at the suspend, before it is told");
+        assert!(!fake.released_within(0, Duration::from_millis(200)), "and held for the lock");
+    }
+
+    #[test]
+    fn a_poisoned_inhibitor_list_answers_an_error_not_a_cookie() {
+        let (sink, _rx) = sink();
+        let shared = Arc::new(Shared { inhibitors: Mutex::new(Inhibitors::default()), sink, active: AtomicBool::new(false) });
+        let poison = shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.inhibitors.lock().unwrap();
+            panic!("poison the list");
+        })
+        .join();
+        assert_eq!(shared.add(":1.5", "app".into(), "why".into()), None);
     }
 }
