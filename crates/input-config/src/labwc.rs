@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use opusdm_wayland::labwc::{self, Section};
 
 use crate::backend::{Backend, Status};
-use crate::change::Change;
+use crate::change::{fold, Change};
 use crate::{store, InputError, InputSettings};
 
 /// Name of the `rc.xml` block holding `<libinput>`.
@@ -26,29 +26,6 @@ const LAYOUT_BLOCK: &str = "keyboard layouts";
 /// `yes` or `no`, as labwc writes booleans.
 fn yes_no(on: bool) -> &'static str {
     if on { "yes" } else { "no" }
-}
-
-/// `settings` with `change` applied.
-pub fn fold(settings: &mut InputSettings, change: &Change) {
-    match change {
-        Change::MouseSpeed(v) => settings.mouse.speed = *v,
-        Change::MouseFlatProfile(v) => settings.mouse.flat_profile = *v,
-        Change::MouseLeftHanded(v) => settings.mouse.left_handed = *v,
-        Change::MouseNaturalScroll(v) => settings.mouse.natural_scroll = *v,
-        Change::TouchpadSpeed(v) => settings.touchpad.speed = *v,
-        Change::TouchpadTap(v) => settings.touchpad.tap_to_click = *v,
-        Change::TouchpadNaturalScroll(v) => settings.touchpad.natural_scroll = *v,
-        Change::TouchpadDisableWhileTyping(v) => settings.touchpad.disable_while_typing = *v,
-        Change::Layout { layouts, switch_option, extra_options } => {
-            settings.keyboard.layouts = layouts.clone();
-            settings.keyboard.switch_option = switch_option.clone();
-            settings.keyboard.extra_options = extra_options.clone();
-        }
-        Change::Repeat { delay_ms, rate } => {
-            settings.keyboard.repeat_delay_ms = *delay_ms;
-            settings.keyboard.repeat_rate = *rate;
-        }
-    }
 }
 
 /// The `<libinput>` element for the mouse and touchpad settings.
@@ -154,22 +131,7 @@ impl Backend for LabwcBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::change::all_changes;
     use crate::LayoutEntry;
-
-    #[test]
-    fn every_change_folds_into_the_settings() {
-        let mut target = InputSettings::default();
-        target.mouse.speed = 0.5;
-        target.touchpad.tap_to_click = true;
-        target.keyboard.repeat_rate = 40;
-        target.keyboard.layouts = vec![LayoutEntry { layout: "it".into(), variant: String::new() }];
-        let mut folded = InputSettings::default();
-        for change in all_changes(&target) {
-            fold(&mut folded, &change);
-        }
-        assert_eq!(folded, target);
-    }
 
     #[test]
     fn the_blocks_say_what_the_settings_say() {

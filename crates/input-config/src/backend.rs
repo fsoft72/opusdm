@@ -199,7 +199,7 @@ impl Backend for SessionBackend {
 type SendSettings = Box<dyn Fn(&InputSettings, bool) -> Result<opusdm_wayland::native::InputApplied, String>>;
 
 /// The input backend under opusdm-compositor: it keeps the settings with
-/// every change folded in (`labwc::fold`) and hands the whole settings to
+/// every change folded in (`change::fold`) and hands the whole settings to
 /// the compositor (IPC `input/apply`), which applies them at once without
 /// saving them. What the compositor did not apply is not kept: a keymap
 /// that does not compile leaves the previous keyboard settings in place
@@ -286,7 +286,7 @@ impl Backend for NativeBackend {
     fn apply(&self, change: &Change) -> Result<(), InputError> {
         let with_keyboard = self.keyboard_known.get() || !is_pointer_change(change);
         let mut next = self.settings.borrow().clone();
-        crate::labwc::fold(&mut next, change);
+        crate::change::fold(&mut next, change);
         let applied = (self.send)(&next, with_keyboard).map_err(InputError::Session)?;
         if with_keyboard && applied.keyboard_applied {
             self.keyboard_known.set(true);

@@ -23,7 +23,15 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::frame::{self, send};
-pub use crate::wayfire::Rect;
+
+/// A rectangle in pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
 
 /// Environment variable opusdm-compositor sets for its children: the path
 /// of its IPC socket.

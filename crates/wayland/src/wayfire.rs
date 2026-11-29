@@ -22,6 +22,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::frame::{self, send};
+use crate::native::Rect;
 #[cfg(test)]
 use crate::frame::frame;
 #[cfg(test)]
@@ -36,15 +37,6 @@ const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 /// Longest wait for one request to be written or answered: a stalled
 /// compositor must not hang the caller forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// A rectangle in pixels.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
 
 /// A top-level window, as `window-rules/list-views` reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

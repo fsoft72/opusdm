@@ -10,8 +10,7 @@ use opusdm_wayland::labwc;
 use opusdm_wayland::wayfire_ini;
 
 use crate::backend::{Backend, Status};
-use crate::change::Change;
-use crate::labwc::fold;
+use crate::change::{fold, Change};
 use crate::{store, InputError, InputSettings};
 
 /// INI section of the input settings.
