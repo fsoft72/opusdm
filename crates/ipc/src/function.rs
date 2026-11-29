@@ -109,11 +109,13 @@ pub enum InternalCmd {
     /// Run a JavaScript script from `~/.config/opusdm/scripts` (see
     /// [`crate::scripts`]); the function waits for it.
     Script,
+    /// Lock the screen (the controller arrives in a later task).
+    Lock,
 }
 
 impl InternalCmd {
     /// Every internal command, in the order the editor offers them.
-    pub const ALL: [InternalCmd; 27] = [
+    pub const ALL: [InternalCmd; 28] = [
         InternalCmd::Copy,
         InternalCmd::Move,
         InternalCmd::Delete,
@@ -141,6 +143,7 @@ impl InternalCmd {
         InternalCmd::Confirm,
         InternalCmd::Run,
         InternalCmd::Script,
+        InternalCmd::Lock,
     ];
 
     /// The bank command this is, or `None` for every other command.
@@ -185,6 +188,7 @@ impl InternalCmd {
             InternalCmd::Confirm => "Confirm",
             InternalCmd::Run => "Run",
             InternalCmd::Script => "Run Script",
+            InternalCmd::Lock => "Lock screen",
         }
     }
 }
@@ -381,6 +385,7 @@ pub mod schema {
             | InternalCmd::ToggleHide
             | InternalCmd::DesktopPrev
             | InternalCmd::DesktopNext
+            | InternalCmd::Lock
             | InternalCmd::OpenInputConfig => &[],
             InternalCmd::OpenBank | InternalCmd::CloseBank | InternalCmd::ToggleBank | InternalCmd::HideBank => &[ParamSpec {
                 key: super::keys::BANK,
@@ -907,6 +912,16 @@ mod tests {
             let json = serde_json::to_string(&step).unwrap();
             assert_eq!(serde_json::from_str::<FnStep>(&json).unwrap(), step);
         }
+    }
+
+    #[test]
+    fn internal_lock_has_a_label() {
+        assert_eq!(InternalCmd::Lock.label(), "Lock screen");
+        assert!(InternalCmd::ALL.contains(&InternalCmd::Lock));
+        assert!(schema::params_for(InternalCmd::Lock).is_empty());
+        let step = FnStep::Internal { cmd: InternalCmd::Lock, args: InternalArgs::default() };
+        let json = serde_json::to_string(&step).unwrap();
+        assert_eq!(serde_json::from_str::<FnStep>(&json).unwrap(), step);
     }
 
     #[test]

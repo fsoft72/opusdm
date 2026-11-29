@@ -87,10 +87,12 @@ pub const ACTIVATION_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HUB_HOTKEY_GRACE: Duration = Duration::from_millis(1500);
 
 /// The hub functions whose hotkey opens no grace: the only `builtin-*`
-/// functions of the hub, the desktop switches (they raise no window).
+/// functions of the hub, the desktop switches and the screen lock (they raise
+/// no window of a client the user could be waiting for).
 /// Every other function (an `exec:` program, a saved function) may raise
 /// one.
-const NO_GRACE_FUNCTIONS: [&str; 2] = [opusdm_ipc::bindings::DESKTOP_PREV_ID, opusdm_ipc::bindings::DESKTOP_NEXT_ID];
+const NO_GRACE_FUNCTIONS: [&str; 3] =
+    [opusdm_ipc::bindings::DESKTOP_PREV_ID, opusdm_ipc::bindings::DESKTOP_NEXT_ID, opusdm_ipc::bindings::LOCK_ID];
 
 /// True when the hotkey of the hub function `function` opens a grace.
 fn _opens_grace(function: &str) -> bool {

@@ -45,6 +45,11 @@ fn main() {
     if opusdm_ipc::bindings::seed_default_hotkeys() {
         opusdm_ipc::debug_log!("opusdm-hub", "wrote the default hotkeys");
     }
+    // Upgrade: a hotkeys.json from before the screen lock gets Ctrl+Shift+L
+    // once (not when the key is taken or the function already exists).
+    if opusdm_ipc::bindings::migrate_lock_hotkey_saved() {
+        opusdm_ipc::err_log!("opusdm-hub", "added the Ctrl+Shift+L lock hotkey and the builtin-lock function to the saved files");
+    }
 
     // Read once, here: the server, the desktop and the startup code below
     // all start from the same copy.
