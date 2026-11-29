@@ -1358,16 +1358,23 @@ time and date, your name and a password field. The password is your login passwo
   input turns them on again. On an external monitor under X11 this is DPMS, not the backlight.
 - **Busy screens:** a video player or browser playing video, and anything that inhibits the screen
   saver (`org.freedesktop.ScreenSaver` or Wayland idle-inhibit), keeps the screen from dimming or
-  locking on idle. The hotkey and the suspend lock still work.
+  locking on idle. The hotkey and the suspend lock still work. The hub serves
+  `org.freedesktop.ScreenSaver`: when the hub restarts, the inhibitors that programs held are
+  dropped, and the screen can dim and lock on idle again until each program inhibits again (most
+  players do it at the next video or when playback resumes).
 - **Wrong passwords:** after 3 wrong ones you wait 5 seconds, doubling up to 60 seconds.
 - **Change the times:** Settings, Behavior: dim after, lock after (0 = never on idle), lock before
   suspend, monitors off after. Press Save; the hub applies them at once.
 - **Change the hotkey:** it is the function `builtin-lock` in the hotkeys settings, like any
   other hotkey. An existing `hotkeys.json` gets Ctrl+Shift+L once at the first start, only when
-  the key is free; if you removed or moved it, it is not added again.
+  the key is free; if you removed or moved the hotkey, it is not added again as long as the
+  `builtin-lock` function exists. If you delete both the function and the hotkey, both come back
+  at every hub start (while Ctrl+Shift+L is free): to drop the hotkey, delete only the hotkey
+  and keep the function.
 - **PAM:** the password is checked by the PAM service `opusdm-lock`, the file
   `/etc/pam.d/opusdm-lock` (`@include common-auth` and `common-account`), installed by
-  `install.sh` and by the `opusdm` .deb. If the file is missing the locker uses the `login`
+  `install.sh` and by the `opusdm` .deb. It is not a conffile: every install or upgrade replaces
+  it with the shipped one, so local edits to it are lost. If the file is missing the locker uses the `login`
   service and logs it. If `/etc/nologin` exists, `login` refuses everybody, so every password
   looks wrong: remove the file or install `opusdm-lock`.
 - **Not locked, not hidden:** the lock hides the desktop, not what runs. Programs keep running
