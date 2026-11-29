@@ -156,14 +156,34 @@ pub fn chrome_css(mode: ThemeMode) -> String {
          headerbar {{ background-color: {wbg}; background-image: none; color: {fg}; }} \
          notebook > header {{ background-color: {wbg}; background-image: none; }} \
          notebook > header tab {{ background-color: {sbg}; background-image: none; color: {fg}; border: 1px solid {border}; }} \
-         notebook > header tab:checked {{ background-color: {wbg}; background-image: none; }} ",
+         notebook > header tab:checked {{ background-color: {wbg}; background-image: none; }} {compact} ",
         wbg = p.window_bg,
         sbg = p.surface_bg,
         hover = p.surface_hover,
         border = p.surface_border,
         fg = p.text,
         accent = p.accent,
+        compact = COMPACT_TITLEBAR_CSS,
     )
+}
+
+/// Title bar rules of every OpusDM window: a header bar exactly 24 px high
+/// (the GTK default is 46 px, the height of the compositor's own title bar is
+/// 24 px too). The children lose their vertical padding, margin and minimum
+/// height, otherwise they keep the bar at about 30 px.
+pub const COMPACT_TITLEBAR_CSS: &str = "headerbar { min-height: 24px; padding-top: 0; padding-bottom: 0; } \
+     headerbar * { min-height: 0; padding-top: 0; padding-bottom: 0; margin-top: 0; margin-bottom: 0; }";
+
+/// Install [`COMPACT_TITLEBAR_CSS`] for the default display. For a program
+/// that does not install [`chrome_css`] (the hub and the windows it hosts).
+pub fn install_compact_titlebar() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        opusdm_ipc::err_log!("ui", "compact title bar: no default display, title bars keep their size");
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(COMPACT_TITLEBAR_CSS);
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
 /// The full stylesheet of a stand-alone OpusDM program: the chrome for the
@@ -352,5 +372,13 @@ mod tests {
             };
             assert_ne!(p.window_bg, p.surface_bg, "{mode:?} must contrast window vs. component background");
         }
+    }
+
+    #[test]
+    fn the_chrome_css_makes_every_title_bar_24_px() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            assert!(chrome_css(mode).contains(COMPACT_TITLEBAR_CSS), "{mode:?} lacks the compact title bar rules");
+        }
+        assert!(COMPACT_TITLEBAR_CSS.contains("min-height: 24px"));
     }
 }
