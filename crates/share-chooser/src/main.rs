@@ -5,6 +5,7 @@
 //! nothing and exit 1. All logs go to stderr. The window never grabs or
 //! shares anything by itself: portal-wlr does that with the printed line.
 
+mod last_choice;
 mod lines;
 mod ui;
 
@@ -74,7 +75,8 @@ fn main() -> ExitCode {
     let chosen = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
     {
         let chosen = chosen.clone();
-        app.connect_activate(move |app| ui::open(app, offers.clone(), enrichment.as_ref(), chosen.clone()));
+        let remembered = last_choice::load(&|k| std::env::var(k).ok(), &offers).and_then(|i| offers.get(i)).map(|o| o.line().to_string());
+        app.connect_activate(move |app| ui::open(app, offers.clone(), enrichment.as_ref(), chosen.clone(), remembered.as_deref()));
     }
     // Arguments belong to portal-wlr's shell line, not to GTK.
     app.run_with_args::<&str>(&[]);
@@ -88,6 +90,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             opusdm_ipc::debug_log!(LOG_TAG, "chosen: {line}");
+            last_choice::save(&|k| std::env::var(k).ok(), &line);
             ExitCode::SUCCESS
         }
         None => {

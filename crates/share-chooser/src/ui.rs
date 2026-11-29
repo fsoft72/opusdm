@@ -46,8 +46,9 @@ fn ordered(offers: Vec<Offer>) -> Vec<Offer> {
 }
 
 /// Open the chooser for `offers`. A choice is stored in `chosen`; a close or
-/// the timeout leaves it empty.
-pub fn open(app: &gtk::Application, offers: Vec<Offer>, enrichment: Option<&Enrichment>, chosen: Rc<RefCell<Option<String>>>) {
+/// the timeout leaves it empty. `preselect` is the line to select first when
+/// it is among the offers (never chosen without Enter or a double click).
+pub fn open(app: &gtk::Application, offers: Vec<Offer>, enrichment: Option<&Enrichment>, chosen: Rc<RefCell<Option<String>>>, preselect: Option<&str>) {
     let offers = ordered(offers);
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -87,6 +88,7 @@ pub fn open(app: &gtk::Application, offers: Vec<Offer>, enrichment: Option<&Enri
     wire(&state, &cancel);
     set_headers(&state);
     select_first_match(&state);
+    select_remembered(&state, preselect);
     start_timeout(&window);
     window.present();
     input.grab_focus();
@@ -213,6 +215,19 @@ fn select_first_match(state: &State) {
     match state.list.row_at_index(index as i32) {
         Some(row) => state.list.select_row(Some(&row)),
         None => opusdm_ipc::err_log!(crate::LOG_TAG, "no list row for offer {index}"),
+    }
+}
+
+/// Select the offer whose line is `line` (the last choice), when there is one.
+fn select_remembered(state: &State, line: Option<&str>) {
+    let Some(line) = line else { return };
+    let Some(index) = state.offers.iter().position(|o| o.line() == line) else {
+        opusdm_ipc::debug_log!(crate::LOG_TAG, "the remembered line is not offered: first row stays selected");
+        return;
+    };
+    match state.list.row_at_index(index as i32) {
+        Some(row) => state.list.select_row(Some(&row)),
+        None => opusdm_ipc::err_log!(crate::LOG_TAG, "no list row for the remembered offer {index}"),
     }
 }
 

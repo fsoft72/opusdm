@@ -241,7 +241,10 @@ covers screen sharing only; the others get their own designs.
 - No panel indicator while sharing: Chrome shows its own sharing bar; the
   compositor logs start and stop of every capture session.
 - The chooser always asks; no remembered choice / restore token
-  (`XDPW_PERSIST_MODE` is never set).
+  (`XDPW_PERSIST_MODE` is never set). Changed by the owner 2026-11-29:
+  transient restore tokens (`XDPW_PERSIST_MODE=transient` in the native
+  session) + the last choice preselected for 30 s (Brave/Chrome open two
+  portal sessions).
 - The chooser is a `dmenu` chooser: it shows only what the app asked for
   (Chrome's "Window" tab shows windows only), instead of always both lists.
 - Native session only, through `XDG_CURRENT_DESKTOP=OpusDMNative:OpusDM` and

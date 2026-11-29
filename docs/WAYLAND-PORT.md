@@ -448,9 +448,22 @@ cancelled). Everything that matches `OpusDM` still matches `OpusDMNative:OpusDM`
 - `opusdmnative-portals.conf` is a full copy of `opusdm-portals.conf` plus the
   ScreenCast line: later edits of the user's `opusdm-portals.conf` are not
   mirrored. `install.sh` and the `opusdm-compositor` .deb both write
-  `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`: mixing them can give a
-  conffile prompt, and `install.sh` overwrites local edits.
-- `XDPW_PERSIST_MODE` is never set by OpusDM.
+  `/etc/xdg/xdg-desktop-portal-wlr/OpusDMNative`. The .deb ships it as a plain
+  file, NOT a conffile (there is no `DEBIAN/conffiles`): a package upgrade and
+  `install.sh` both overwrite local edits, and nobody gets a conffile prompt.
+- Brave and Chrome open two portal ScreenCast sessions for one "share" (a
+  preview in their own picker, then the real one). Since 2026-11-29
+  `opusdm-session-native` exports `XDPW_PERSIST_MODE=transient` (also handed to
+  the D-Bus activation environment, which is all the activated portal-wlr
+  sees) and `opusdm-share-chooser` preselects the last chosen line when it
+  starts again within 30 s (`$XDG_RUNTIME_DIR/opusdm-share-chooser.last`, mode
+  0600, never in `~/.config`); Enter or a double click is still needed. In the
+  private-bus sandbox with portal-wlr 0.8.4 and xdg-desktop-portal, a screen
+  cast with `persist_mode` 1 returned a `restore_token` and a second session
+  with that token started without the chooser; a window cast returned no token
+  and asked again. The same happened with `XDPW_PERSIST_MODE` unset or `none`,
+  so in that stack the token comes from the client's `persist_mode`, not from
+  the variable (see CHANGES.md).
 - `pipewire-screencast.conf` (repo root, `dist/config/`, `/opt/opusdm/config/`
   in the `opusdm-compositor` .deb) is copied by `opusdm-session-native` to
   `~/.config/pipewire/client.conf.d/90-opusdm-screencast.conf` only when that

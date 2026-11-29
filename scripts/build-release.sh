@@ -291,7 +291,11 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # then become the hub.
 if [ "${1:-}" = "--hub" ]; then
     [ -n "${DISPLAY:-}" ] || echo "opusdm-session-native: DISPLAY is not set (no XWayland): X11 apps will not start" >&2
-    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE OPUSDM_COMPOSITOR_SOCKET \
+    # portal-wlr hands out transient restore tokens (kept in its memory only):
+    # Brave and Chrome open two portal sessions for one "share" and the second
+    # one then starts without asking again.
+    export XDPW_PERSIST_MODE=transient
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE OPUSDM_COMPOSITOR_SOCKET XDPW_PERSIST_MODE \
         || echo "opusdm-session-native: cannot update the D-Bus activation environment" >&2
     systemctl --user try-restart xdg-desktop-portal-gtk.service xdg-desktop-portal.service \
         || echo "opusdm-session-native: cannot restart the portals" >&2
