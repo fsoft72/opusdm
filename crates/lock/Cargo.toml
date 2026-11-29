@@ -1,0 +1,21 @@
+[package]
+name = "opusdm-lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The `opusdm-lock` binary (src/main.rs, gtk4 / gdk4-x11 / x11rb) is added in
+# screen lock task 3; this task ships the library only.
+[lib]
+name = "opusdm_lock"
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+libloading.workspace = true
+opusdm-ipc = { path = "../ipc" }
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

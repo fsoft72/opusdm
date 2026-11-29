@@ -3899,6 +3899,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opusdm-lock"
+version = "0.20.1"
+dependencies = [
+ "libc",
+ "libloading",
+ "opusdm-ipc",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
 name = "opusdm-media"
 version = "0.20.1"
 dependencies = [
