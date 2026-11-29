@@ -7,10 +7,6 @@
 //! kill), window positions (the pager draws placeholder boxes) and the
 //! workspace of each window (every window counts as on all of them).
 //!
-//! Under Wayfire its IPC (`opusdm_wayland::wayfire`) is used instead, which
-//! tells all of that but the icons: the pager draws the real window boxes on
-//! the right desktop, and windows can be moved to another desktop.
-//!
 //! Under opusdm-compositor its private IPC (`opusdm_wayland::native`) comes
 //! first and tells the same (desktop of each window, pid, geometry). Whether
 //! the panel runs under it is decided once per process ([`under_native`]);
@@ -19,7 +15,6 @@
 use std::sync::{mpsc, Mutex, OnceLock};
 
 use opusdm_wayland::native;
-use opusdm_wayland::wayfire;
 use opusdm_wayland::Snapshot;
 
 use crate::ewmh::{ClientWin, EwmhEvent, WinRect};
@@ -28,7 +23,6 @@ use crate::ewmh::{ClientWin, EwmhEvent, WinRect};
 /// the session or the compositor offers neither windows nor workspaces.
 pub fn spawn(tx: async_channel::Sender<EwmhEvent>) {
     if under_native() && _decide_native(spawn_native(tx.clone())) { return; }
-    if wayfire::under_wayfire() && spawn_wayfire(tx.clone()) { return; }
     let Some(session) = opusdm_wayland::shared() else { return };
     let last: Mutex<Option<Snapshot>> = Mutex::new(None);
     session.subscribe(move |snapshot| {
@@ -40,61 +34,10 @@ pub fn spawn(tx: async_channel::Sender<EwmhEvent>) {
     });
 }
 
-/// Forward Wayfire's changes to `tx` through its IPC. `false` when the IPC
-/// cannot be watched (the caller then falls back to the Wayland protocols).
-fn spawn_wayfire(tx: async_channel::Sender<EwmhEvent>) -> bool {
-    let mut last: Option<wayfire::State> = None;
-    let watched = wayfire::watch(move |state| {
-        for event in wayfire_events(last.as_ref(), state) {
-            let _ = tx.send_blocking(event);
-        }
-        last = Some(state.clone());
-    });
-    if let Err(e) = &watched {
-        opusdm_ipc::err_log!("opusdm-panel", "Wayfire IPC not usable, window list through Wayland: {e}");
-    }
-    watched.is_ok()
-}
-
-/// The events that bring a panel showing Wayfire state `prev` (nothing yet
-/// when `None`) up to `now`.
-pub fn wayfire_events(prev: Option<&wayfire::State>, now: &wayfire::State) -> Vec<EwmhEvent> {
-    let desktops = |s: &wayfire::State| (s.desktop_count(), s.current_desktop());
-    let clients = |s: &wayfire::State| s.views.iter().map(|v| wayfire_client(s, v)).collect::<Vec<_>>();
-    let mut out = Vec::new();
-    if prev.map(desktops) != Some(desktops(now)) {
-        let (count, current) = desktops(now);
-        out.push(EwmhEvent::Desktops { count, current, names: (1..=count).map(|i| i.to_string()).collect() });
-    }
-    let now_clients = clients(now);
-    if prev.map(clients).as_ref() != Some(&now_clients) {
-        out.push(EwmhEvent::Clients(now_clients));
-    }
-    if prev.map(wayfire::State::active) != Some(now.active()) {
-        out.push(EwmhEvent::ActiveWindow(now.active()));
-    }
-    out
-}
-
-/// One Wayfire window as the tasklist and the pager show it.
-fn wayfire_client(state: &wayfire::State, v: &wayfire::View) -> ClientWin {
-    let r = state.rect_of(v);
-    ClientWin {
-        xid: v.id,
-        title: v.title.clone(),
-        desktop: state.desktop_of(v).map_or(-1, i64::from),
-        minimized: v.minimized,
-        pid: v.pid,
-        icon: None,
-        app_id: (!v.app_id.is_empty()).then(|| v.app_id.clone()),
-        rect: WinRect { x: r.x, y: r.y, w: r.w.max(0) as u32, h: r.h.max(0) as u32 },
-    }
-}
-
 /// Whether the panel runs under opusdm-compositor, decided once for the
 /// whole process: the compositor removes its socket file when it quits,
-/// and a check per call would then send the panel down the labwc /
-/// foreign-toplevel paths in the middle of the shutdown.
+/// and a check per call would then send the panel down the
+/// foreign-toplevel path in the middle of the shutdown.
 static UNDER_NATIVE: OnceLock<bool> = OnceLock::new();
 
 /// Whether the panel runs under opusdm-compositor (see [`UNDER_NATIVE`]).
@@ -243,21 +186,18 @@ fn client(t: &opusdm_wayland::Toplevel) -> ClientWin {
 /// takes the X11 path).
 pub fn switch_desktop(index: u32) -> bool {
     if native_active() { return with_native("switch desktop", move || native::switch_desktop(index)); }
-    if wayfire::under_wayfire() { return with_wayfire("switch desktop", move || wayfire::switch_desktop(index)); }
     with_session(|s| s.activate_workspace(index as usize))
 }
 
 /// Raise and focus window `id`; `false` when not on Wayland.
 pub fn activate_window(id: u32) -> bool {
     if native_active() { return with_native("activate window", move || native::activate(id)); }
-    if wayfire::under_wayfire() { return with_wayfire("activate window", move || wayfire::focus(id)); }
     with_session(|s| s.activate(id))
 }
 
 /// Minimize window `id`; `false` when not on Wayland.
 pub fn iconify_window(id: u32) -> bool {
     if native_active() { return with_native("minimize window", move || native::set_minimized(id, true)); }
-    if wayfire::under_wayfire() { return with_wayfire("minimize window", move || wayfire::set_minimized(id, true)); }
     with_session(|s| s.minimize(id))
 }
 
@@ -265,16 +205,14 @@ pub fn iconify_window(id: u32) -> bool {
 /// Wayland.
 pub fn close_window(id: u32) -> bool {
     if native_active() { return with_native("close window", move || native::close(id)); }
-    if wayfire::under_wayfire() { return with_wayfire("close window", move || wayfire::close(id)); }
     with_session(|s| s.close(id))
 }
 
 /// Move window `id` to desktop `index`; `false` when not on Wayland. Only
-/// opusdm-compositor and Wayfire can do it: no Wayland protocol moves
-/// another client's window.
+/// opusdm-compositor can do it: no Wayland protocol moves another client's
+/// window.
 pub fn move_window_to_desktop(id: u32, index: u32) -> bool {
     if native_active() { return with_native("move window to desktop", move || native::move_to_desktop(id, index)); }
-    if wayfire::under_wayfire() { return with_wayfire("move window to desktop", move || wayfire::move_to_desktop(id, index)); }
     opusdm_ipc::session::is_wayland()
 }
 
@@ -336,51 +274,6 @@ fn with_native(what: &'static str, f: impl FnOnce() -> Result<(), String> + Send
     true
 }
 
-/// A Wayfire request queued for the worker thread.
-type WayfireJob = Box<dyn FnOnce() + Send>;
-
-/// Queue of the worker thread that runs Wayfire requests in click order;
-/// `None` when the thread could not be started.
-static WAYFIRE_JOBS: OnceLock<Option<mpsc::Sender<WayfireJob>>> = OnceLock::new();
-
-/// Start the worker thread behind [`WAYFIRE_JOBS`].
-fn start_wayfire_worker() -> Option<mpsc::Sender<WayfireJob>> {
-    let (tx, rx) = mpsc::channel::<WayfireJob>();
-    let spawned = std::thread::Builder::new().name("opusdm-wayfire-call".into()).spawn(move || {
-        while let Ok(job) = rx.recv() {
-            job();
-        }
-    });
-    match spawned {
-        Ok(_) => Some(tx),
-        Err(e) => {
-            opusdm_ipc::err_log!("opusdm-panel", "cannot start the Wayfire request thread: {e}");
-            None
-        }
-    }
-}
-
-/// Run the Wayfire request `f` on the worker thread, so a slow compositor
-/// never blocks the GTK thread, logging a failure. Runs `f` in place when
-/// the worker is not available. Always `true`.
-fn with_wayfire(what: &'static str, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> bool {
-    let job: WayfireJob = Box::new(move || {
-        if let Err(e) = f() {
-            opusdm_ipc::err_log!("opusdm-panel", "Wayfire: {what} failed: {e}");
-        }
-    });
-    match WAYFIRE_JOBS.get_or_init(start_wayfire_worker) {
-        Some(tx) => {
-            if let Err(mpsc::SendError(job)) = tx.send(job) {
-                opusdm_ipc::err_log!("opusdm-panel", "Wayfire request thread gone, running {what} in place");
-                job();
-            }
-        }
-        None => job(),
-    }
-    true
-}
-
 /// Run `f` on the Wayland session. `false` outside a Wayland session; on
 /// Wayland always `true`, even when the compositor cannot be reached.
 fn with_session(f: impl FnOnce(&opusdm_wayland::Session)) -> bool {
@@ -416,37 +309,6 @@ mod tests {
         assert_eq!(clients[1].app_id, None);
         assert!(clients.iter().all(|c| c.desktop == -1));
         assert!(matches!(out[2], EwmhEvent::ActiveWindow(Some(2))));
-    }
-
-    fn wayfire_state(current: i64) -> wayfire::State {
-        let outputs = serde_json::json!([{ "id": 1, "geometry": { "x": 0, "y": 0, "width": 1000, "height": 500 },
-            "workspace": { "grid_width": 4, "grid_height": 1, "x": current, "y": 0 } }]);
-        let views = serde_json::json!([{ "id": 7, "role": "toplevel", "mapped": true, "title": "w", "app-id": "foot",
-            "pid": 99, "activated": true, "output-id": 1, "geometry": { "x": 10, "y": 20, "width": 300, "height": 200 } }]);
-        wayfire::State::from_json(&views, &outputs)
-    }
-
-    #[test]
-    fn wayfire_windows_carry_rect_desktop_and_pid() {
-        let out = wayfire_events(None, &wayfire_state(2));
-        let EwmhEvent::Desktops { count, current, names } = &out[0] else { panic!("desktops first") };
-        assert_eq!((*count, *current), (4, 2));
-        assert_eq!(names, &["1", "2", "3", "4"]);
-        let EwmhEvent::Clients(clients) = &out[1] else { panic!("then clients") };
-        assert_eq!((clients[0].desktop, clients[0].pid), (2, Some(99)));
-        assert_eq!(clients[0].rect, WinRect { x: 10, y: 20, w: 300, h: 200 });
-        assert!(matches!(out[2], EwmhEvent::ActiveWindow(Some(7))));
-    }
-
-    #[test]
-    fn a_wayfire_desktop_switch_moves_the_window_off_screen() {
-        // Wayfire shifts the geometry when the shown workspace changes: the
-        // window stays on desktop 2 at the same place.
-        let before = wayfire_state(2);
-        let mut after = wayfire_state(3);
-        after.views[0].geometry.x -= 1000;
-        let out = wayfire_events(Some(&before), &after);
-        assert!(matches!(out.as_slice(), [EwmhEvent::Desktops { current: 3, .. }]));
     }
 
     fn native_state(current: u32, active: Option<u32>) -> native::NativeState {
