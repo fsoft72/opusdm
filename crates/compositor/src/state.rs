@@ -78,6 +78,45 @@ const SESSION_PAUSED: &str = "the session was paused";
 /// Makes a virtual output named `name` of `size` (headless `debug/outputs`).
 pub type VirtualOutput = fn(&str, (i32, i32)) -> Output;
 
+/// A reason to hold the screen captures (`State::set_capture_hold`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureHold {
+    /// The seat session is paused (a VT switched away on DRM,
+    /// `debug/session` on headless).
+    Session,
+}
+
+/// The reasons that hold the screen captures now; plain flags owned by
+/// `State` for the whole run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureHolds {
+    /// `CaptureHold::Session` is on.
+    session: bool,
+}
+
+impl CaptureHolds {
+    /// True when at least one reason holds the captures.
+    pub fn any(&self) -> bool {
+        self.session
+    }
+
+    /// Turns `reason` on or off; true when that changed something.
+    pub fn set(&mut self, reason: CaptureHold, on: bool) -> bool {
+        let flag = match reason {
+            CaptureHold::Session => &mut self.session,
+        };
+        let changed = *flag != on;
+        *flag = on;
+        changed
+    }
+
+    /// The reasons on, for the log lines (`"none"` when none is).
+    pub fn names(&self) -> String {
+        let names: Vec<&str> = [(self.session, "session paused")].iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+        if names.is_empty() { "none".to_string() } else { names.join(", ") }
+    }
+}
+
 /// What switches the virtual terminal: the seat session of the DRM backend
 /// (libseat). The nested and headless backends have none.
 pub trait VtSwitch {
@@ -317,11 +356,11 @@ pub struct State {
     /// away on DRM, `debug/session` on headless): the DRM backend drops the
     /// input that still comes while it is false.
     pub session_active: bool,
-    /// True while the screen captures are held (`set_captures_paused`): the
-    /// DRM session is paused (or `debug/session` on headless). The pending
-    /// captures of every capture protocol stay queued and are answered on
-    /// the first frame after the resume, never failed for the pause.
-    captures_paused: bool,
+    /// Why the screen captures are held now (`set_capture_hold`): the DRM
+    /// session is paused (or `debug/session` on headless). While any reason
+    /// holds them, the pending captures of every capture protocol stay queued and are answered on the first
+    /// frame after the last reason goes, never failed for the hold.
+    capture_holds: CaptureHolds,
     /// The seat session that switches the virtual terminal (Ctrl+Alt+Fn):
     /// the DRM backend sets it to a clone of its libseat session for the
     /// whole run; `None` on the nested and headless backends (a VT key is
@@ -455,7 +494,7 @@ impl State {
             swallowed_buttons: HashSet::new(),
             held_buttons: HashSet::new(),
             session_active: true,
-            captures_paused: false,
+            capture_holds: CaptureHolds::default(),
             vt: None,
             show_desktop: None,
             mru: Vec::new(),
@@ -557,31 +596,42 @@ impl State {
         opusdm_ipc::debug_log!(LOG_TAG, "session resumed: counted as idle activity");
     }
 
-    /// True while the screen captures are held (`set_captures_paused`).
+    /// True while the screen captures are held, for any reason
+    /// (`set_capture_hold`).
     pub fn captures_paused(&self) -> bool {
-        self.captures_paused
+        self.capture_holds.any()
     }
 
-    /// Holds (`true`) or releases (`false`) the screen captures of every
-    /// capture protocol: while paused, `take_pending_captures` hands nothing
-    /// to the backend and the queue keeps the frames (a frame or client
-    /// that goes meanwhile still leaves it); after the release the backend
-    /// answers them on its next frame, with a fresh render. Set by the DRM
-    /// backend on a session pause / resume and by `debug/session` on
-    /// headless; independent of the `debug/screencopy` hold. One debug line
-    /// per change, with the number of captures held (screencopy copies and
-    /// ext-image-copy-capture frames).
+    /// Holds (`true`) or releases (`false`) the screen captures for the
+    /// session pause: set by the DRM backend on a session pause / resume and
+    /// by `debug/session` on headless (`set_capture_hold` with
+    /// `CaptureHold::Session`).
     pub fn set_captures_paused(&mut self, paused: bool) {
+        self.set_capture_hold(CaptureHold::Session, paused);
+    }
+
+    /// Adds (`on`) or removes the reason `reason` for holding the screen
+    /// captures of every capture protocol: while any reason holds them,
+    /// `take_pending_captures` hands nothing to the backend and the queue
+    /// keeps the frames (a frame or client that goes meanwhile still leaves
+    /// it); once the last reason goes the backend answers them on its next
+    /// frame, with a fresh render. Independent of the `debug/screencopy`
+    /// hold. One debug line per change, with the number of captures held
+    /// (screencopy copies and ext-image-copy-capture frames): "captures
+    /// paused" / "captures resumed" when the hold as a whole starts or ends,
+    /// a line naming the reasons when only the set of reasons changes.
+    pub fn set_capture_hold(&mut self, reason: CaptureHold, on: bool) {
         let held = self.screencopy.pending_count() + self.image_capture.pending_count();
-        if self.captures_paused == paused {
-            opusdm_ipc::debug_log!(LOG_TAG, "captures paused {paused}: no change ({held} held)");
+        let before = self.capture_holds.any();
+        if !self.capture_holds.set(reason, on) {
+            opusdm_ipc::debug_log!(LOG_TAG, "captures paused {on} ({reason:?}): no change ({held} held)");
             return;
         }
-        self.captures_paused = paused;
-        if paused {
-            opusdm_ipc::debug_log!(LOG_TAG, "captures paused: {held} held until the resume");
-        } else {
-            opusdm_ipc::debug_log!(LOG_TAG, "captures resumed: {held} held answered on the next frame");
+        let reasons = self.capture_holds.names();
+        match (before, self.capture_holds.any()) {
+            (false, true) => opusdm_ipc::debug_log!(LOG_TAG, "captures paused: {held} held until the resume ({reasons})"),
+            (true, false) => opusdm_ipc::debug_log!(LOG_TAG, "captures resumed: {held} held answered on the next frame"),
+            _ => opusdm_ipc::debug_log!(LOG_TAG, "captures still held ({reasons}): {reason:?} {}", if on { "added" } else { "removed" }),
         }
     }
 
@@ -972,3 +1022,21 @@ impl OutputHandler for State {
 }
 
 delegate_output!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_captures_are_held_while_any_reason_holds_them() {
+        let mut holds = CaptureHolds::default();
+        assert!(!holds.any());
+        assert!(holds.set(CaptureHold::Session, true));
+        assert!(!holds.set(CaptureHold::Session, true), "no change");
+        assert!(holds.any());
+        assert_eq!(holds.names(), "session paused");
+        assert!(holds.set(CaptureHold::Session, false));
+        assert!(!holds.any());
+        assert_eq!(holds.names(), "none");
+    }
+}
