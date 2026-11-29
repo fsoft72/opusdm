@@ -65,19 +65,20 @@ pub trait Backend {
     fn refresh(&self);
 }
 
-/// Why the session cannot be configured, or `None`. On Wayland the
-/// settings belong to the compositor, and OpusDM can write them for labwc
-/// and Wayfire only (`known_compositor`).
-pub fn session_problem_from(window_system: opusdm_ipc::session::WindowSystem, known_compositor: bool) -> Option<String> {
+/// Why the session cannot be configured, or `None`. On a Wayland session
+/// other than the OpusDM native one the settings belong to the compositor,
+/// and OpusDM cannot write them.
+pub fn session_problem_from(window_system: opusdm_ipc::session::WindowSystem) -> Option<String> {
     use opusdm_ipc::session::WindowSystem;
     match window_system {
         WindowSystem::None => Some("No display: run opusdm-input-config inside the OpusDM session.".to_string()),
-        WindowSystem::Wayland if !known_compositor => {
-            Some("On Wayland the input settings belong to the compositor: OpusDM can set them under labwc and Wayfire only.".to_string())
-        }
-        _ => None,
+        WindowSystem::Wayland => Some(UNSUPPORTED_SESSION.to_string()),
+        WindowSystem::X11 => None,
     }
 }
+
+/// What a Wayland session other than the native one is told.
+const UNSUPPORTED_SESSION: &str = "OpusDM input settings need the X11 session or the OpusDM native session";
 
 /// `session_problem_from` for the current environment. Under
 /// opusdm-compositor there is no problem: the compositor takes the settings
@@ -85,18 +86,14 @@ pub fn session_problem_from(window_system: opusdm_ipc::session::WindowSystem, kn
 #[cfg(feature = "native")]
 pub fn session_problem() -> Option<String> {
     if opusdm_wayland::native::under_native() { return None; }
-    let known_compositor = opusdm_wayland::labwc::under_labwc() || opusdm_wayland::wayfire::under_wayfire();
-    session_problem_from(opusdm_ipc::session::current(), known_compositor)
+    session_problem_from(opusdm_ipc::session::current())
 }
 
 /// The real backend of this session: the native compositor's IPC under
-/// opusdm-compositor, Wayfire's or labwc's configuration on other Wayland
-/// compositors, the X tools otherwise.
+/// opusdm-compositor, the X tools otherwise.
 #[cfg(feature = "native")]
 pub enum SessionBackend {
     X(XBackend),
-    Labwc(crate::labwc::LabwcBackend),
-    Wayfire(crate::wayfire::WayfireBackend),
     Native(NativeBackend),
 }
 
@@ -108,34 +105,22 @@ enum Kind {
     Native,
     /// The X tools.
     X,
-    /// Wayfire's configuration.
-    Wayfire,
-    /// labwc's configuration.
-    Labwc,
 }
 
-/// The backend kind for a session: the native compositor first, then the
-/// X tools outside Wayland, then Wayfire, then labwc (as before the native
-/// compositor existed).
+/// The backend kind for a session: the native compositor first, the X
+/// tools otherwise.
 #[cfg(feature = "native")]
-fn _kind(native: bool, wayland: bool, wayfire: bool) -> Kind {
+fn _kind(native: bool) -> Kind {
     if native { return Kind::Native; }
-    if !wayland { return Kind::X; }
-    if wayfire { Kind::Wayfire } else { Kind::Labwc }
+    Kind::X
 }
 
 /// The backend for this session (see [`session_problem`] first).
 #[cfg(feature = "native")]
 pub fn for_session() -> SessionBackend {
-    let native = opusdm_wayland::native::under_native();
-    let wayland = opusdm_ipc::session::is_wayland();
-    // Only asked on Wayland without the native compositor, as before.
-    let wayfire = !native && wayland && opusdm_wayland::wayfire::under_wayfire();
-    match _kind(native, wayland, wayfire) {
+    match _kind(opusdm_wayland::native::under_native()) {
         Kind::Native => SessionBackend::Native(NativeBackend::new()),
         Kind::X => SessionBackend::X(XBackend::new()),
-        Kind::Wayfire => SessionBackend::Wayfire(crate::wayfire::WayfireBackend::new()),
-        Kind::Labwc => SessionBackend::Labwc(crate::labwc::LabwcBackend::new()),
     }
 }
 
@@ -145,8 +130,6 @@ impl Backend for SessionBackend {
     fn status(&self) -> Status {
         match self {
             SessionBackend::X(b) => b.status(),
-            SessionBackend::Labwc(b) => b.status(),
-            SessionBackend::Wayfire(b) => b.status(),
             SessionBackend::Native(b) => b.status(),
         }
     }
@@ -155,8 +138,6 @@ impl Backend for SessionBackend {
     fn read_current(&self) -> InputSettings {
         match self {
             SessionBackend::X(b) => b.read_current(),
-            SessionBackend::Labwc(b) => b.read_current(),
-            SessionBackend::Wayfire(b) => b.read_current(),
             SessionBackend::Native(b) => b.read_current(),
         }
     }
@@ -165,8 +146,6 @@ impl Backend for SessionBackend {
     fn apply(&self, change: &Change) -> Result<(), InputError> {
         match self {
             SessionBackend::X(b) => b.apply(change),
-            SessionBackend::Labwc(b) => b.apply(change),
-            SessionBackend::Wayfire(b) => b.apply(change),
             SessionBackend::Native(b) => b.apply(change),
         }
     }
@@ -175,8 +154,6 @@ impl Backend for SessionBackend {
     fn signature(&self) -> String {
         match self {
             SessionBackend::X(b) => b.signature(),
-            SessionBackend::Labwc(b) => b.signature(),
-            SessionBackend::Wayfire(b) => b.signature(),
             SessionBackend::Native(b) => b.signature(),
         }
     }
@@ -185,8 +162,6 @@ impl Backend for SessionBackend {
     fn refresh(&self) {
         match self {
             SessionBackend::X(b) => b.refresh(),
-            SessionBackend::Labwc(b) => b.refresh(),
-            SessionBackend::Wayfire(b) => b.refresh(),
             SessionBackend::Native(b) => b.refresh(),
         }
     }
@@ -493,21 +468,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_display_or_an_unknown_wayland_compositor_is_a_problem() {
+    fn a_wayland_session_outside_the_native_compositor_is_a_problem() {
         use opusdm_ipc::session::WindowSystem;
-        assert!(session_problem_from(WindowSystem::None, false).is_some());
-        assert!(session_problem_from(WindowSystem::Wayland, false).is_some());
-        assert_eq!(session_problem_from(WindowSystem::Wayland, true), None);
-        assert_eq!(session_problem_from(WindowSystem::X11, false), None);
+        let wayland = session_problem_from(WindowSystem::Wayland);
+        assert!(wayland.as_deref().is_some_and(|p| p.contains("native session")), "{wayland:?}");
+        assert_eq!(session_problem_from(WindowSystem::X11), None);
+        assert!(session_problem_from(WindowSystem::None).is_some());
     }
 
     #[cfg(feature = "native")]
     #[test]
     fn the_native_backend_is_chosen_only_under_the_native_compositor() {
-        assert_eq!(_kind(true, true, false), Kind::Native);
-        assert_eq!(_kind(false, false, false), Kind::X);
-        assert_eq!(_kind(false, true, false), Kind::Labwc);
-        assert_eq!(_kind(false, true, true), Kind::Wayfire);
+        assert_eq!(_kind(true), Kind::Native);
+        assert_eq!(_kind(false), Kind::X);
     }
 
     /// What a test compositor got: the settings and whether the keyboard
