@@ -29,7 +29,10 @@
 //! check of every session on each servicing.
 //!
 //! A frame (one per session at a time, else the `duplicate_frame` protocol
-//! error) is answered only when its source has new content since the
+//! error; a frame answered `ready` or `failed` no longer counts, alive or
+//! not, as in wlroots: xdg-desktop-portal-wlr creates the next frame before
+//! it destroys the answered one when its PipeWire stream renegotiates) is
+//! answered only when its source has new content since the
 //! previous successful frame of its session (the first one always): the
 //! "content changed" test compares a hash of the inputs of the scene of
 //! the output (`_output_signature`) with the hash of the previous ready.
@@ -235,6 +238,9 @@ struct FrameInner {
     buffer: Option<WlBuffer>,
     /// True once `capture` came.
     captured: bool,
+    /// True once `ready` or `failed` was sent: the frame no longer holds
+    /// its session's slot (`duplicate_frame` check).
+    answered: bool,
 }
 
 /// One live session (see the module comment for its lifetime).
@@ -248,7 +254,8 @@ struct SessionEntry {
     paint_cursors: bool,
     /// The buffer size last announced.
     size: (i32, i32),
-    /// Its frame, while it is alive (`duplicate_frame` check).
+    /// Its last frame (`duplicate_frame` check: it holds the slot while it
+    /// is alive and not yet answered, see `_holds_slot`).
     frame: Option<ExtImageCopyCaptureFrameV1>,
     /// Content hash of its last ready frame (`None` before the first one).
     last: Option<u64>,
@@ -341,7 +348,7 @@ impl ImageCapture {
             std::mem::take(&mut self.pending).into_iter().partition(|c| _session_of(&c.frame).as_ref() == Some(&session));
         self.pending = kept;
         for c in &failed {
-            c.frame.failed(FailureReason::Stopped);
+            _fail(&c.frame, FailureReason::Stopped);
         }
         opusdm_ipc::err_log!(LOG_TAG, "image copy: session {} stopped: {why} ({} waiting frame(s) failed)", session.id(), failed.len());
     }
@@ -350,6 +357,30 @@ impl ImageCapture {
 /// The session of `frame` (from its user data).
 fn _session_of(frame: &ExtImageCopyCaptureFrameV1) -> Option<ExtImageCopyCaptureSessionV1> {
     frame.data::<FrameData>().map(|d| d.session.clone())
+}
+
+/// Marks `frame` answered (`ready` or `failed` is being sent): from now on
+/// it no longer holds its session's slot, a new `create_frame` is accepted
+/// (as wlroots, which frees `session->frame` on ready and fail).
+fn _mark_answered(frame: &ExtImageCopyCaptureFrameV1) {
+    let Some(data) = frame.data::<FrameData>() else {
+        opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} has no frame data, cannot mark it answered", frame.id());
+        return;
+    };
+    data.inner.lock().unwrap_or_else(PoisonError::into_inner).answered = true;
+}
+
+/// Sends `failed(reason)` on `frame` and marks it answered.
+fn _fail(frame: &ExtImageCopyCaptureFrameV1, reason: FailureReason) {
+    _mark_answered(frame);
+    frame.failed(reason);
+}
+
+/// True when `frame` holds its session's slot: alive and not yet answered
+/// (a `create_frame` now is the `duplicate_frame` protocol error).
+fn _holds_slot(frame: &ExtImageCopyCaptureFrameV1) -> bool {
+    if !frame.is_alive() { return false; }
+    frame.data::<FrameData>().is_some_and(|d| !d.inner.lock().unwrap_or_else(PoisonError::into_inner).answered)
 }
 
 impl State {
@@ -398,7 +429,7 @@ impl State {
             // Not expected (`_ready_index` just found it): answered once, never requeued.
             let Some(entry) = self.image_capture.sessions.get_mut(index) else {
                 opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} failed: its session (index {index}) vanished from the table", c.frame.id());
-                c.frame.failed(FailureReason::Stopped);
+                _fail(&c.frame, FailureReason::Stopped);
                 continue;
             };
             if idle && !entry.keepalive_due() {
@@ -429,19 +460,19 @@ impl State {
             Ok(p) => p,
             Err(e) => {
                 opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} failed: {e}", c.frame.id());
-                c.frame.failed(FailureReason::Unknown);
+                _fail(&c.frame, FailureReason::Unknown);
                 return;
             }
         };
         let index = _session_of(&c.frame).and_then(|s| self.image_capture._index(&s));
         let Some((index, (w, h))) = index.and_then(|i| self.image_capture.sessions.get(i).filter(|e| e.source.is_some()).map(|e| (i, e.size))) else {
             opusdm_ipc::debug_log!(LOG_TAG, "image copy: frame {} failed: its session stopped or was destroyed meanwhile", c.frame.id());
-            c.frame.failed(FailureReason::Stopped);
+            _fail(&c.frame, FailureReason::Stopped);
             return;
         };
         if let Err(e) = _write_buffer(&c.buffer, (w, h), &pixels) {
             opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} failed: {e}", c.frame.id());
-            c.frame.failed(FailureReason::BufferConstraints);
+            _fail(&c.frame, FailureReason::BufferConstraints);
             return;
         }
         c.frame.transform(wl_output::Transform::Normal);
@@ -449,6 +480,7 @@ impl State {
         let now = Duration::from(Clock::<Monotonic>::new().now());
         let secs = now.as_secs();
         c.frame.presentation_time((secs >> 32) as u32, (secs & 0xffff_ffff) as u32, now.subsec_nanos());
+        _mark_answered(&c.frame);
         c.frame.ready();
         let mut keepalive = false;
         if let Some(entry) = self.image_capture.sessions.get_mut(index) {
@@ -572,12 +604,12 @@ impl State {
         let index = _session_of(&c.frame).and_then(|s| self.image_capture._index(&s));
         let Some(entry) = index.and_then(|i| self.image_capture.sessions.get(i)).filter(|e| e.source.is_some()) else {
             opusdm_ipc::debug_log!(LOG_TAG, "image copy: frame {} failed: its session is stopped or destroyed", c.frame.id());
-            c.frame.failed(FailureReason::Stopped);
+            _fail(&c.frame, FailureReason::Stopped);
             return None;
         };
         if let Err(e) = _check_buffer(&c.buffer, entry.size) {
             opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} failed: {e}", c.frame.id());
-            c.frame.failed(FailureReason::BufferConstraints);
+            _fail(&c.frame, FailureReason::BufferConstraints);
             return None;
         }
         index.map(|i| (i, entry.last))
@@ -851,12 +883,12 @@ fn _capture(state: &mut State, frame: &ExtImageCopyCaptureFrameV1, data: &FrameD
     let entry = state.image_capture._index(&data.session).and_then(|i| state.image_capture.sessions.get(i));
     let Some((source, size, paint_cursors)) = entry.and_then(|e| e.source.clone().map(|s| (s, e.size, e.paint_cursors))) else {
         opusdm_ipc::debug_log!(LOG_TAG, "image copy: frame {} failed: its session is stopped or destroyed", frame.id());
-        frame.failed(FailureReason::Stopped);
+        _fail(frame, FailureReason::Stopped);
         return;
     };
     if let Err(e) = _check_buffer(&buffer, size) {
         opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} failed: {e}", frame.id());
-        frame.failed(FailureReason::BufferConstraints);
+        _fail(frame, FailureReason::BufferConstraints);
         return;
     }
     state.image_capture.pending.push(PendingImageCapture { frame: frame.clone(), buffer, source, paint_cursors });
@@ -1059,8 +1091,9 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for State {
 }
 
 impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
-    /// `create_frame`: a second live frame is the `duplicate_frame`
-    /// protocol error.
+    /// `create_frame`: a second frame while the previous one is alive and
+    /// not yet answered (no `ready` / `failed` sent) is the `duplicate_frame`
+    /// protocol error; an answered frame frees the session, kept alive or not.
     fn request(
         state: &mut State,
         _client: &Client,
@@ -1078,10 +1111,13 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
                     opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} of an unknown session {}", frame.id(), resource.id());
                     return;
                 };
-                if entry.frame.as_ref().is_some_and(Resource::is_alive) {
+                if entry.frame.as_ref().is_some_and(_holds_slot) {
                     opusdm_ipc::err_log!(LOG_TAG, "image copy: second frame on session {}, protocol error", resource.id());
-                    resource.post_error(ext_image_copy_capture_session_v1::Error::DuplicateFrame, "create_frame before the previous frame was destroyed");
+                    resource.post_error(ext_image_copy_capture_session_v1::Error::DuplicateFrame, "create_frame before the previous frame was answered or destroyed");
                     return;
+                }
+                if let Some(old) = entry.frame.as_ref().filter(|f| f.is_alive()) {
+                    opusdm_ipc::debug_log!(LOG_TAG, "image copy: frame {} on session {} while the answered frame {} is still alive", frame.id(), resource.id(), old.id());
                 }
                 entry.frame = Some(frame);
             }
@@ -1133,7 +1169,9 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for State {
     }
 
     /// The frame is gone (destroyed, or its client died): it leaves the
-    /// queue and its session may create a new one.
+    /// queue and its session may create a new one. An answered frame
+    /// destroyed after its session made a newer one touches neither: it is
+    /// not in the queue and no longer the session's frame.
     fn destroyed(state: &mut State, _client: ClientId, resource: &ExtImageCopyCaptureFrameV1, data: &FrameData) {
         let before = state.image_capture.pending.len();
         state.image_capture.pending.retain(|c| &c.frame != resource);

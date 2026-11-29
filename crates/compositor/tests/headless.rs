@@ -5926,6 +5926,107 @@ fn a_second_frame_of_one_session_is_a_protocol_error() {
     assert!(failed.is_err(), "duplicate_frame must end the client");
 }
 
+/// Task 7c: frame A of `cast` answered `ready` and kept alive; frame B of
+/// the same session is accepted (no `duplicate_frame`, as wlroots: an
+/// answered frame frees the session) and answered `ready`; A destroyed
+/// while B waits does not disturb B; then frame C after B is destroyed.
+fn assert_answered_frame_frees_the_session(comp: &Compositor, c: &mut image_capture_client::CaptureClient, cast: &image_capture_client::Session, size: (i32, i32)) {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut a = c.frame(cast);
+    c.send_capture(&mut a, size, Format::Xrgb8888);
+    assert!(c.wait_answer(&a, ANSWER_TIMEOUT), "frame A got no answer");
+    assert!(c.frame_events(&a).ready, "frame A: {:?}", c.frame_events(&a));
+    let mut b = c.frame(cast);
+    c.send_capture(&mut b, size, Format::Xrgb8888);
+    c.roundtrip(); // no duplicate_frame: the client is still connected
+    // Nothing new on the source: B waits for the keepalive; A goes meanwhile.
+    c.destroy_frame(a);
+    c.roundtrip();
+    assert!(c.wait_answer(&b, KEEPALIVE_ANSWER), "frame B got no answer after A was destroyed");
+    assert!(c.frame_events(&b).ready, "frame B: {:?}", c.frame_events(&b));
+    c.destroy_frame(b);
+    let (events, _) = c.capture(cast, size);
+    assert!(events.ready, "frame C: {events:?}");
+    c.roundtrip();
+    assert!(comp.log_lines("protocol error").is_empty(), "no protocol error expected: {:?}", comp.log_lines("protocol error"));
+}
+
+#[test]
+fn a_ready_frame_kept_alive_does_not_block_the_next_output_frame() {
+    let mut comp = Compositor::start_debug();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    assert_answered_frame_frees_the_session(&comp, &mut c, &cast, (1920, 1080));
+    assert!(comp.is_running());
+}
+
+#[test]
+fn a_ready_frame_kept_alive_does_not_block_the_next_toplevel_frame() {
+    let mut comp = Compositor::start_debug();
+    let mut w = TestClient::new(&comp);
+    let _win = map_titled(&mut w, "shared");
+    w.roundtrip();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.toplevel_session(&foreign_id_titled(&comp, "shared"));
+    assert_answered_frame_frees_the_session(&comp, &mut c, &cast, (400, 300));
+    assert!(comp.is_running());
+}
+
+#[test]
+fn a_failed_frame_kept_alive_does_not_block_the_next_frame() {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut comp = Compositor::start_debug();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let mut a = c.frame(&cast);
+    c.send_capture(&mut a, (100, 100), Format::Xrgb8888);
+    assert!(c.wait_answer(&a, ANSWER_TIMEOUT), "frame A got no answer");
+    assert_eq!(c.frame_events(&a).failed, Some(FAILED_BUFFER_CONSTRAINTS), "frame A: {:?}", c.frame_events(&a));
+    let mut b = c.frame(&cast);
+    c.send_capture(&mut b, (1920, 1080), Format::Xrgb8888);
+    assert!(c.wait_answer(&b, ANSWER_TIMEOUT), "frame B got no answer");
+    assert!(c.frame_events(&b).ready, "frame B: {:?}", c.frame_events(&b));
+    c.destroy_frame(a);
+    c.destroy_frame(b);
+    c.roundtrip();
+    assert!(comp.log_lines("protocol error").is_empty(), "no protocol error expected: {:?}", comp.log_lines("protocol error"));
+    assert!(comp.is_running());
+}
+
+#[test]
+fn a_new_frame_while_the_previous_one_waits_for_its_answer_is_a_protocol_error() {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut comp = Compositor::start_debug();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    session(&comp, false);
+    let mut a = c.frame(&cast);
+    c.send_capture(&mut a, (1920, 1080), Format::Xrgb8888);
+    assert!(!c.wait_answer(&a, NO_ANSWER_WINDOW), "answered while paused: {:?}", c.frame_events(&a));
+    let _b = c.frame(&cast);
+    assert!(c.ended_by_protocol_error(), "duplicate_frame must end the client");
+    assert!(comp.wait_log("second frame on session", ANSWER_TIMEOUT));
+    session(&comp, true);
+    assert!(comp.is_running());
+}
+
+#[test]
+fn a_capture_again_on_an_answered_frame_is_still_a_protocol_error() {
+    let mut comp = Compositor::start_debug();
+    let mut c = image_capture_client::CaptureClient::new(&comp.socket);
+    let cast = c.session("HEADLESS-1", false);
+    let mut a = c.frame(&cast);
+    c.send_capture(&mut a, (1920, 1080), wayland_client::protocol::wl_shm::Format::Xrgb8888);
+    assert!(c.wait_answer(&a, ANSWER_TIMEOUT));
+    assert!(c.frame_events(&a).ready);
+    let _b = c.frame(&cast);
+    c.roundtrip(); // B accepted
+    a.frame.capture();
+    assert!(c.ended_by_protocol_error(), "already_captured must end the client");
+    assert!(comp.wait_log("second capture on frame", ANSWER_TIMEOUT));
+    assert!(comp.is_running());
+}
+
 
 #[test]
 fn capture_without_a_buffer_is_a_protocol_error() {
