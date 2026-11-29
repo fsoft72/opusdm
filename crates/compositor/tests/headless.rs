@@ -5656,6 +5656,52 @@ const NO_ANSWER_WINDOW: Duration = Duration::from_millis(500);
 /// How long a capture that must be answered may take.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// What marks the debug `ready` lines of `frame` in the compositor log
+/// (`frame <interface>@<id>[`) and how many there are now. Taken before
+/// the frame can be answered (frame ids are reused once destroyed).
+fn ready_mark(comp: &Compositor, frame: &image_capture_client::Frame) -> (String, usize) {
+    let marker = format!("frame {}[", wayland_client::Proxy::id(&frame.frame));
+    let count = _ready_lines(comp, &marker).len();
+    (marker, count)
+}
+
+/// The debug `ready` lines of the frame `marker` so far.
+fn _ready_lines(comp: &Compositor, marker: &str) -> Vec<String> {
+    comp.log_lines(marker).into_iter().filter(|l| l.contains(" ready (")).collect()
+}
+
+/// Waits for `frame` to be `ready` and checks, from the compositor's debug
+/// log (a `start_debug`-like compositor), that new content answered it and
+/// not the 1 s keepalive (Task 7b): a broken content gate would otherwise
+/// still pass through the keepalive.
+fn assert_content_ready(comp: &Compositor, c: &mut image_capture_client::CaptureClient, frame: &image_capture_client::Frame, mark: &(String, usize), why: &str) {
+    assert!(c.wait_answer(frame, ANSWER_TIMEOUT), "{why}: no answer");
+    assert!(c.frame_events(frame).ready, "{why}: {:?}", c.frame_events(frame));
+    let (marker, before) = mark;
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    let mut lines = _ready_lines(comp, marker);
+    while lines.len() <= *before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        lines = _ready_lines(comp, marker);
+    }
+    let line = lines.get(*before).unwrap_or_else(|| panic!("{why}: no debug ready line for {marker} (is the compositor started with debug?)"));
+    assert!(!line.contains("keepalive"), "{why}: answered by the keepalive, not by new content: {line}");
+}
+
+/// A whole frame of `cast` into a buffer of `size`, which must be answered
+/// by new content (`assert_content_ready`), not by the keepalive; the
+/// bytes on `ready`. The frame is destroyed.
+fn capture_content(comp: &Compositor, c: &mut image_capture_client::CaptureClient, cast: &image_capture_client::Session, size: (i32, i32), why: &str) -> Option<Vec<u8>> {
+    use wayland_client::protocol::wl_shm::Format;
+    let mut frame = c.frame(cast);
+    let mark = ready_mark(comp, &frame);
+    c.send_capture(&mut frame, size, Format::Xrgb8888);
+    assert_content_ready(comp, c, &frame, &mark, why);
+    let bytes = frame.buffer.as_ref().map(|b| b.bytes());
+    c.destroy_frame(frame);
+    bytes
+}
+
 #[test]
 fn an_image_copy_session_announces_the_output_size_and_the_shm_formats() {
     let comp = Compositor::start();
@@ -5706,19 +5752,19 @@ fn an_argb_buffer_is_accepted_too() {
 #[test]
 fn a_second_image_copy_frame_waits_for_new_content_on_the_output() {
     use wayland_client::protocol::wl_shm::Format;
-    let comp = Compositor::start();
+    let comp = Compositor::start_debug();
     let mut c = image_capture_client::CaptureClient::new(&comp.socket);
     let mut w = TestClient::new(&comp);
     let _first = w.map_toplevel((400, 300));
     let cast = c.session("HEADLESS-1", false);
     assert!(c.capture(&cast, (1920, 1080)).0.ready, "the first frame is always answered");
     let mut frame = c.frame(&cast);
+    let mark = ready_mark(&comp, &frame);
     c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
     assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered with nothing new: {:?}", c.frame_events(&frame));
     let _second = w.map_toplevel((300, 200)); // a client commits a new buffer on the output
-    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "no answer after new content");
+    assert_content_ready(&comp, &mut c, &frame, &mark, "a new window on the output");
     let events = c.frame_events(&frame);
-    assert!(events.ready, "{events:?}");
     assert_eq!(events.damage, vec![(0, 0, 1920, 1080)], "{events:?}");
 }
 
@@ -5743,12 +5789,13 @@ fn new_content_on_another_output_does_not_answer_a_waiting_frame() {
 #[test]
 fn the_pointer_wakes_only_a_session_that_paints_cursors() {
     use wayland_client::protocol::wl_shm::Format;
-    let comp = Compositor::start();
+    let comp = Compositor::start_debug();
     let mut c = image_capture_client::CaptureClient::new(&comp.socket);
     let plain = c.session("HEADLESS-1", false);
     let cursors = c.session("HEADLESS-1", true);
     assert!(c.capture(&cursors, (1920, 1080)).0.ready);
     let mut cursor_frame = c.frame(&cursors);
+    let cursor_mark = ready_mark(&comp, &cursor_frame);
     c.send_capture(&mut cursor_frame, (1920, 1080), Format::Xrgb8888);
     assert!(!c.wait_answer(&cursor_frame, NO_ANSWER_WINDOW), "answered with nothing new");
     // The plain session's last ready comes only now, so its 1 s keepalive
@@ -5757,8 +5804,7 @@ fn the_pointer_wakes_only_a_session_that_paints_cursors() {
     let mut plain_frame = c.frame(&plain);
     c.send_capture(&mut plain_frame, (1920, 1080), Format::Xrgb8888);
     pointer_to(&comp, 700, 500);
-    assert!(c.wait_answer(&cursor_frame, ANSWER_TIMEOUT), "the pointer moved: the paint_cursors frame is answered");
-    assert!(c.frame_events(&cursor_frame).ready);
+    assert_content_ready(&comp, &mut c, &cursor_frame, &cursor_mark, "the pointer moved: the paint_cursors frame is answered");
     assert!(!c.wait_answer(&plain_frame, NO_ANSWER_WINDOW), "the pointer is not in a frame without paint_cursors");
 }
 
@@ -5958,15 +6004,14 @@ fn an_output_size_change_announces_the_new_constraints_and_fails_an_old_buffer()
     assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
     assert_eq!(c.frame_events(&frame).failed, Some(FAILED_BUFFER_CONSTRAINTS), "the old size no longer fits");
     c.destroy_frame(frame);
-    let (events, bytes) = c.capture(&cast, (1024, 1280));
-    assert!(events.ready, "{events:?}");
+    let bytes = capture_content(&comp, &mut c, &cast, (1024, 1280), "the turned output is new content");
     assert_eq!(bytes.map(|b| b.len()), Some(1024 * 1280 * 4));
 }
 
 #[test]
 fn hovering_a_title_bar_button_answers_a_waiting_frame_without_a_commit() {
     use wayland_client::protocol::wl_shm::Format;
-    let comp = Compositor::start();
+    let comp = Compositor::start_debug();
     let mut w = TestClient::new(&comp);
     let _win = decorated_focused(&mut w);
     pointer_to(&comp, TITLE_AT.0, TITLE_AT.1);
@@ -5974,30 +6019,30 @@ fn hovering_a_title_bar_button_answers_a_waiting_frame_without_a_commit() {
     let cast = c.session("HEADLESS-1", false);
     assert!(c.capture(&cast, (1920, 1080)).0.ready);
     let mut frame = c.frame(&cast);
+    let mark = ready_mark(&comp, &frame);
     c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
     pointer_to(&comp, TITLE_AT.0 + 20, TITLE_AT.1);
     assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "a move on the title changes nothing drawn");
     pointer_to(&comp, CLOSE_AT.0, CLOSE_AT.1);
-    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "the close button is drawn hovered");
-    assert!(c.frame_events(&frame).ready);
+    assert_content_ready(&comp, &mut c, &frame, &mark, "the close button is drawn hovered");
 }
 
 #[test]
 fn a_reloaded_title_layout_answers_a_waiting_frame() {
     use wayland_client::protocol::wl_shm::Format;
-    let comp = Compositor::start();
+    let comp = Compositor::start_debug();
     let mut w = TestClient::new(&comp);
     let _win = decorated_focused(&mut w);
     let mut c = image_capture_client::CaptureClient::new(&comp.socket);
     let cast = c.session("HEADLESS-1", false);
     assert!(c.capture(&cast, (1920, 1080)).0.ready);
     let mut frame = c.frame(&cast);
+    let mark = ready_mark(&comp, &frame);
     c.send_capture(&mut frame, (1920, 1080), Format::Xrgb8888);
     assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "answered with nothing new");
     comp.write_config("compositor.json", r#"{"title_layout": ":close"}"#);
     assert_eq!(ipc_request(&comp, "reload", json!({}))["errors"], json!([]));
-    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "the buttons moved: new content");
-    assert!(c.frame_events(&frame).ready);
+    assert_content_ready(&comp, &mut c, &frame, &mark, "the buttons moved: new content");
 }
 
 // Window sharing (stage 5 Task 6): a toplevel source made from an
@@ -6060,7 +6105,7 @@ fn a_toplevel_image_copy_frame_is_ready_with_the_headless_fill() {
 #[test]
 fn a_window_resized_by_its_client_announces_new_constraints_and_fails_an_old_buffer() {
     use wayland_client::protocol::wl_shm::Format;
-    let comp = Compositor::start();
+    let comp = Compositor::start_debug();
     let mut w = TestClient::new(&comp);
     let win = map_titled(&mut w, "resized");
     let mut c = image_capture_client::CaptureClient::new(&comp.socket);
@@ -6080,8 +6125,7 @@ fn a_window_resized_by_its_client_announces_new_constraints_and_fails_an_old_buf
     assert!(c.wait_answer(&frame, ANSWER_TIMEOUT));
     assert_eq!(c.frame_events(&frame).failed, Some(FAILED_BUFFER_CONSTRAINTS), "the old size no longer fits");
     c.destroy_frame(frame);
-    let (events, bytes) = c.capture(&cast, (500, 350));
-    assert!(events.ready, "{events:?}");
+    let bytes = capture_content(&comp, &mut c, &cast, (500, 350), "the resized window is new content");
     assert_eq!(bytes.map(|b| b.len()), Some(500 * 350 * 4));
     c.roundtrip(); // no protocol error
 }
@@ -6177,7 +6221,7 @@ fn an_unmapped_xdg_window_stops_its_capture_and_its_old_handle_makes_stopped_ses
 #[test]
 fn only_the_window_itself_answers_a_waiting_window_frame() {
     use wayland_client::protocol::wl_shm::Format;
-    let comp = Compositor::start();
+    let comp = Compositor::start_debug();
     let mut w = TestClient::new(&comp);
     let shared = map_titled(&mut w, "shared");
     let other = map_titled(&mut w, "other");
@@ -6186,6 +6230,7 @@ fn only_the_window_itself_answers_a_waiting_window_frame() {
     let cast = c.toplevel_session(&foreign_id_titled(&comp, "shared"));
     assert!(c.capture(&cast, (400, 300)).0.ready);
     let mut frame = c.frame(&cast);
+    let mark = ready_mark(&comp, &frame);
     c.send_capture(&mut frame, (400, 300), Format::Xrgb8888);
     // One watch for "nothing new" and "another window, the pointer": two
     // would pass the 1 s keepalive of the session (Task 7b).
@@ -6196,8 +6241,7 @@ fn only_the_window_itself_answers_a_waiting_window_frame() {
     pointer_to(&comp, 700, 500);
     assert!(!c.wait_answer(&frame, NO_ANSWER_WINDOW), "another window and the pointer are not in a window capture: {:?}", c.frame_events(&frame));
     let _menu = w.map_popup(&shared, Rect { x: 10, y: 10, w: 1, h: 1 }, (100, 80));
-    assert!(c.wait_answer(&frame, ANSWER_TIMEOUT), "a popup of the window is its new content");
-    assert!(c.frame_events(&frame).ready, "{:?}", c.frame_events(&frame));
+    assert_content_ready(&comp, &mut c, &frame, &mark, "a popup of the window is its new content");
 }
 
 #[test]
@@ -6220,7 +6264,7 @@ fn an_x11_window_is_captured_like_an_xdg_window() {
     let events = c.session_events(&cast);
     assert!(announced, "a second done: {events:?}");
     assert_eq!(events.sizes.last(), Some(&(500, 350)), "set-geometry gives the frame size: {events:?}");
-    assert!(c.capture(&cast, (500, 350)).0.ready);
+    assert!(capture_content(&comp, &mut c, &cast, (500, 350), "the resized X11 window is new content").is_some());
     let reply = ipc_request(&comp, "window/minimize", json!({"id": id, "state": true}));
     assert_eq!(reply["ok"], true, "{reply}");
     let hidden = c.toplevel_session(&foreign_id_titled(&comp, "x11 shared"));

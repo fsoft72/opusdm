@@ -285,6 +285,11 @@ impl Compositor {
         }
     }
 
+    /// The stderr lines so far that contain `text`, in order.
+    pub fn log_lines(&self, text: &str) -> Vec<String> {
+        self.log.lock().expect("log lock").iter().filter(|l| l.contains(text)).cloned().collect()
+    }
+
     /// Number of stderr lines so far that contain `text`.
     pub fn log_count(&self, text: &str) -> usize {
         self.log.lock().expect("log lock").iter().filter(|l| l.contains(text)).count()

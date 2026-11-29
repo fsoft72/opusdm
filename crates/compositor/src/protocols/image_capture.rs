@@ -395,9 +395,10 @@ impl State {
                 },
             };
             let idle = hash.is_some() && last == hash;
+            // Not expected (`_ready_index` just found it): answered once, never requeued.
             let Some(entry) = self.image_capture.sessions.get_mut(index) else {
-                opusdm_ipc::err_log!(LOG_TAG, "image copy: session index {index} of frame {} vanished, the frame waits", c.frame.id());
-                self.image_capture.pending.push(c);
+                opusdm_ipc::err_log!(LOG_TAG, "image copy: frame {} failed: its session (index {index}) vanished from the table", c.frame.id());
+                c.frame.failed(FailureReason::Stopped);
                 continue;
             };
             if idle && !entry.keepalive_due() {
