@@ -43,6 +43,14 @@ pub fn password_monitor(rects: &[MonitorRect], pointer: Option<(i32, i32)>) -> u
     rects.iter().position(|&(x, y, w, h)| px >= x && px < x + w && py >= y && py < y + h).unwrap_or(0)
 }
 
+/// Whether the window of monitor `index` holds a password prompt. Native
+/// (the OpusDM compositor gives the keyboard to the locker window on the
+/// pointer's output): every window does, so the user can type wherever the
+/// keyboard lands. X11: only the window of `main` (`password_monitor`).
+pub fn has_prompt(native: bool, index: usize, main: usize) -> bool {
+    native || index == main
+}
+
 /// The name shown above the password entry: the full-name part of the gecos
 /// field (up to the first comma), else the login name.
 pub fn display_name(gecos: Option<&str>, login: &str) -> String {
@@ -114,7 +122,8 @@ pub struct View {
     texture: Option<gtk::gdk::Texture>,
     hooks: ViewHooks,
     windows: RefCell<Vec<LockWindow>>,
-    prompt: RefCell<Option<Prompt>>,
+    /// The password prompts: one (X11) or one per window (native).
+    prompts: RefCell<Vec<Prompt>>,
     shown: RefCell<Shown>,
     /// Bumped on every rebuild; only written to the debug log with each
     /// first-frame trace (every rebuild counts its own windows).
@@ -145,7 +154,7 @@ impl View {
             texture,
             hooks,
             windows: RefCell::new(Vec::new()),
-            prompt: RefCell::new(None),
+            prompts: RefCell::new(Vec::new()),
             shown: RefCell::new(Shown { input_enabled: true, ..Shown::default() }),
             generation: Cell::new(0),
             clock_error_logged: Cell::new(false),
@@ -153,12 +162,13 @@ impl View {
     }
 
     /// Destroy the current windows and open one per monitor of `display`;
-    /// the password window goes to the monitor of `pointer`.
+    /// the password prompt goes to the monitor of `pointer` (X11) or to
+    /// every window (native, `has_prompt`).
     pub fn rebuild(&self, display: &gtk::gdk::Display, pointer: Option<(i32, i32)>) {
         for w in self.windows.borrow_mut().drain(..) {
             w.window.destroy();
         }
-        self.prompt.borrow_mut().take();
+        self.prompts.borrow_mut().clear();
         self.generation.set(self.generation.get().wrapping_add(1));
 
         let monitors = _monitors(display);
@@ -168,11 +178,15 @@ impl View {
         }
         let rects: Vec<MonitorRect> = monitors.iter().map(|(_, r)| *r).collect();
         let main = password_monitor(&rects, pointer);
-        debug_log!(LOG_TAG, "locker windows on {rects:?}, password on monitor {main} (pointer {pointer:?})");
+        if self.native {
+            debug_log!(LOG_TAG, "locker windows on {rects:?}, a password prompt on each");
+        } else {
+            debug_log!(LOG_TAG, "locker windows on {rects:?}, password on monitor {main} (pointer {pointer:?})");
+        }
 
         let remaining = Rc::new(Cell::new(monitors.len()));
         for (i, (monitor, rect)) in monitors.into_iter().enumerate() {
-            let lw = self._window(&monitor, rect, i == main, remaining.clone());
+            let lw = self._window(&monitor, rect, has_prompt(self.native, i, main), remaining.clone());
             self.windows.borrow_mut().push(lw);
         }
         self._apply();
@@ -228,7 +242,7 @@ impl View {
             row.append(&prompt.spinner);
             column.append(&row);
             column.append(&prompt.status);
-            *self.prompt.borrow_mut() = Some(prompt);
+            self.prompts.borrow_mut().push(prompt);
         }
         window.set_child(Some(&overlay));
 
@@ -355,57 +369,78 @@ impl View {
         self._apply();
     }
 
-    /// Push [`Shown`] into the current prompt widgets.
+    /// Push [`Shown`] into every prompt's widgets.
     fn _apply(&self) {
         let shown = self.shown.borrow().clone();
-        let prompt = self.prompt.borrow();
-        let Some(p) = prompt.as_ref() else { return };
-        p.status.set_text(&shown.status);
-        p.entry.set_sensitive(shown.input_enabled && !shown.busy);
-        // Opacity, not visibility: the entry keeps its place.
-        p.spinner.set_opacity(if shown.busy { 1.0 } else { 0.0 });
-        p.spinner.set_spinning(shown.busy);
-        if shown.input_enabled && !shown.busy { p.entry.grab_focus(); }
+        for p in self.prompts.borrow().iter() {
+            p.status.set_text(&shown.status);
+            p.entry.set_sensitive(shown.input_enabled && !shown.busy);
+            // Opacity, not visibility: the entry keeps its place.
+            p.spinner.set_opacity(if shown.busy { 1.0 } else { 0.0 });
+            p.spinner.set_spinning(shown.busy);
+            if shown.input_enabled && !shown.busy { p.entry.grab_focus(); }
+        }
     }
 
-    /// Take the typed password out of the entry and clear the entry. Reads
-    /// the entry buffer directly, so the returned `String` is the only copy
-    /// this process makes (the caller wipes it). `None` with no password window.
+    /// Take the typed password out of the entry Enter was pressed in (the
+    /// prompt of the active window, else the first one with text, else the
+    /// first) and clear every entry. Reads the entry buffer directly, so the
+    /// returned `String` is the only copy this process makes (the caller
+    /// wipes it). `None` with no password window.
     pub fn take_password(&self) -> Option<String> {
-        use gtk::glib::translate::ToGlibPtr;
-        let prompt = self.prompt.borrow();
-        let p = prompt.as_ref()?;
-        let editable: &gtk::Editable = p.entry.upcast_ref();
-        // SAFETY: a live GtkEditable; the returned string is owned by the
-        // widget's buffer and valid until the text changes (it is copied
-        // before the `set_text` below).
-        let raw = unsafe { gtk::ffi::gtk_editable_get_text(editable.to_glib_none().0) };
-        let text = if raw.is_null() {
-            String::new()
-        } else {
-            // SAFETY: not NULL, a NUL-terminated UTF-8 string from GTK.
-            unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned()
-        };
-        // The password entry buffer keeps its text in GTK's secure memory and
-        // wipes it when the text is deleted.
-        p.entry.set_text("");
+        let prompts = self.prompts.borrow();
+        let index = prompts
+            .iter()
+            .position(|p| p.window.is_active())
+            .or_else(|| prompts.iter().position(|p| _entry_has_text(&p.entry)))
+            .unwrap_or(0);
+        let text = _take_entry_text(&prompts.get(index)?.entry);
+        for p in prompts.iter() {
+            p.entry.set_text("");
+        }
         Some(text)
     }
 
     /// The X11 window ids of the current windows with their rects and
     /// whether each holds the password entry (X11 only; empty under Wayland).
     pub fn x11_windows(&self) -> Vec<(u32, MonitorRect, bool)> {
-        let prompt = self.prompt.borrow();
-        let prompt_window = prompt.as_ref().map(|p| p.window.clone());
+        let prompts = self.prompts.borrow();
         self.windows
             .borrow()
             .iter()
             .filter_map(|w| {
                 let xid = opusdm_ui::x11_window_id(&w.window)?;
-                Some((xid, w.rect, prompt_window.as_ref() == Some(&w.window)))
+                Some((xid, w.rect, prompts.iter().any(|p| p.window == w.window)))
             })
             .collect()
     }
+}
+
+/// The raw text pointer of `entry` (owned by its buffer, valid until the
+/// text changes; NULL possible).
+fn _entry_raw_text(entry: &gtk::PasswordEntry) -> *const std::os::raw::c_char {
+    use gtk::glib::translate::ToGlibPtr;
+    let editable: &gtk::Editable = entry.upcast_ref();
+    // SAFETY: a live GtkEditable; the string stays owned by the widget.
+    unsafe { gtk::ffi::gtk_editable_get_text(editable.to_glib_none().0) }
+}
+
+/// True when `entry` has text, read without copying it.
+fn _entry_has_text(entry: &gtk::PasswordEntry) -> bool {
+    let raw = _entry_raw_text(entry);
+    // SAFETY: not NULL: a NUL-terminated string from GTK; only its first byte is read.
+    !raw.is_null() && unsafe { *raw } != 0
+}
+
+/// The text of the password entry `entry`. Reads the entry buffer
+/// directly, so the returned `String` is the only copy (wiped by the
+/// caller); the caller clears the entry (GTK's secure buffer wipes it).
+fn _take_entry_text(entry: &gtk::PasswordEntry) -> String {
+    let raw = _entry_raw_text(entry);
+    if raw.is_null() { return String::new(); }
+    // SAFETY: not NULL, a NUL-terminated UTF-8 string from GTK, copied
+    // before the caller changes the text.
+    unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned()
 }
 
 /// Whether `key` with `mods` opens a popup of a GTK text entry: the context
@@ -456,6 +491,12 @@ mod tests {
         assert_eq!(password_monitor(&rects, Some((3000, 1500))), 0, "in no monitor: the first");
         assert_eq!(password_monitor(&rects, None), 0, "no pointer (Wayland): the first");
         assert_eq!(password_monitor(&[], Some((5, 5))), 0);
+    }
+
+    #[test]
+    fn native_windows_all_have_a_prompt_x11_only_the_main_one() {
+        assert!((0..3).all(|i| has_prompt(true, i, 1)), "native: every window");
+        assert_eq!((0..3).filter(|i| has_prompt(false, *i, 1)).collect::<Vec<_>>(), vec![1], "X11: the pointer's monitor only");
     }
 
     #[test]
