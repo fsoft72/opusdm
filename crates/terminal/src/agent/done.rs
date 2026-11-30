@@ -209,6 +209,41 @@ pub fn send_done(socket: &Path, id: u64, code: i32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// Create a socket file at `path` that never listened: a `connect()` to it
+    /// is always refused, even while a child process forked by another test
+    /// still holds a copy of the descriptor (a dropped `UnixListener` would
+    /// still be listening in that window, which made the test flaky).
+    fn _make_dead_socket(path: &Path) {
+        let bytes = path.as_os_str().as_bytes();
+        assert!(bytes.len() <= MAX_SOCKET_PATH, "test socket path too long");
+        // SAFETY: plain libc calls on a descriptor owned by this function; the
+        // address is a zeroed `sockaddr_un` filled with a path that fits.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket() failed: {}", std::io::Error::last_os_error());
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+                *dst = *src as libc::c_char;
+            }
+            let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+            let rc = libc::bind(fd, &addr as *const libc::sockaddr_un as *const libc::sockaddr, len as libc::socklen_t);
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            assert_eq!(rc, 0, "bind() failed: {err}");
+        }
+    }
+
+    #[test]
+    fn a_dead_socket_refuses_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        _make_dead_socket(&path);
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+        assert!(UnixStream::connect(&path).is_err());
+    }
 
     #[test]
     fn socket_path_rejects_a_long_runtime_dir() {
@@ -250,7 +285,7 @@ mod tests {
     fn a_dead_socket_file_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.sock");
-        drop(UnixListener::bind(&path).unwrap());
+        _make_dead_socket(&path);
         assert!(path.exists());
         let listener = DoneListener::bind(&path).unwrap();
         send_done(&path, 1, 0).unwrap();
