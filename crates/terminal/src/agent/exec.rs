@@ -66,6 +66,10 @@ const SETTLE_MAX: Duration = Duration::from_secs(2);
 /// lost and the result is the truncated tail.
 const READ_ROW_CAP: i64 = 50_000;
 
+/// Longest command the agent may type, in bytes (64 KiB): more is no
+/// command a person could check in the terminal.
+pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
 /// Polls in a row with the prompt free again, after the command was seen
 /// running, before a run with no exit code counts as abandoned (see
 /// `AbandonWatch`). Three polls: 600 ms, well after the helper's message
@@ -442,7 +446,7 @@ impl Bridge {
 
     /// `run` without the error log.
     async fn _run(&self, term: &vte4::Terminal, command: &str, report: &dyn Fn(RunPhase)) -> Result<RunResult, String> {
-        _check_command(command)?;
+        check_command(command)?;
         if self.listener.borrow().is_none() { return Err("the terminal bridge is closed (the application is shutting down)".into()); }
         let state = state(term).ok_or("the terminal has no agent state")?;
         let _turn = state.run_lock.lock().await;
@@ -456,6 +460,10 @@ impl Bridge {
         let typed = wrap_command(kind, command, &exe, &self.socket, id);
         // `paste_text` brackets the text when the shell enabled bracketed
         // paste and turns `\n` into `\r` otherwise, like a paste by the owner.
+        // `check_command` refused every control character but tab and
+        // newline, so the text holds no ESC: an embedded bracketed-paste end
+        // (`ESC [ 201 ~`) never reaches `paste_text`, whatever VTE 0.80 does
+        // with one (not checked, moot), and no `\r` or Ctrl+C either.
         term.paste_text(&typed);
         term.feed_child(b"\r");
         state.input.borrow_mut().on_commit("\r");
@@ -489,10 +497,27 @@ fn _spawn_dispatch(rx: async_channel::Receiver<(u64, i32)>, waiters: Rc<Waiters>
     });
 }
 
-/// Refuse a command that is empty or only blanks (`{ \n}` is a syntax error).
-fn _check_command(command: &str) -> Result<(), String> {
+/// Refuse a command that cannot be typed safely into the owner's shell:
+/// empty or only blanks (`{ \n}` is a syntax error), longer than
+/// `MAX_COMMAND_BYTES`, or holding a NUL, a C0 control other than tab and
+/// newline (`\r` would end the line early, Ctrl+C would discard it, ESC
+/// starts terminal sequences such as the bracketed-paste end), DEL or a C1
+/// control (U+0080 to U+009F). Used by `Bridge::run` itself and early by
+/// the agent session, so the agent gets the error at once.
+pub fn check_command(command: &str) -> Result<(), String> {
     if command.trim().is_empty() { return Err("empty command".into()); }
-    Ok(())
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err(format!("the command is {} bytes long, more than the {MAX_COMMAND_BYTES} allowed", command.len()));
+    }
+    let bad = command.char_indices().find(|&(_, c)| _forbidden_in_command(c));
+    let Some((at, c)) = bad else { return Ok(()) };
+    Err(format!("the command holds the control character U+{:04X} at byte {at}; control characters other than tab and newline are refused", c as u32))
+}
+
+/// True for the characters `check_command` refuses.
+fn _forbidden_in_command(c: char) -> bool {
+    let code = c as u32;
+    (code < 0x20 && c != '\t' && c != '\n') || code == 0x7f || (0x80..=0x9f).contains(&code)
 }
 
 /// `Err` when `term` can no longer run the command: closed or its shell gone.
@@ -874,9 +899,40 @@ mod tests {
 
     #[test]
     fn an_empty_or_blank_command_is_rejected() {
-        assert!(_check_command("").is_err());
-        assert!(_check_command("  \n\t ").is_err());
-        assert!(_check_command("ls").is_ok());
+        assert!(check_command("").is_err());
+        assert!(check_command("  \n\t ").is_err());
+        assert!(check_command("ls").is_ok());
+    }
+
+    #[test]
+    fn a_normal_command_with_tabs_newlines_and_unicode_passes() {
+        assert_eq!(check_command("for f in *.txt; do\n\techo \"$f è 日本\"\ndone"), Ok(()));
+        assert_eq!(check_command("printf '%s\\n' ok # comment"), Ok(()));
+    }
+
+    #[test]
+    fn nul_and_c0_controls_other_than_tab_and_newline_are_refused() {
+        for bad in ["echo a\0b", "echo a\rrm -rf x", "sleep 1\x03", "\x1b[201~echo pwned", "echo \x07", "a\x1fb"] {
+            let err = check_command(bad).unwrap_err();
+            assert!(err.contains("control character"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn del_and_c1_controls_are_refused() {
+        assert!(check_command("echo \x7f").is_err());
+        assert!(check_command("echo \u{80}").is_err());
+        assert!(check_command("echo \u{9b}31m").is_err());
+        assert!(check_command("echo \u{9f}").is_err());
+        assert_eq!(check_command("echo \u{a0}"), Ok(()), "U+00A0 is not a control");
+    }
+
+    #[test]
+    fn the_command_length_limit_is_inclusive() {
+        let at_limit = "x".repeat(MAX_COMMAND_BYTES);
+        assert_eq!(check_command(&at_limit), Ok(()));
+        let over = "x".repeat(MAX_COMMAND_BYTES + 1);
+        assert!(check_command(&over).unwrap_err().contains("bytes long"));
     }
 
     #[test]

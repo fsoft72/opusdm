@@ -26,6 +26,14 @@
 //! - `stream <n>`: streams `n` small chunks (`w1 w2 ...`), then ends the turn.
 //! - `think`: streams a thought chunk, then a text chunk.
 //! - `hang`: streams `hanging` and never ends the turn, not even on cancel.
+//! - `bad nul|esc|cr`: asks for a terminal running a command with an
+//!   embedded NUL, a bracketed-paste end (`ESC [ 201 ~`) or a carriage
+//!   return, and streams how it went.
+//! - `say-nul`: streams text, a thought and a tool call title holding a NUL
+//!   and an ESC.
+//! - `kill-at <ms> <shell line>`: creates a terminal, waits `ms`, sends kill
+//!   and release for it (without waiting for its end) and streams `kill-at
+//!   done`.
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! Arguments: `--exit-at-start` writes a line on stderr and exits with code 2
@@ -123,6 +131,33 @@ async fn run_and_kill(connection: &ConnectionTo<Client>, session_id: &SessionId,
     };
     let output = output.map_or_else(|err| format!("error ({err})"), |o| o.output);
     say(connection, session_id, &format!("killed, exit {code}: {output}"))
+}
+
+/// The `bad` behaviour: a terminal command the client must refuse.
+async fn bad_command(connection: &ConnectionTo<Client>, session_id: &SessionId, kind: &str) -> Result<()> {
+    let command = match kind {
+        "nul" => "echo a\0b",
+        "esc" => "\x1b[201~echo pwned",
+        "cr" => "echo one\recho two",
+        other => return say(connection, session_id, &format!("unknown bad kind {other}")),
+    };
+    match connection.send_request(CreateTerminalRequest::new(session_id.clone(), command)).block_task().await {
+        Ok(created) => say(connection, session_id, &format!("ACCEPTED as {}", created.terminal_id)),
+        Err(err) => say(connection, session_id, &format!("refused: {err}")),
+    }
+}
+
+/// The `kill-at` behaviour.
+async fn kill_at(connection: &ConnectionTo<Client>, session_id: &SessionId, ms: u64, line: String) -> Result<()> {
+    let created = match connection.send_request(CreateTerminalRequest::new(session_id.clone(), line)).block_task().await {
+        Ok(created) => created,
+        Err(err) => return say(connection, session_id, &format!("refused: {err}")),
+    };
+    let id = created.terminal_id;
+    pause(ms).await;
+    let killed = connection.send_request(KillTerminalRequest::new(session_id.clone(), id.clone())).block_task().await;
+    let released = connection.send_request(ReleaseTerminalRequest::new(session_id.clone(), id)).block_task().await;
+    say(connection, session_id, &format!("kill-at done (kill ok {}, release ok {})", killed.is_ok(), released.is_ok()))
 }
 
 /// The `peek` behaviour.
@@ -245,6 +280,17 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             for i in 1..=count {
                 say(&connection, &session_id, &format!("w{i} "))?;
             }
+        }
+        "bad" => bad_command(&connection, &session_id, rest.first().map_or("", String::as_str)).await?,
+        "say-nul" => {
+            say(&connection, &session_id, "before\0after \x1b[31mred")?;
+            think(&connection, &session_id, "thought\0with nul")?;
+            let call = ToolCall::new("nul-tool", "tool\0title\x1b[2J").status(ToolCallStatus::Completed);
+            connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
+        }
+        "kill-at" => {
+            let ms = rest.first().and_then(|n| n.parse().ok()).unwrap_or(1000);
+            kill_at(&connection, &session_id, ms, rest[1.min(rest.len())..].join(" ")).await?
         }
         "think" => {
             think(&connection, &session_id, "thinking about it")?;

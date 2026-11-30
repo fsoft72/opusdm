@@ -35,7 +35,7 @@
 //!   end of the server and window close.
 
 use crate::agent::client::{self, AgentCommand, AgentEvent, AgentHandle, AgentStatus, PermissionChoice, TerminalRequest};
-use crate::agent::exec::{RunPhase, RunResult};
+use crate::agent::exec::{self, RunPhase, RunResult};
 use crate::agent::sidebar::{self, PermissionButton, Sidebar, SidebarOutput, SidebarState};
 use crate::agent::slots::{KillAction, Phase, Slots, NOT_CAPTURABLE_TEXT};
 use crate::pane;
@@ -625,7 +625,7 @@ impl Session {
     /// allocate the id and queue the run. The id is returned at once; the
     /// command runs when the prompt of the terminal is free.
     fn _create(self: &Rc<Self>, command: String, cwd: Option<PathBuf>) -> Result<u64, String> {
-        if command.trim().is_empty() { return Err("the agent sent an empty command".into()); }
+        exec::check_command(&command)?;
         let term = self.sidebar.target_terminal().ok_or("this window has no terminal to run the command in")?;
         let bridge = self.shared.bridge()?;
         let id = self.slots.borrow_mut().create(&command, SlotTask { term: term.downgrade(), task: None });

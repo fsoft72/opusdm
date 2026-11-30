@@ -456,7 +456,7 @@ impl Sidebar {
     /// Ready hide the Restart button, Error and Disconnected show it.
     pub fn set_state(&self, state: SidebarState) {
         self.state.set(state);
-        let text = format!("{}: {}", _server_name(&self.shared.config().agent), state.text());
+        let text = display_text(&format!("{}: {}", _server_name(&self.shared.config().agent), state.text())).into_owned();
         self.status.set_text(&text);
         self.status.set_tooltip_text(Some(&text));
         match state {
@@ -515,7 +515,7 @@ impl Sidebar {
     /// Queue `chunk` and schedule a flush when none is pending.
     fn _queue_text(&self, kind: BlockKind, chunk: &str) {
         if chunk.is_empty() { return; }
-        if !self.pending.borrow_mut().push(kind, chunk) { return; }
+        if !self.pending.borrow_mut().push(kind, &display_text(chunk)) { return; }
         let this = self.this.clone();
         glib::idle_add_local_once(move || match this.upgrade() {
             Some(sidebar) => sidebar._flush_text(),
@@ -549,10 +549,10 @@ impl Sidebar {
         if let Some(row) = self.tool_calls.borrow_mut().get_mut(id) {
             if !title.is_empty() { row.title = title.to_string(); }
             if !status.is_empty() { row.status = status.to_string(); }
-            row.expander.set_label(Some(&_tool_label(&row.title, &row.status)));
+            row.expander.set_label(Some(&display_text(&_tool_label(&row.title, &row.status))));
             return;
         }
-        let expander = gtk::Expander::new(Some(&_tool_label(title, status)));
+        let expander = gtk::Expander::new(Some(&display_text(&_tool_label(title, status))));
         expander.add_css_class("agent-tool");
         let detail = gtk::Label::new(None);
         detail.set_xalign(0.0);
@@ -569,7 +569,7 @@ impl Sidebar {
     /// output). Logged when the tool call is unknown.
     pub fn set_tool_call_detail(&self, id: &str, detail: &str) {
         match self.tool_calls.borrow().get(id) {
-            Some(row) => row.detail.set_text(detail),
+            Some(row) => row.detail.set_text(&display_text(detail)),
             None => opusdm_ipc::err_log!(TAG, "agent sidebar: detail for unknown tool call {id}, not shown"),
         }
     }
@@ -604,7 +604,7 @@ impl Sidebar {
         buttons.set_row_spacing(4);
         buttons.set_max_children_per_line(PERMISSION_BUTTONS_PER_LINE);
         for choice in choices {
-            let button = gtk::Button::with_label(&choice.label);
+            let button = gtk::Button::with_label(&display_text(&choice.label));
             let tx = self.output_tx.clone();
             let key = choice.key.clone();
             let row_weak = row.downgrade();
@@ -881,7 +881,7 @@ fn _send(tx: &async_channel::Sender<SidebarOutput>, output: SidebarOutput) {
 
 /// A wrapping, selectable label for a conversation row.
 fn _message_label(text: &str, class: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
+    let label = gtk::Label::new(Some(&display_text(text)));
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -905,6 +905,19 @@ fn _sidebar_width(window_width: i32) -> i32 {
 fn _rows_to_drop(protected: &[bool], cap: usize) -> Vec<usize> {
     let excess = protected.len().saturating_sub(cap);
     protected.iter().enumerate().filter(|(_, &p)| !p).map(|(i, _)| i).take(excess).collect()
+}
+
+/// `text` made safe for GTK: NUL (which GTK cannot take: a debug build
+/// panics, a release build cuts the text) and every other C0 control but
+/// tab and newline, DEL and the C1 controls become U+FFFD. Every text the
+/// agent sends goes through it before reaching a widget.
+pub fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| {
+        let code = c as u32;
+        (code < 0x20 && c != '\t' && c != '\n') || code == 0x7f || (0x80..=0x9f).contains(&code)
+    };
+    if !text.chars().any(unsafe_char) { return std::borrow::Cow::Borrowed(text); }
+    std::borrow::Cow::Owned(text.chars().map(|c| if unsafe_char(c) { char::REPLACEMENT_CHARACTER } else { c }).collect())
 }
 
 /// Label of a tool call row.
@@ -979,6 +992,16 @@ mod tests {
         assert_eq!(_input_key(gdk::Key::Return, gdk::ModifierType::SHIFT_MASK, false), InputKey::Default);
         assert_eq!(_input_key(gdk::Key::KP_Enter, gdk::ModifierType::SHIFT_MASK, false), InputKey::Default);
         assert_eq!(_input_key(gdk::Key::a, none, false), InputKey::Default);
+    }
+
+    #[test]
+    fn server_text_loses_nul_and_controls_but_keeps_newlines_tabs_and_unicode() {
+        assert_eq!(display_text("plain è 日本\n\tok"), "plain è 日本\n\tok");
+        assert!(matches!(display_text("plain"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(display_text("a\0b"), "a\u{fffd}b");
+        assert_eq!(display_text("\x1b[31mred\r"), "\u{fffd}[31mred\u{fffd}");
+        assert_eq!(display_text("x\x7fy\u{85}z\u{9f}"), "x\u{fffd}y\u{fffd}z\u{fffd}");
+        assert_eq!(display_text("\u{a0}"), "\u{a0}");
     }
 
     #[test]
