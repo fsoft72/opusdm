@@ -94,6 +94,23 @@ impl<T> Slot<T> {
     }
 }
 
+/// Applies the `output_byte_limit` of `terminal/create` to `out`: when the
+/// text is longer than `limit` bytes only its tail is kept, cut on a char
+/// boundary (so possibly a little under the limit), and `truncated` is set.
+/// No limit, or a text within it, leaves `out` as it is.
+pub fn limit_output(mut out: TerminalOutput, limit: Option<u64>) -> TerminalOutput {
+    let Some(limit) = limit else { return out };
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    if out.output.len() <= limit { return out; }
+    let mut start = out.output.len() - limit;
+    while !out.output.is_char_boundary(start) {
+        start += 1;
+    }
+    out.output = out.output.split_off(start);
+    out.truncated = true;
+    out
+}
+
 /// The exit code (or error) a `wait_for_exit` gets for `outcome`.
 fn _exit_answer(outcome: &Result<RunResult, String>) -> Result<i32, String> {
     outcome.as_ref().map(|r| r.exit_code).map_err(Clone::clone)
@@ -264,6 +281,45 @@ mod tests {
     /// A `wait_for_exit` reply channel.
     fn waiter() -> (ExitReply, async_channel::Receiver<Result<i32, String>>) {
         async_channel::bounded(1)
+    }
+
+    /// A finished output with `text`, for the limit tests.
+    fn _out(text: &str) -> TerminalOutput {
+        TerminalOutput { output: text.into(), truncated: false, exit_code: Some(0) }
+    }
+
+    #[test]
+    fn no_output_limit_keeps_everything() {
+        assert_eq!(limit_output(_out("abcdef"), None), _out("abcdef"));
+    }
+
+    #[test]
+    fn an_output_limit_smaller_than_the_output_keeps_the_tail() {
+        assert_eq!(limit_output(_out("abcdef"), Some(2)), TerminalOutput { output: "ef".into(), truncated: true, exit_code: Some(0) });
+        assert_eq!(limit_output(_out("abcdef"), Some(0)), TerminalOutput { output: String::new(), truncated: true, exit_code: Some(0) });
+    }
+
+    #[test]
+    fn an_output_exactly_at_the_limit_is_not_truncated() {
+        assert_eq!(limit_output(_out("abcdef"), Some(6)), _out("abcdef"));
+        assert_eq!(limit_output(_out(""), Some(0)), _out(""));
+    }
+
+    #[test]
+    fn an_output_limit_on_a_multibyte_char_cuts_on_a_boundary() {
+        // U+00E8 is 2 bytes in UTF-8: a cut inside it moves forward to the next char.
+        let out = limit_output(_out("ab\u{e8}"), Some(1));
+        assert_eq!(out, TerminalOutput { output: String::new(), truncated: true, exit_code: Some(0) });
+        let out = limit_output(_out("a\u{e8}z"), Some(2));
+        assert_eq!(out, TerminalOutput { output: "z".into(), truncated: true, exit_code: Some(0) });
+        let out = limit_output(_out("a\u{e8}z"), Some(3));
+        assert_eq!(out, TerminalOutput { output: "\u{e8}z".into(), truncated: true, exit_code: Some(0) });
+    }
+
+    #[test]
+    fn an_output_limit_keeps_an_earlier_truncated_flag() {
+        let out = TerminalOutput { output: "tail".into(), truncated: true, exit_code: Some(1) };
+        assert_eq!(limit_output(out.clone(), Some(10)), out);
     }
 
     #[test]

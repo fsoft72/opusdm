@@ -93,8 +93,9 @@ pub struct TerminalOutput {
 #[derive(Debug)]
 pub enum TerminalRequest {
     /// Run `command` (one shell line) in the target terminal; reply with the
-    /// id the GTK side allocated for it.
-    Create { command: String, cwd: Option<PathBuf>, reply: async_channel::Sender<Result<u64, String>> },
+    /// id the GTK side allocated for it. `output_byte_limit` is the most
+    /// output (in bytes) the agent wants back from `terminal/output`.
+    Create { command: String, cwd: Option<PathBuf>, output_byte_limit: Option<u64>, reply: async_channel::Sender<Result<u64, String>> },
     /// Output of terminal `terminal_id` so far.
     Output { terminal_id: u64, reply: async_channel::Sender<Result<TerminalOutput, String>> },
     /// Wait for terminal `terminal_id` to end and reply with its exit code.
@@ -730,7 +731,8 @@ async fn _connect(
                 async move |req: CreateTerminalRequest, responder, cx| {
                     if !req.env.is_empty() { opusdm_ipc::err_log!(TAG, "agent: environment of terminal/create ignored ({} variables)", req.env.len()); }
                     let command = _terminal_command(&req.command, &req.args);
-                    let answer = match env.terminal("create", |reply| TerminalRequest::Create { command, cwd: req.cwd, reply }) {
+                    let output_byte_limit = req.output_byte_limit;
+                    let answer = match env.terminal("create", |reply| TerminalRequest::Create { command, cwd: req.cwd, output_byte_limit, reply }) {
                         Ok(answer) => answer,
                         Err(err) => return responder.respond_with_error(err),
                     };

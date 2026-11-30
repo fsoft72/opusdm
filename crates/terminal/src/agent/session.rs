@@ -37,7 +37,7 @@
 use crate::agent::client::{self, AgentCommand, AgentEvent, AgentHandle, AgentStatus, PermissionChoice, TerminalRequest};
 use crate::agent::exec::{self, RunPhase, RunResult};
 use crate::agent::sidebar::{self, PermissionButton, Sidebar, SidebarOutput, SidebarState};
-use crate::agent::slots::{KillAction, Phase, Slots, NOT_CAPTURABLE_TEXT};
+use crate::agent::slots::{limit_output, KillAction, Phase, Slots, NOT_CAPTURABLE_TEXT};
 use crate::pane;
 use crate::shared::Shared;
 use gtk4 as gtk;
@@ -241,6 +241,8 @@ struct PendingPermission {
 struct SlotTask {
     term: glib::WeakRef<vte4::Terminal>,
     task: Option<glib::JoinHandle<()>>,
+    /// The `output_byte_limit` of the `terminal/create` request.
+    output_limit: Option<u64>,
 }
 
 impl SlotTask {
@@ -553,8 +555,8 @@ impl Session {
     /// Serve a terminal request of the agent.
     fn _on_terminal(self: &Rc<Self>, request: TerminalRequest) {
         match request {
-            TerminalRequest::Create { command, cwd, reply } => {
-                let result = self._create(command, cwd);
+            TerminalRequest::Create { command, cwd, output_byte_limit, reply } => {
+                let result = self._create(command, cwd, output_byte_limit);
                 if let Err(e) = &result {
                     opusdm_ipc::err_log!(TAG, "agent: terminal request refused: {e}");
                     self.sidebar.append_error(&format!("Command not run: {e}"));
@@ -562,7 +564,11 @@ impl Session {
                 if reply.try_send(result).is_err() { opusdm_ipc::err_log!(TAG, "agent: the terminal/create request was gone before its answer"); }
             }
             TerminalRequest::Output { terminal_id, reply } => {
-                let result = self.slots.borrow().output(terminal_id);
+                let result = {
+                    let mut slots = self.slots.borrow_mut();
+                    let limit = slots.data_mut(terminal_id).and_then(|task| task.output_limit);
+                    slots.output(terminal_id).map(|out| limit_output(out, limit))
+                };
                 if let Err(e) = &result { opusdm_ipc::err_log!(TAG, "agent: terminal/output of {terminal_id}: {e}"); }
                 if reply.try_send(result).is_err() { opusdm_ipc::err_log!(TAG, "agent: the terminal/output request was gone before its answer"); }
             }
@@ -625,11 +631,11 @@ impl Session {
     /// `terminal/create`: check the command, pick the target terminal now,
     /// allocate the id and queue the run. The id is returned at once; the
     /// command runs when the prompt of the terminal is free.
-    fn _create(self: &Rc<Self>, command: String, cwd: Option<PathBuf>) -> Result<u64, String> {
+    fn _create(self: &Rc<Self>, command: String, cwd: Option<PathBuf>, output_limit: Option<u64>) -> Result<u64, String> {
         exec::check_command(&command)?;
         let term = self.sidebar.target_terminal().ok_or("this window has no terminal to run the command in")?;
         let bridge = self.shared.bridge()?;
-        let id = self.slots.borrow_mut().create(&command, SlotTask { term: term.downgrade(), task: None });
+        let id = self.slots.borrow_mut().create(&command, SlotTask { term: term.downgrade(), task: None, output_limit });
         let tool = _tool_id(id);
         self.sidebar.set_tool_call(&tool, &format!("$ {command}"), _phase_status(Phase::Queued));
         if let Some(note) = cwd_note(cwd.as_deref(), pane::working_directory(&term).as_deref()) {

@@ -180,7 +180,7 @@ fn a_terminal_request_reaches_the_event_channel_and_the_reply_is_returned() {
     let rig = Rig::ready(&[]);
     send(&rig.handle, AgentCommand::Prompt("terminal echo it's here".into()));
     let reply = wait_for(&rig.handle, "terminal create", |event| match event {
-        AgentEvent::Terminal(TerminalRequest::Create { command, cwd, reply }) => {
+        AgentEvent::Terminal(TerminalRequest::Create { command, cwd, reply, .. }) => {
             assert_eq!(command, r"echo 'it'\''s' here");
             assert_eq!(cwd, None);
             Some(reply)
