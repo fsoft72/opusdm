@@ -143,7 +143,7 @@ impl Action {
             Action::ResetClear => "<Ctrl><Shift>g",
             Action::Export => "<Ctrl><Shift>s",
             Action::Preferences => "<Ctrl>comma",
-            Action::ToggleAgent => "<Ctrl><Shift>l",
+            Action::ToggleAgent => "<Ctrl><Shift>y",
         }
     }
 }
@@ -157,7 +157,7 @@ mod tests {
     fn toggle_agent_has_its_id_label_and_hotkey() {
         assert_eq!(Action::ToggleAgent.id(), "toggle-agent");
         assert_eq!(Action::ToggleAgent.label(), "Toggle AI Agent");
-        assert_eq!(Action::ToggleAgent.default_hotkey(), "<Ctrl><Shift>l");
+        assert_eq!(Action::ToggleAgent.default_hotkey(), "<Ctrl><Shift>y");
         assert!(Action::ALL.contains(&Action::ToggleAgent));
     }
 
