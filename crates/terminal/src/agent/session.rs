@@ -449,7 +449,7 @@ impl Session {
                 // context in front of it. The context changes only once the
                 // prompt is on its way.
                 let mut context = self.prompt_context.borrow().clone();
-                let dir = self._active_directory();
+                let dir = self._active_directory("a prompt");
                 let sent = context.build(&text, dir.as_deref());
                 self._follow_root(dir.as_deref(), "a prompt");
                 if !self._send(AgentCommand::Prompt(sent)) { return; }
@@ -507,15 +507,16 @@ impl Session {
         }
     }
 
-    /// The directory of the active terminal right now, `None` (logged) when
-    /// the window has no terminal or its directory is not known.
-    fn _active_directory(&self) -> Option<PathBuf> {
+    /// The directory of the active terminal right now, `None` (logged, with
+    /// `why`, the moment it is asked for) when the window has no terminal
+    /// or its directory is not known.
+    fn _active_directory(&self, why: &str) -> Option<PathBuf> {
         let Some(term) = self.sidebar.target_terminal() else {
-            opusdm_ipc::err_log!(TAG, "agent: no terminal for the prompt, the agent is told the directory is unknown");
+            opusdm_ipc::err_log!(TAG, "agent: no terminal in the window, the active shell directory is unknown ({why})");
             return None;
         };
         let dir = pane::working_directory(&term);
-        if dir.is_none() { opusdm_ipc::err_log!(TAG, "agent: the directory of the active terminal is not known, the agent is told it is unknown"); }
+        if dir.is_none() { opusdm_ipc::err_log!(TAG, "agent: the directory of the active terminal is not known ({why})"); }
         dir
     }
 
@@ -761,7 +762,7 @@ impl Session {
     fn _on_finished(&self, id: u64, result: Result<RunResult, String>) {
         // Before the waiters hear of the end: a `cd` run by the agent is
         // followed by its next file request.
-        self._follow_root(self._active_directory().as_deref(), "the end of an agent command");
+        self._follow_root(self._active_directory("the end of an agent command").as_deref(), "the end of an agent command");
         let (status, detail) = result_row(&result);
         let tool = _tool_id(id);
         self.sidebar.set_tool_call(&tool, "", &status);

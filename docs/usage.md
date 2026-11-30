@@ -1034,14 +1034,20 @@ split panes in the style of Terminator.
     enforcement: a model can ignore it, and the permission question stays the real guard. How
     the real Claude Code and pi servers follow it has not been checked yet.
     The agent's own file reads and writes (the ACP file tools) follow the same directory: they
-    work only inside the directory of the active shell, and when it changes with `cd` (typed by
-    you, or run by the agent in a command) they follow it at once, from the next file request.
-    A file outside it is refused, and the agent is told the current directory and to ask you
-    before working outside it. So after a `cd` into a subdirectory, files of the parent
-    directory are no longer reachable by these tools (on purpose). When the directory is not
-    known, or its name holds a control character, the last directory is kept (never anything
-    wider). Shell commands run in your shell, where you see them; the permission question for
-    commands stays the real guard.
+    work only inside the directory of the active shell. The directory they use is updated when
+    you send a prompt and when a command of the agent ends, so a `cd` run by the agent is
+    followed within the same turn, and a `cd` you type yourself is followed at the next of those
+    two moments (not while a turn runs without either). A file outside it is refused, and the
+    agent is told the current directory and to ask you before working outside it. So after a
+    `cd` into a subdirectory, files of the parent directory are no longer reachable by these
+    tools (on purpose). When the directory is not known, or its name holds a control character,
+    the last directory is kept (never anything wider). The other side of this: a `cd /` or
+    `cd ~` (typed by you, or an agent command you approved) opens these file tools to the whole
+    filesystem or the whole home folder with no further question; the permission question for
+    that `cd` is the only guard. Shell commands run in your shell, where you see them; the
+    permission question for commands stays the real guard. The real Claude Code and pi servers
+    were not checked with these ACP file tools: Claude Code may use its own file tools instead,
+    and those do not go through this directory check at all.
   - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
     bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
     You can select their text with the mouse and copy it with Ctrl+C or the right-click menu. A long code
@@ -1081,8 +1087,12 @@ split panes in the style of Terminator.
       continuation prompt) is not detected as finished.
   - **Logs:** the terminal writes problems, always, and traces when `OPUSDM_DEBUG=1`, as
     `[opusdm-terminal:PID] ...` lines on its standard error, wherever that goes for the way the
-    terminal was started. Errors also appear in the sidebar. A command shows up in the log only as
-    its length and first 40 characters; prompts are never logged.
+    terminal was started. Errors also appear in the sidebar. A command normally shows up in the
+    log only as its length and first 40 characters, and prompts are normally not logged. On a few
+    rare error paths (the session already gone when an event or a sidebar action arrives, nobody
+    reading the sidebar output) the whole text of that event or action, which can hold a prompt,
+    a command or agent text, is written to standard error; with `OPUSDM_DEBUG=1` an event of a
+    replaced session is also traced whole.
 - **Themes:** separate from the Lister and desktop themes. Built in: OpusDM Dark (default), Tango
   Dark, Tango Light, Solarized Dark, Solarized Light, Dracula, Gruvbox Dark, Nord, One Dark and
   Classic Amiga. Add your own as one JSON file per theme in `~/.config/opusdm/terminal-themes/`
