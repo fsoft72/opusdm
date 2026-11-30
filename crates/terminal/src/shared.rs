@@ -128,11 +128,9 @@ impl Shared {
     /// The agent bridge of the process, created (and its socket bound) on
     /// the first call. A failure is logged and returned, and the next call
     /// tries again.
-    // Called by the agent sidebar, which arrives in a later task.
-    #[allow(dead_code)]
     pub fn bridge(self: &Rc<Self>) -> Result<Rc<Bridge>, String> {
         if let Some(bridge) = self.bridge.borrow().as_ref() { return Ok(bridge.clone()); }
-        let bridge = Rc::new(Bridge::new(self.clone()).inspect_err(|e| {
+        let bridge = Rc::new(Bridge::new().inspect_err(|e| {
             opusdm_ipc::err_log!("opusdm-terminal", "agent: cannot start the terminal bridge: {e}");
         })?);
         *self.bridge.borrow_mut() = Some(bridge.clone());

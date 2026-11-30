@@ -1,0 +1,862 @@
+//! The agent session of one terminal window: the glue between the sidebar
+//! (`agent::sidebar`, UI only), the ACP client (`agent::client`) and the
+//! terminal bridge (`agent::exec`).
+//!
+//! The session starts with the sidebar (on the first toggle of the window)
+//! in the directory of the target terminal. It turns the user's actions
+//! (prompt, Stop, Restart, permission answers) into `AgentCommand`s and the
+//! `AgentEvent`s of the client into sidebar content, and serves the
+//! agent's terminal requests by typing the commands into the target
+//! terminal through the bridge. Closing the sidebar does not stop it;
+//! closing the window does.
+//!
+//! # Ownership
+//!
+//! - The window owns the session: `start` stores the `Rc<Session>` as
+//!   GObject data of the `gtk::ApplicationWindow` (key `SESSION_KEY`), next
+//!   to the sidebar, and the window is owned by the `gtk::Application`
+//!   while it is open. Closed terminal windows are not finalized today, so
+//!   the session is stopped explicitly on the window's `close-request` (and
+//!   on the application's `shutdown`): `shutdown` sends `Shutdown`, drops
+//!   the `AgentHandle` (which kills the server's process group at once),
+//!   drops the terminal tasks and closes both channels.
+//! - The session owns the `AgentHandle`, the terminal slots (with the GTK
+//!   task of each command) and holds the sidebar strongly (the sidebar does
+//!   not know the session: no cycle) and the window weakly.
+//! - Two loops run on the GTK main context, each holding only a
+//!   `Weak<Session>` and one channel receiver: the event loop (a clone of
+//!   `AgentHandle::events`) and the output loop (the sidebar's
+//!   `SidebarOutput`). A failed upgrade and a channel that closes while the
+//!   session is open are logged with `err_log!`; both channels are closed by
+//!   `shutdown`, which ends the loops (logged as a debug line).
+//! - Each command runs in a task of its own (`glib::spawn_future_local`)
+//!   that holds the bridge, the target terminal and a `Weak<Session>`; its
+//!   `JoinHandle` is kept in the slot, and aborted on kill, release, restart,
+//!   end of the server and window close.
+
+use crate::agent::client::{self, AgentCommand, AgentEvent, AgentHandle, AgentStatus, PermissionChoice, TerminalRequest};
+use crate::agent::exec::{RunPhase, RunResult};
+use crate::agent::sidebar::{self, PermissionButton, Sidebar, SidebarOutput, SidebarState};
+use crate::agent::slots::{KillAction, Phase, Slots, NOT_CAPTURABLE_TEXT};
+use crate::pane;
+use crate::shared::Shared;
+use gtk4 as gtk;
+use gtk::glib;
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+
+/// Key of the session in the GObject data of its window. Only
+/// `Rc<Session>` is ever stored under it.
+const SESSION_KEY: &str = "opusdm-agent-session";
+
+/// Key of the "Allow always for this session" button of a permission row.
+/// Starts with a control character, which no ACP option id of a real
+/// server uses.
+const ALLOW_ALWAYS_KEY: &str = "\u{1}allow-always-for-this-session";
+
+/// Key of the "Deny" button, shown when the agent offers no reject option.
+const DENY_KEY: &str = "\u{1}deny";
+
+/// Label of the "Allow always for this session" button.
+const ALLOW_ALWAYS_LABEL: &str = "Allow always for this session";
+
+/// Label of the "Deny" button.
+const DENY_LABEL: &str = "Deny";
+
+/// Prefix of the tool rows of the terminal commands (the agent's own tool
+/// call ids never start with it).
+const TERMINAL_TOOL_PREFIX: &str = "opusdm-terminal-";
+
+/// Stop reason of a turn that ended normally (not shown).
+const END_TURN: &str = "EndTurn";
+
+/// Main context iterations after the first `TurnEnded` before the
+/// lifetime self-check runs.
+const TURN_CHECK_ITERATIONS: u32 = 100;
+
+/// Log tag of this module.
+const TAG: &str = "opusdm-terminal";
+
+/// What a permission answer sends back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The option id for `AgentCommand::Permission` (`None` cancels).
+    pub option_id: Option<String>,
+    /// What the conversation shows about the answer.
+    pub label: String,
+}
+
+/// The decisions of a session that do not need GTK: which events belong
+/// to the current session, whether a turn runs, and the permission policy.
+#[derive(Debug, Default)]
+pub struct Flow {
+    /// Set by a restart: events are of the replaced session until the next
+    /// `Status(Starting)`.
+    awaiting_start: bool,
+    /// A prompt was sent and its turn did not end yet.
+    turn_running: bool,
+    /// "Allow always for this session" was chosen: later permission
+    /// requests of this session get the first allow option at once. Never
+    /// stored; reset by a restart and by every new session.
+    allow_always: bool,
+    /// The first `TurnEnded` was seen (the lifetime check runs once).
+    first_turn_seen: bool,
+}
+
+impl Flow {
+    /// True when an event belongs to the current session. After a restart
+    /// every event is dropped until the next `Starting` (which is admitted).
+    pub fn admit(&mut self, is_starting: bool) -> bool {
+        if !self.awaiting_start { return true; }
+        if is_starting { self.awaiting_start = false; }
+        is_starting
+    }
+
+    /// A restart was asked. `expect_starting` is false when the new
+    /// session cannot spawn (empty command): the client then sends an
+    /// `Error` and no `Starting`, and that error must be shown.
+    pub fn restarting(&mut self, expect_starting: bool) {
+        self.awaiting_start = expect_starting;
+        self.turn_running = false;
+        self.allow_always = false;
+    }
+
+    /// A session (re)starts: no turn, no automatic permission.
+    pub fn new_session(&mut self) {
+        self.turn_running = false;
+        self.allow_always = false;
+    }
+
+    /// A prompt was sent.
+    pub fn prompt_sent(&mut self) {
+        self.turn_running = true;
+    }
+
+    /// The turn ended (or the session failed, which ends it too). True the
+    /// first time a turn ended normally (`first_turn`).
+    pub fn turn_ended(&mut self, first_turn: bool) -> bool {
+        self.turn_running = false;
+        if !first_turn || self.first_turn_seen { return false; }
+        self.first_turn_seen = true;
+        true
+    }
+
+    /// True while a turn runs.
+    pub fn turn_running(&self) -> bool {
+        self.turn_running
+    }
+
+    /// The answer given at once to a request with `options`, when "Allow
+    /// always for this session" was chosen: the first allow option. `None`
+    /// when the user must answer.
+    pub fn auto_answer(&self, options: &[PermissionChoice]) -> Option<String> {
+        if !self.allow_always { return None; }
+        options.iter().find(|o| o.allow).map(|o| o.id.clone())
+    }
+
+    /// The answer for the button `key` of a request with `options`. The
+    /// "Allow always" button answers with the first allow option and turns
+    /// the automatic answer on; "Deny" and an unknown key cancel.
+    pub fn answer(&mut self, key: &str, options: &[PermissionChoice]) -> Answer {
+        if key == DENY_KEY { return Answer { option_id: None, label: "denied".into() }; }
+        if key == ALLOW_ALWAYS_KEY {
+            let Some(first) = options.iter().find(|o| o.allow) else { return Answer { option_id: None, label: "denied (no allow option)".into() } };
+            self.allow_always = true;
+            return Answer { option_id: Some(first.id.clone()), label: format!("{} (always, for this session)", first.label) };
+        }
+        match options.iter().find(|o| o.id == key) {
+            Some(option) => Answer { option_id: Some(option.id.clone()), label: option.label.clone() },
+            None => Answer { option_id: None, label: "denied (unknown answer)".into() },
+        }
+    }
+}
+
+/// The buttons of a permission row: the agent's options, then "Allow
+/// always for this session" when one option allows, then "Deny" when no
+/// option rejects (the request is then cancelled).
+pub fn permission_buttons(options: &[PermissionChoice]) -> Vec<PermissionButton> {
+    let mut buttons: Vec<PermissionButton> = options.iter().map(|o| PermissionButton { key: o.id.clone(), label: o.label.clone() }).collect();
+    if options.iter().any(|o| o.allow) { buttons.push(PermissionButton { key: ALLOW_ALWAYS_KEY.into(), label: ALLOW_ALWAYS_LABEL.into() }); }
+    if !options.iter().any(|o| !o.allow) { buttons.push(PermissionButton { key: DENY_KEY.into(), label: DENY_LABEL.into() }); }
+    buttons
+}
+
+/// The state shown for `status`, given the one shown now: a disconnection
+/// right after an error keeps the error.
+pub fn status_state(shown: SidebarState, status: AgentStatus) -> SidebarState {
+    match status {
+        AgentStatus::Starting => SidebarState::Starting,
+        AgentStatus::Ready => SidebarState::Ready,
+        AgentStatus::Disconnected if shown == SidebarState::Error => SidebarState::Error,
+        AgentStatus::Disconnected => SidebarState::Disconnected,
+    }
+}
+
+/// Status and detail of the tool row of a finished command.
+pub fn result_row(result: &Result<RunResult, String>) -> (String, String) {
+    let r = match result {
+        Ok(r) => r,
+        Err(e) => return ("failed".into(), e.clone()),
+    };
+    let mut detail = if !r.capturable {
+        NOT_CAPTURABLE_TEXT.to_string()
+    } else if r.output.is_empty() {
+        "(no output)".to_string()
+    } else {
+        r.output.clone()
+    };
+    if r.truncated { detail.push_str("\n[the start of the output was lost]"); }
+    (format!("exit {}", r.exit_code), detail)
+}
+
+/// Status shown in the tool row of a command in `phase`.
+fn _phase_status(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Queued => "queued",
+        Phase::Waiting => "waiting for the prompt",
+        Phase::Typed => "running",
+    }
+}
+
+/// The note added to a command whose requested directory is not the one
+/// of the terminal (`None` when they match or none was requested): the
+/// command runs where the shell is, it is never changed behind the owner.
+pub fn cwd_note(requested: Option<&Path>, terminal: Option<&Path>) -> Option<String> {
+    let requested = requested?;
+    if terminal == Some(requested) { return None; }
+    Some(format!("The agent asked for the directory {}; the command runs in the current directory of the terminal.", requested.display()))
+}
+
+/// A permission request shown in the sidebar.
+struct PendingPermission {
+    title: String,
+    options: Vec<PermissionChoice>,
+}
+
+/// The GTK side of one command: its terminal and the task running it.
+struct SlotTask {
+    term: glib::WeakRef<vte4::Terminal>,
+    task: Option<glib::JoinHandle<()>>,
+}
+
+impl SlotTask {
+    /// Abort the task, if it still runs (dropping its future cancels the
+    /// run safely, see `Bridge::run`).
+    fn abort(&mut self) {
+        if let Some(task) = self.task.take() { task.abort(); }
+    }
+}
+
+/// The agent session of one window.
+pub struct Session {
+    shared: Rc<Shared>,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
+    sidebar: Rc<Sidebar>,
+    /// The client; `None` once the session was shut down.
+    handle: RefCell<Option<AgentHandle>>,
+    flow: RefCell<Flow>,
+    slots: RefCell<Slots<SlotTask>>,
+    permissions: RefCell<HashMap<u64, PendingPermission>>,
+    /// Clones of the receivers of the two loops, closed by `shutdown`.
+    events_rx: async_channel::Receiver<AgentEvent>,
+    output_rx: async_channel::Receiver<SidebarOutput>,
+    /// Set by `shutdown`.
+    closed: Cell<bool>,
+}
+
+/// The session of `window`, if one was started.
+pub fn attached(window: &gtk::ApplicationWindow) -> Option<Rc<Session>> {
+    // SAFETY: SESSION_KEY only ever holds an `Rc<Session>` (set in `start`),
+    // and the pointer is used at once on the GTK thread while `window` keeps
+    // the data alive.
+    unsafe { window.data::<Rc<Session>>(SESSION_KEY).map(|p| p.as_ref().clone()) }
+}
+
+/// Start the agent session of `window` for its freshly built `sidebar`:
+/// spawn the server in the directory of the target terminal, store the
+/// session in the window, start both loops and stop it all when the
+/// window closes. `None` (logged) when the sidebar's output was taken.
+pub fn start(shared: &Rc<Shared>, window: &gtk::ApplicationWindow, sidebar: &Rc<Sidebar>) -> Option<Rc<Session>> {
+    let Some(output_rx) = sidebar.take_output() else {
+        opusdm_ipc::err_log!(TAG, "agent: the sidebar output was already taken, no session started");
+        return None;
+    };
+    let config = shared.config().agent;
+    let cwd = _start_cwd(sidebar);
+    opusdm_ipc::debug_log!(TAG, "agent: starting {:?} in {}", config.resolved().0, cwd.display());
+    let handle = client::start(&config, cwd);
+    let events_rx = handle.events.clone();
+    let session = Rc::new(Session {
+        shared: shared.clone(),
+        window: window.downgrade(),
+        sidebar: sidebar.clone(),
+        handle: RefCell::new(Some(handle)),
+        flow: RefCell::new(Flow::default()),
+        slots: RefCell::new(Slots::default()),
+        permissions: RefCell::new(HashMap::new()),
+        events_rx: events_rx.clone(),
+        output_rx: output_rx.clone(),
+        closed: Cell::new(false),
+    });
+    // SAFETY: SESSION_KEY is private to this module and only holds this type.
+    unsafe { window.set_data(SESSION_KEY, session.clone()) };
+    _spawn_event_loop(&session, events_rx);
+    _spawn_output_loop(&session, output_rx);
+    let weak = Rc::downgrade(&session);
+    window.connect_close_request(move |_| {
+        match weak.upgrade() {
+            Some(session) => session.shutdown("the window was closed"),
+            None => opusdm_ipc::err_log!(TAG, "agent: window closed but its session is already gone, nothing to stop"),
+        }
+        glib::Propagation::Proceed
+    });
+    let weak = Rc::downgrade(&session);
+    shared.app.connect_shutdown(move |_| match weak.upgrade() {
+        Some(session) => session.shutdown("the application is shutting down"),
+        None => opusdm_ipc::err_log!(TAG, "agent: application shutdown but a session is already gone, nothing to stop"),
+    });
+    Some(session)
+}
+
+/// The directory the session starts in: the one of the target terminal,
+/// else `$HOME`, else the directory of this process. Logged.
+fn _start_cwd(sidebar: &Sidebar) -> PathBuf {
+    if let Some(dir) = sidebar.target_terminal().and_then(|t| pane::working_directory(&t)) {
+        opusdm_ipc::debug_log!(TAG, "agent: session directory {} (target terminal)", dir.display());
+        return dir;
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        opusdm_ipc::err_log!(TAG, "agent: no directory known for the target terminal, the session starts in $HOME");
+        return PathBuf::from(home);
+    }
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    opusdm_ipc::err_log!(TAG, "agent: no target terminal directory and no $HOME, the session starts in {}", dir.display());
+    dir
+}
+
+/// Read the client's events until the channel closes.
+fn _spawn_event_loop(session: &Rc<Session>, events: async_channel::Receiver<AgentEvent>) {
+    let weak = Rc::downgrade(session);
+    glib::spawn_future_local(async move {
+        while let Ok(event) = events.recv().await {
+            let Some(session) = weak.upgrade() else {
+                opusdm_ipc::err_log!(TAG, "agent: the session is gone, event {event:?} dropped and the event loop ends");
+                return;
+            };
+            session._on_event(event);
+        }
+        _loop_ended(&weak, "event");
+    });
+}
+
+/// Read the user's actions until the channel closes.
+fn _spawn_output_loop(session: &Rc<Session>, output: async_channel::Receiver<SidebarOutput>) {
+    let weak = Rc::downgrade(session);
+    glib::spawn_future_local(async move {
+        while let Ok(action) = output.recv().await {
+            let Some(session) = weak.upgrade() else {
+                opusdm_ipc::err_log!(TAG, "agent: the session is gone, {action:?} dropped and the sidebar loop ends");
+                return;
+            };
+            session._on_output(action);
+        }
+        _loop_ended(&weak, "sidebar");
+    });
+}
+
+/// Log the end of a loop: expected after `shutdown`, an error otherwise.
+fn _loop_ended(session: &Weak<Session>, which: &str) {
+    match session.upgrade() {
+        Some(s) if s.closed.get() => opusdm_ipc::debug_log!(TAG, "agent: the {which} loop ended with its session"),
+        Some(_) => opusdm_ipc::err_log!(TAG, "agent: the {which} channel closed while the session is open, the {which} loop ends"),
+        None => opusdm_ipc::err_log!(TAG, "agent: the {which} loop ended and its session is gone"),
+    }
+}
+
+impl Session {
+    /// Stop the session for good: `Shutdown` to the client, the handle
+    /// dropped (the server's process group is killed at once), the command
+    /// tasks dropped, both loops ended. A second call does nothing.
+    pub fn shutdown(&self, reason: &str) {
+        if self.closed.replace(true) { return; }
+        let handle = self.handle.borrow_mut().take();
+        if let Some(handle) = handle {
+            let pid = handle.server_pid();
+            if handle.commands.try_send(AgentCommand::Shutdown).is_err() { opusdm_ipc::debug_log!(TAG, "agent: the session had already ended"); }
+            drop(handle);
+            opusdm_ipc::debug_log!(TAG, "agent: session stopped ({reason}), server group {pid:?} killed");
+        }
+        self._forget_slots("the agent session was stopped");
+        self.permissions.borrow_mut().clear();
+        self.events_rx.close();
+        self.output_rx.close();
+    }
+
+    /// True once `shutdown` ran.
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    /// Send `command` to the client. False (shown and logged) when the
+    /// session was shut down or its thread ended.
+    fn _send(&self, command: AgentCommand) -> bool {
+        let sent = match self.handle.borrow().as_ref() {
+            Some(handle) => handle.commands.try_send(command).map_err(|e| format!("{e}")),
+            None => Err("the session was stopped".to_string()),
+        };
+        let Err(e) = sent else { return true };
+        opusdm_ipc::err_log!(TAG, "agent: command not delivered ({e})");
+        self.sidebar.show_error("The agent is not running: press Restart");
+        false
+    }
+
+    /// Handle one action of the user.
+    fn _on_output(self: &Rc<Self>, action: SidebarOutput) {
+        match action {
+            SidebarOutput::Prompt(text) => {
+                if !self._send(AgentCommand::Prompt(text)) { return; }
+                self.flow.borrow_mut().prompt_sent();
+                self.sidebar.set_turn_running(true);
+            }
+            SidebarOutput::Stop => {
+                if !self.flow.borrow().turn_running() { return; }
+                self._send(AgentCommand::Cancel);
+            }
+            SidebarOutput::Restart => self._restart(),
+            SidebarOutput::Permission { id, key } => self._answer_permission(id, &key),
+        }
+    }
+
+    /// Replace the session with a new one (same window, new server).
+    fn _restart(&self) {
+        let config = self.shared.config().agent;
+        let cwd = _start_cwd(&self.sidebar);
+        let mut handle = self.handle.borrow_mut();
+        let Some(handle) = handle.as_mut() else {
+            opusdm_ipc::err_log!(TAG, "agent: Restart on a session that was stopped, ignored");
+            return;
+        };
+        self.flow.borrow_mut().restarting(!config.resolved().0.trim().is_empty());
+        self._end_turn_ui();
+        self._forget_slots("the agent was restarted");
+        self.sidebar.append_note("Restarting the agent");
+        opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
+        handle.restart(&config, cwd);
+    }
+
+    /// Answer permission request `id` with the button `key`.
+    fn _answer_permission(&self, id: u64, key: &str) {
+        self.sidebar.remove_permission(id);
+        let Some(pending) = self.permissions.borrow_mut().remove(&id) else {
+            opusdm_ipc::err_log!(TAG, "agent: answer to permission request {id} that is no longer pending, ignored");
+            return;
+        };
+        let answer = self.flow.borrow_mut().answer(key, &pending.options);
+        self.sidebar.append_note(&format!("{}: {}", pending.title, answer.label));
+        self._send(AgentCommand::Permission { id, option_id: answer.option_id });
+    }
+
+    /// The turn is over for the UI: input enabled, Stop insensitive, open
+    /// permission rows removed, the text block closed.
+    fn _end_turn_ui(&self) {
+        self.sidebar.set_turn_running(false);
+        self.sidebar.end_agent_block();
+        self.sidebar.clear_permissions();
+        self.permissions.borrow_mut().clear();
+    }
+
+    /// Handle one event of the client.
+    fn _on_event(self: &Rc<Self>, event: AgentEvent) {
+        let starting = matches!(event, AgentEvent::Status(AgentStatus::Starting));
+        if !self.flow.borrow_mut().admit(starting) {
+            opusdm_ipc::debug_log!(TAG, "agent: event of a replaced session ignored: {event:?}");
+            return;
+        }
+        match event {
+            AgentEvent::Status(status) => self._on_status(status),
+            AgentEvent::Text(text) => self.sidebar.append_agent_text(&text),
+            AgentEvent::Thought(text) => self.sidebar.append_thought_text(&text),
+            AgentEvent::ToolCall { id, title, status } => self.sidebar.set_tool_call(&id, &title, &status),
+            AgentEvent::Permission { id, title, options } => self._on_permission(id, title, options),
+            AgentEvent::TurnEnded(reason) => {
+                opusdm_ipc::debug_log!(TAG, "agent: turn ended ({reason}); {} conversation rows, {} terminals", self.sidebar.row_count(), self.slots.borrow().len());
+                let first = self.flow.borrow_mut().turn_ended(true);
+                self._end_turn_ui();
+                if reason != END_TURN { self.sidebar.append_note(&format!("Turn ended: {reason}")); }
+                if first { self._schedule_turn_check(); }
+            }
+            AgentEvent::Error(message) => {
+                opusdm_ipc::err_log!(TAG, "agent: {message}");
+                self.flow.borrow_mut().turn_ended(false);
+                self._end_turn_ui();
+                self.sidebar.show_error(&message);
+            }
+            AgentEvent::Terminal(request) => self._on_terminal(request),
+        }
+    }
+
+    /// A status change: a new session or a disconnection ends what was
+    /// running (the client sends no `TurnEnded` when the server dies).
+    fn _on_status(&self, status: AgentStatus) {
+        match status {
+            AgentStatus::Starting => {
+                self.flow.borrow_mut().new_session();
+                self._end_turn_ui();
+                self._forget_slots("a new agent session started");
+            }
+            AgentStatus::Ready => {}
+            AgentStatus::Disconnected => {
+                opusdm_ipc::debug_log!(TAG, "agent: disconnected");
+                self.flow.borrow_mut().turn_ended(false);
+                self._end_turn_ui();
+                self._forget_slots("the agent disconnected");
+            }
+        }
+        self.sidebar.set_state(status_state(self.sidebar.state(), status));
+    }
+
+    /// A permission request: answered at once after "Allow always for this
+    /// session" (and said so in the conversation), else shown.
+    fn _on_permission(&self, id: u64, title: String, options: Vec<PermissionChoice>) {
+        let auto = self.flow.borrow().auto_answer(&options);
+        if let Some(option_id) = auto {
+            self.sidebar.append_note(&format!("{title}: allowed (always, for this session)"));
+            self._send(AgentCommand::Permission { id, option_id: Some(option_id) });
+            return;
+        }
+        self.sidebar.add_permission(id, &title, &permission_buttons(&options));
+        self.permissions.borrow_mut().insert(id, PendingPermission { title, options });
+    }
+
+    /// Forget every command (the session they belong to is over): tasks
+    /// aborted, waiters answered with `reason`. A command already typed
+    /// keeps running in its terminal, in front of the owner (said so).
+    fn _forget_slots(&self, reason: &str) {
+        if self.slots.borrow().is_empty() { return; }
+        let drained = self.slots.borrow_mut().drain(reason);
+        for (id, mut task, action) in drained {
+            task.abort();
+            if action == KillAction::Interrupt {
+                self.sidebar.set_tool_call(&_tool_id(id), "", "left running in the terminal");
+                opusdm_ipc::err_log!(TAG, "agent: terminal {id} forgotten while its command runs ({reason}); it keeps running in the terminal");
+            } else if action == KillAction::Abort {
+                self.sidebar.set_tool_call(&_tool_id(id), "", "not run");
+            }
+        }
+        self.sidebar.set_waiting(false);
+    }
+
+    /// Serve a terminal request of the agent.
+    fn _on_terminal(self: &Rc<Self>, request: TerminalRequest) {
+        match request {
+            TerminalRequest::Create { command, cwd, reply } => {
+                let result = self._create(command, cwd);
+                if let Err(e) = &result {
+                    opusdm_ipc::err_log!(TAG, "agent: terminal request refused: {e}");
+                    self.sidebar.append_error(&format!("Command not run: {e}"));
+                }
+                if reply.try_send(result).is_err() { opusdm_ipc::err_log!(TAG, "agent: the terminal/create request was gone before its answer"); }
+            }
+            TerminalRequest::Output { terminal_id, reply } => {
+                let result = self.slots.borrow().output(terminal_id);
+                if let Err(e) = &result { opusdm_ipc::err_log!(TAG, "agent: terminal/output of {terminal_id}: {e}"); }
+                if reply.try_send(result).is_err() { opusdm_ipc::err_log!(TAG, "agent: the terminal/output request was gone before its answer"); }
+            }
+            TerminalRequest::WaitForExit { terminal_id, reply } => self.slots.borrow_mut().wait(terminal_id, reply),
+            TerminalRequest::Kill { terminal_id } => {
+                let action = self.slots.borrow_mut().kill(terminal_id);
+                self._stop_slot(terminal_id, action, "killed");
+            }
+            TerminalRequest::Release { terminal_id } => {
+                let released = self.slots.borrow_mut().release(terminal_id);
+                match released {
+                    Ok((mut task, action)) => {
+                        if action == KillAction::Interrupt { self._interrupt(terminal_id, &task.term); }
+                        task.abort();
+                        if action == KillAction::Abort { self.sidebar.set_tool_call(&_tool_id(terminal_id), "", "released before it ran"); }
+                        self._refresh_waiting();
+                    }
+                    Err(e) => opusdm_ipc::err_log!(TAG, "agent: terminal/release: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Act on the kill of slot `id`.
+    fn _stop_slot(&self, id: u64, action: Result<KillAction, String>, what: &str) {
+        match action {
+            Ok(KillAction::Nothing) => opusdm_ipc::debug_log!(TAG, "agent: terminal {id} {what} after it ended"),
+            Ok(KillAction::Interrupt) => {
+                let term = self.slots.borrow_mut().data_mut(id).map(|t| t.term.clone());
+                match term {
+                    Some(term) => self._interrupt(id, &term),
+                    None => opusdm_ipc::err_log!(TAG, "agent: terminal {id} vanished while it was {what}"),
+                }
+            }
+            Ok(KillAction::Abort) => {
+                if let Some(task) = self.slots.borrow_mut().data_mut(id) { task.abort(); }
+                self.sidebar.set_tool_call(&_tool_id(id), "", "killed before it ran");
+                self._refresh_waiting();
+            }
+            Err(e) => {
+                opusdm_ipc::err_log!(TAG, "agent: terminal/kill: {e}");
+                self.sidebar.append_error(&format!("Kill refused: {e}"));
+            }
+        }
+    }
+
+    /// Send Ctrl+C to the terminal of slot `id`.
+    fn _interrupt(&self, id: u64, term: &glib::WeakRef<vte4::Terminal>) {
+        let Some(term) = term.upgrade() else {
+            opusdm_ipc::err_log!(TAG, "agent: the terminal of command {id} is gone, nothing to interrupt");
+            return;
+        };
+        match self.shared.bridge() {
+            Ok(bridge) => bridge.interrupt(&term),
+            Err(e) => opusdm_ipc::err_log!(TAG, "agent: cannot interrupt command {id}: {e}"),
+        }
+        self.sidebar.set_tool_call(&_tool_id(id), "", "interrupted (Ctrl+C)");
+    }
+
+    /// `terminal/create`: check the command, pick the target terminal now,
+    /// allocate the id and queue the run. The id is returned at once; the
+    /// command runs when the prompt of the terminal is free.
+    fn _create(self: &Rc<Self>, command: String, cwd: Option<PathBuf>) -> Result<u64, String> {
+        if command.trim().is_empty() { return Err("the agent sent an empty command".into()); }
+        let term = self.sidebar.target_terminal().ok_or("this window has no terminal to run the command in")?;
+        let bridge = self.shared.bridge()?;
+        let id = self.slots.borrow_mut().create(&command, SlotTask { term: term.downgrade(), task: None });
+        let tool = _tool_id(id);
+        self.sidebar.set_tool_call(&tool, &format!("$ {command}"), _phase_status(Phase::Queued));
+        if let Some(note) = cwd_note(cwd.as_deref(), pane::working_directory(&term).as_deref()) {
+            opusdm_ipc::debug_log!(TAG, "agent: {note}");
+            self.sidebar.set_tool_call_detail(&tool, &note);
+        }
+        let weak = Rc::downgrade(self);
+        let task = glib::spawn_future_local(async move {
+            let report = {
+                let weak = weak.clone();
+                move |phase: RunPhase| match weak.upgrade() {
+                    Some(session) => session._on_phase(id, phase),
+                    None => opusdm_ipc::err_log!(TAG, "agent: command {id} reached {phase:?} but its session is gone"),
+                }
+            };
+            let result = bridge.run(&term, &command, &report).await;
+            match weak.upgrade() {
+                Some(session) => session._on_finished(id, result),
+                None => opusdm_ipc::err_log!(TAG, "agent: command {id} ended but its session is gone, result dropped"),
+            }
+        });
+        match self.slots.borrow_mut().data_mut(id) {
+            Some(slot) => slot.task = Some(task),
+            None => {
+                opusdm_ipc::err_log!(TAG, "agent: terminal {id} vanished right after its creation, its run is stopped");
+                task.abort();
+            }
+        }
+        Ok(id)
+    }
+
+    /// A command moved to `phase`.
+    fn _on_phase(&self, id: u64, phase: RunPhase) {
+        let phase = match phase {
+            RunPhase::Waiting => Phase::Waiting,
+            RunPhase::Typed => Phase::Typed,
+        };
+        if !self.slots.borrow_mut().set_phase(id, phase) { opusdm_ipc::err_log!(TAG, "agent: phase {phase:?} of terminal {id}, which is unknown or finished"); }
+        self.sidebar.set_tool_call(&_tool_id(id), "", _phase_status(phase));
+        self._refresh_waiting();
+    }
+
+    /// A command ended: record it, show its result (an error also as an
+    /// error row; the bridge logged it).
+    fn _on_finished(&self, id: u64, result: Result<RunResult, String>) {
+        let (status, detail) = result_row(&result);
+        let tool = _tool_id(id);
+        self.sidebar.set_tool_call(&tool, "", &status);
+        self.sidebar.set_tool_call_detail(&tool, &detail);
+        if let Err(e) = &result {
+            let command = self.slots.borrow().command(id).unwrap_or_default().to_string();
+            self.sidebar.append_error(&format!("Command `{command}` failed: {e}"));
+        }
+        let used = self.slots.borrow_mut().finish(id, result);
+        if !used { opusdm_ipc::err_log!(TAG, "agent: terminal {id} ended after it was killed or released, its result is not used"); }
+        if let Some(slot) = self.slots.borrow_mut().data_mut(id) { slot.task = None; }
+        self._refresh_waiting();
+    }
+
+    /// Show the "waiting for the prompt" note while a command waits.
+    fn _refresh_waiting(&self) {
+        let waiting = self.slots.borrow().waiting_count() > 0;
+        self.sidebar.set_waiting(waiting);
+    }
+
+    /// After the first turn and `TURN_CHECK_ITERATIONS` main context
+    /// iterations, check that the window, the sidebar and the session are
+    /// still alive and connected (the lesson of commit `5be25d9`); log
+    /// loudly otherwise, and the pass with `OPUSDM_DEBUG`.
+    fn _schedule_turn_check(self: &Rc<Self>) {
+        let window = self.window.clone();
+        let sidebar = Rc::downgrade(&self.sidebar);
+        let session = Rc::downgrade(self);
+        let mut left = TURN_CHECK_ITERATIONS;
+        glib::idle_add_local(move || {
+            left -= 1;
+            if left > 0 { return glib::ControlFlow::Continue; }
+            match _turn_check(&window, &sidebar, &session) {
+                Ok(note) => opusdm_ipc::debug_log!(TAG, "agent session self-check after the first turn passed: {note}"),
+                Err(e) => opusdm_ipc::err_log!(TAG, "agent session self-check after the first turn FAILED: {e}"),
+            }
+            glib::ControlFlow::Break
+        });
+    }
+}
+
+/// The check of `_schedule_turn_check`: the sidebar check, plus the window
+/// still owning this live session, which still has its client.
+fn _turn_check(window: &glib::WeakRef<gtk::ApplicationWindow>, sidebar: &Weak<Sidebar>, session: &Weak<Session>) -> Result<&'static str, String> {
+    let note = sidebar::self_check(window, sidebar)?;
+    if note != sidebar::SELF_CHECK_ALIVE { return Ok(note); }
+    let window = window.upgrade().ok_or("the window is gone")?;
+    let session = session.upgrade().ok_or("the window is open but its agent session was dropped")?;
+    let owned = attached(&window).ok_or("the window does not own an agent session any more")?;
+    if !Rc::ptr_eq(&owned, &session) { return Err("the window owns a different agent session".into()); }
+    if session.is_closed() { return Err("the agent session was stopped while its window is open".into()); }
+    if session.handle.borrow().is_none() { return Err("the agent session lost its client".into()); }
+    Ok("window, sidebar, slot and agent session alive and connected")
+}
+
+/// Id of the tool row of terminal `id`.
+fn _tool_id(id: u64) -> String {
+    format!("{TERMINAL_TOOL_PREFIX}{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A permission option.
+    fn choice(id: &str, label: &str, allow: bool) -> PermissionChoice {
+        PermissionChoice { id: id.into(), label: label.into(), allow }
+    }
+
+    /// The options of a typical request.
+    fn options() -> Vec<PermissionChoice> {
+        vec![choice("reject", "Reject", false), choice("once", "Allow", true), choice("always", "Always allow", true)]
+    }
+
+    #[test]
+    fn the_buttons_are_the_options_plus_allow_always() {
+        let keys: Vec<String> = permission_buttons(&options()).into_iter().map(|b| b.key).collect();
+        assert_eq!(keys, ["reject", "once", "always", ALLOW_ALWAYS_KEY]);
+    }
+
+    #[test]
+    fn a_request_with_no_reject_option_gets_a_deny_button_and_no_allow_gets_no_allow_always() {
+        let keys: Vec<String> = permission_buttons(&[choice("ok", "Allow", true)]).into_iter().map(|b| b.key).collect();
+        assert_eq!(keys, ["ok", ALLOW_ALWAYS_KEY, DENY_KEY]);
+        let keys: Vec<String> = permission_buttons(&[choice("no", "Reject", false)]).into_iter().map(|b| b.key).collect();
+        assert_eq!(keys, ["no"]);
+    }
+
+    #[test]
+    fn a_button_answers_with_its_option_and_deny_cancels() {
+        let mut flow = Flow::default();
+        assert_eq!(flow.answer("once", &options()).option_id.as_deref(), Some("once"));
+        assert_eq!(flow.answer("reject", &options()).option_id.as_deref(), Some("reject"));
+        assert_eq!(flow.answer(DENY_KEY, &options()).option_id, None);
+        assert_eq!(flow.answer("bogus", &options()).option_id, None);
+        assert_eq!(flow.auto_answer(&options()), None, "no plain answer turns the automatic answer on");
+    }
+
+    #[test]
+    fn allow_always_answers_with_the_first_allow_option_now_and_later() {
+        let mut flow = Flow::default();
+        let answer = flow.answer(ALLOW_ALWAYS_KEY, &options());
+        assert_eq!(answer.option_id.as_deref(), Some("once"));
+        assert_eq!(flow.auto_answer(&options()).as_deref(), Some("once"));
+        let other = [choice("r", "Reject", false), choice("a", "Yes", true)];
+        assert_eq!(flow.auto_answer(&other).as_deref(), Some("a"));
+        assert_eq!(flow.auto_answer(&[choice("r", "Reject", false)]), None, "a request with no allow option still asks");
+    }
+
+    #[test]
+    fn allow_always_is_forgotten_on_restart_and_on_a_new_session() {
+        let mut flow = Flow::default();
+        flow.answer(ALLOW_ALWAYS_KEY, &options());
+        flow.restarting(true);
+        assert_eq!(flow.auto_answer(&options()), None);
+        flow.answer(ALLOW_ALWAYS_KEY, &options());
+        flow.new_session();
+        assert_eq!(flow.auto_answer(&options()), None);
+    }
+
+    #[test]
+    fn allow_always_with_no_allow_option_cancels_and_stays_off() {
+        let mut flow = Flow::default();
+        assert_eq!(flow.answer(ALLOW_ALWAYS_KEY, &[choice("r", "Reject", false)]).option_id, None);
+        assert_eq!(flow.auto_answer(&options()), None);
+    }
+
+    #[test]
+    fn after_a_restart_events_wait_for_the_next_starting() {
+        let mut flow = Flow::default();
+        assert!(flow.admit(false), "the first session is admitted from its first event");
+        flow.restarting(true);
+        assert!(!flow.admit(false), "a stale event of the replaced session");
+        assert!(flow.admit(true), "the new session's Starting");
+        assert!(flow.admit(false));
+    }
+
+    #[test]
+    fn a_restart_that_cannot_spawn_keeps_its_error_visible() {
+        let mut flow = Flow::default();
+        flow.restarting(false);
+        assert!(flow.admit(false), "the Error of an empty command comes with no Starting");
+    }
+
+    #[test]
+    fn the_turn_runs_from_the_prompt_to_its_end_or_a_failure() {
+        let mut flow = Flow::default();
+        flow.prompt_sent();
+        assert!(flow.turn_running());
+        assert!(!flow.turn_ended(false), "a failure is not the first turn");
+        assert!(!flow.turn_running());
+        flow.prompt_sent();
+        assert!(flow.turn_ended(true), "the first normal end");
+        flow.prompt_sent();
+        assert!(!flow.turn_ended(true), "only once");
+        flow.prompt_sent();
+        flow.restarting(true);
+        assert!(!flow.turn_running(), "a restart ends the turn");
+    }
+
+    #[test]
+    fn a_disconnection_after_an_error_keeps_the_error_state() {
+        assert_eq!(status_state(SidebarState::Error, AgentStatus::Disconnected), SidebarState::Error);
+        assert_eq!(status_state(SidebarState::Ready, AgentStatus::Disconnected), SidebarState::Disconnected);
+        assert_eq!(status_state(SidebarState::Error, AgentStatus::Starting), SidebarState::Starting);
+        assert_eq!(status_state(SidebarState::Starting, AgentStatus::Ready), SidebarState::Ready);
+    }
+
+    #[test]
+    fn a_result_row_shows_the_exit_code_and_the_output() {
+        let ok = |output: &str, truncated, capturable| Ok(RunResult { output: output.into(), truncated, exit_code: 2, capturable });
+        assert_eq!(result_row(&ok("x", false, true)), ("exit 2".into(), "x".into()));
+        assert_eq!(result_row(&ok("", false, true)).1, "(no output)");
+        assert_eq!(result_row(&ok("", false, false)).1, NOT_CAPTURABLE_TEXT);
+        assert!(result_row(&ok("tail", true, true)).1.ends_with("[the start of the output was lost]"));
+        assert_eq!(result_row(&Err("the terminal was closed".into())), ("failed".into(), "the terminal was closed".into()));
+    }
+
+    #[test]
+    fn a_requested_directory_other_than_the_terminals_is_noted() {
+        assert_eq!(cwd_note(None, Some(Path::new("/tmp"))), None);
+        assert_eq!(cwd_note(Some(Path::new("/tmp")), Some(Path::new("/tmp"))), None);
+        assert!(cwd_note(Some(Path::new("/srv")), Some(Path::new("/tmp"))).unwrap().contains("/srv"));
+        assert!(cwd_note(Some(Path::new("/srv")), None).is_some());
+    }
+}

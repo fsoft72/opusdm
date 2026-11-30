@@ -34,7 +34,6 @@
 use crate::agent::done::{socket_path, DoneListener};
 use crate::agent::screen::{extract_output, Captured, StartMark, OUTPUT_LINE_CAP};
 use crate::agent::wrap::{helper_marker, wrap_command, ShellKind};
-use crate::shared::Shared;
 use futures::channel::oneshot;
 use gtk4 as gtk;
 use gtk::glib;
@@ -42,7 +41,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vte4::prelude::*;
 
@@ -341,9 +340,6 @@ impl Waiters {
 /// output. One per process (it owns the one done socket of the process):
 /// get it from `Shared::bridge`.
 pub struct Bridge {
-    /// The process state. Weak: `Shared` owns the bridge, a strong reference
-    /// would be a cycle that keeps the socket file after the last window.
-    shared: Weak<Shared>,
     /// The done socket, until `close` (or the drop of the bridge) stops its
     /// thread and removes the file.
     listener: RefCell<Option<DoneListener>>,
@@ -358,7 +354,7 @@ pub struct Bridge {
 impl Bridge {
     /// Bind the done socket of this process under `$XDG_RUNTIME_DIR` and
     /// start handing the exit codes to the runs.
-    pub fn new(shared: Rc<Shared>) -> Result<Bridge, String> {
+    pub fn new() -> Result<Bridge, String> {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|d| !d.is_empty())
             .ok_or("XDG_RUNTIME_DIR is not set: the agent has nowhere to put its socket")?;
@@ -366,7 +362,7 @@ impl Bridge {
         let listener = DoneListener::bind(&socket)?;
         let waiters = Rc::new(Waiters::default());
         _spawn_dispatch(listener.rx(), waiters.clone());
-        Ok(Bridge { shared: Rc::downgrade(&shared), listener: RefCell::new(Some(listener)), socket, next_id: Cell::new(1), waiters })
+        Ok(Bridge { listener: RefCell::new(Some(listener)), socket, next_id: Cell::new(1), waiters })
     }
 
     /// Stop the done socket and remove its file (at application shutdown).
@@ -377,11 +373,6 @@ impl Bridge {
         if listener.is_none() { return; }
         drop(listener);
         opusdm_ipc::debug_log!(TAG, "agent: done socket {} closed", self.socket.display());
-    }
-
-    /// Path of the done socket.
-    pub fn socket(&self) -> &Path {
-        &self.socket
     }
 
     /// Send Ctrl+C to `term` (to stop a command started by `run`).
@@ -434,11 +425,6 @@ impl Bridge {
         _settle(term).await;
         let marker = helper_marker(id);
         Ok(_read_result(term, &mark, &marker, typed.lines().count(), exit_code, seen))
-    }
-
-    /// The process state, while it exists.
-    pub fn shared(&self) -> Option<Rc<Shared>> {
-        self.shared.upgrade()
     }
 }
 
@@ -537,6 +523,7 @@ async fn _wait_done(term: &vte4::Terminal, mut rx: oneshot::Receiver<i32>, mark:
         }
     }
 }
+
 
 /// Update `seen` from the screen of `term` now. After a resize the row
 /// numbers changed, so the alternate screen check is no longer done.

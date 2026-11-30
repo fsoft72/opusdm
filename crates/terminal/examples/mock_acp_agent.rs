@@ -15,6 +15,17 @@
 //! - `slow`: streams `slow` and waits for `session/cancel`, then ends the turn
 //!   with `Cancelled`.
 //! - `exit`: writes a line on stderr and exits with code 3.
+//! - `run <shell line>`: like a real agent running bash: reports a tool call,
+//!   asks for permission (same options as `permission`), and when allowed
+//!   runs the line as `terminal-line` does and streams `exit <code>:
+//!   <output>`; when not, streams `denied`.
+//! - `run-kill <shell line>`: creates a terminal, waits 1.5 s, kills it, then
+//!   waits for its exit, reads the output, releases it and streams the result.
+//! - `peek <shell line>`: creates a terminal, reads its output at once (before
+//!   the end), then waits, reads again, releases it and streams both.
+//! - `stream <n>`: streams `n` small chunks (`w1 w2 ...`), then ends the turn.
+//! - `think`: streams a thought chunk, then a text chunk.
+//! - `hang`: streams `hanging` and never ends the turn, not even on cancel.
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! Arguments: `--exit-at-start` writes a line on stderr and exits with code 2
@@ -24,7 +35,7 @@
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateTerminalRequest, InitializeRequest, InitializeResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
+    KillTerminalRequest, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
     ReleaseTerminalRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
     TerminalOutputRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, WaitForTerminalExitRequest,
     WriteTextFileRequest,
@@ -39,6 +50,96 @@ const DIE_CODE: i32 = 3;
 const LINGER_SECONDS: u64 = 300;
 /// Id of the tool call of the `permission` prompt.
 const TOOL_ID: &str = "tool-1";
+/// How long `run-kill` lets the command run before the kill.
+const KILL_AFTER_MS: u64 = 1500;
+/// How long `hang` waits (never in practice).
+const HANG_SECONDS: u64 = 3600;
+
+/// Counter of the tool calls of `run`, for unique ids.
+static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A future that resolves after `ms` milliseconds, without blocking the
+/// connection (the executor has no timers: a helper thread wakes it).
+async fn pause(ms: u64) {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        let _ = tx.send_blocking(());
+    });
+    if rx.recv().await.is_err() { eprintln!("mock agent: the pause thread died"); }
+}
+
+/// Streams one thought chunk.
+fn think(connection: &ConnectionTo<Client>, session_id: &SessionId, text: &str) -> Result<()> {
+    let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::AgentThoughtChunk(chunk)))
+}
+
+/// Reports a status change of tool call `id`.
+fn tool_update(connection: &ConnectionTo<Client>, session_id: &SessionId, id: &str, status: ToolCallStatus) -> Result<()> {
+    let update = ToolCallUpdate::new(id.to_string(), ToolCallUpdateFields::new().status(status));
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCallUpdate(update)))
+}
+
+/// The `run` behaviour: tool call, permission, then the terminal.
+async fn run_with_permission(connection: &ConnectionTo<Client>, session_id: &SessionId, line: String) -> Result<()> {
+    let tool = format!("run-{}", RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let title = format!("Run {line}");
+    let call = ToolCall::new(tool.clone(), title.clone()).status(ToolCallStatus::Pending);
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
+    let options = vec![
+        PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+        PermissionOption::new("always", "Always allow", PermissionOptionKind::AllowAlways),
+        PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+    ];
+    let fields = ToolCallUpdateFields::new().title(title);
+    let request = RequestPermissionRequest::new(session_id.clone(), ToolCallUpdate::new(tool.clone(), fields), options);
+    let answer = connection.send_request(request).block_task().await?;
+    let allowed = matches!(&answer.outcome, RequestPermissionOutcome::Selected(selected) if ["allow", "always"].contains(&selected.option_id.to_string().as_str()));
+    if !allowed {
+        tool_update(connection, session_id, &tool, ToolCallStatus::Failed)?;
+        return say(connection, session_id, "denied");
+    }
+    tool_update(connection, session_id, &tool, ToolCallStatus::InProgress)?;
+    run_terminal(connection, session_id, line, Vec::new()).await?;
+    tool_update(connection, session_id, &tool, ToolCallStatus::Completed)
+}
+
+/// The `run-kill` behaviour.
+async fn run_and_kill(connection: &ConnectionTo<Client>, session_id: &SessionId, line: String) -> Result<()> {
+    let created = match connection.send_request(CreateTerminalRequest::new(session_id.clone(), line)).block_task().await {
+        Ok(created) => created,
+        Err(err) => return say(connection, session_id, &format!("refused: {err}")),
+    };
+    let id = created.terminal_id;
+    pause(KILL_AFTER_MS).await;
+    connection.send_request(KillTerminalRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    let exit = connection.send_request(WaitForTerminalExitRequest::new(session_id.clone(), id.clone())).block_task().await;
+    let output = connection.send_request(TerminalOutputRequest::new(session_id.clone(), id.clone())).block_task().await;
+    connection.send_request(ReleaseTerminalRequest::new(session_id.clone(), id)).block_task().await?;
+    let code = match exit {
+        Ok(exit) => exit.exit_status.exit_code.map_or_else(|| "none".to_string(), |code| code.to_string()),
+        Err(err) => format!("error ({err})"),
+    };
+    let output = output.map_or_else(|err| format!("error ({err})"), |o| o.output);
+    say(connection, session_id, &format!("killed, exit {code}: {output}"))
+}
+
+/// The `peek` behaviour.
+async fn peek_terminal(connection: &ConnectionTo<Client>, session_id: &SessionId, line: String) -> Result<()> {
+    let created = match connection.send_request(CreateTerminalRequest::new(session_id.clone(), line)).block_task().await {
+        Ok(created) => created,
+        Err(err) => return say(connection, session_id, &format!("refused: {err}")),
+    };
+    let id = created.terminal_id;
+    let before = connection.send_request(TerminalOutputRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    let exit = connection.send_request(WaitForTerminalExitRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    let after = connection.send_request(TerminalOutputRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    connection.send_request(ReleaseTerminalRequest::new(session_id.clone(), id)).block_task().await?;
+    let before_code = before.exit_status.and_then(|s| s.exit_code).map_or_else(|| "none".to_string(), |c| c.to_string());
+    let code = exit.exit_status.exit_code.map_or_else(|| "none".to_string(), |code| code.to_string());
+    say(connection, session_id, &format!("before: {:?} exit {before_code}; after: exit {code}: {}", before.output, after.output))
+}
 
 /// Returns the text of the first text block of a prompt.
 fn prompt_text(req: &PromptRequest) -> String {
@@ -92,8 +193,16 @@ async fn run_terminal(connection: &ConnectionTo<Client>, session_id: &SessionId,
         Err(err) => return say(connection, session_id, &format!("refused: {err}")),
     };
     let id = created.terminal_id;
-    let exit = connection.send_request(WaitForTerminalExitRequest::new(session_id.clone(), id.clone())).block_task().await?;
-    let output = connection.send_request(TerminalOutputRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    // Errors after the create are reported as text, like a real agent
+    // that goes on with its turn (and the client tests expect `exit`).
+    let exit = match connection.send_request(WaitForTerminalExitRequest::new(session_id.clone(), id.clone())).block_task().await {
+        Ok(exit) => exit,
+        Err(err) => return say(connection, session_id, &format!("wait failed: {err}")),
+    };
+    let output = match connection.send_request(TerminalOutputRequest::new(session_id.clone(), id.clone())).block_task().await {
+        Ok(output) => output,
+        Err(err) => return say(connection, session_id, &format!("output failed: {err}")),
+    };
     connection.send_request(ReleaseTerminalRequest::new(session_id.clone(), id)).block_task().await?;
     let code = exit.exit_status.exit_code.map_or_else(|| "none".to_string(), |code| code.to_string());
     say(connection, session_id, &format!("exit {code}: {}", output.output))
@@ -128,6 +237,23 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
         "terminal-line" => run_terminal(&connection, &session_id, rest.join(" "), Vec::new()).await?,
         "read" => read_file(&connection, &session_id, &rest.join(" ")).await?,
         "write" => write_file(&connection, &session_id, &rest.join(" ")).await?,
+        "run" => run_with_permission(&connection, &session_id, rest.join(" ")).await?,
+        "run-kill" => run_and_kill(&connection, &session_id, rest.join(" ")).await?,
+        "peek" => peek_terminal(&connection, &session_id, rest.join(" ")).await?,
+        "stream" => {
+            let count: usize = rest.first().and_then(|n| n.parse().ok()).unwrap_or(10);
+            for i in 1..=count {
+                say(&connection, &session_id, &format!("w{i} "))?;
+            }
+        }
+        "think" => {
+            think(&connection, &session_id, "thinking about it")?;
+            say(&connection, &session_id, "thought done")?;
+        }
+        "hang" => {
+            say(&connection, &session_id, "hanging")?;
+            pause(HANG_SECONDS * 1000).await;
+        }
         "slow" => {
             say(&connection, &session_id, "slow")?;
             if cancels.recv().await.is_err() { eprintln!("mock agent: the cancel channel closed"); }

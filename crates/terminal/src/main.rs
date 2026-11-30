@@ -33,8 +33,6 @@ window.opusdm-terminal notebook > header tab button { min-height: 0; min-width: 
 .agent-sidebar .agent-waiting { font-style: italic; opacity: 0.8; }
 .agent-sidebar .agent-permission { border: 1px solid alpha(#f39c12, 0.6); border-radius: 4px; padding: 4px 6px; }
 .agent-sidebar .agent-input { padding: 4px; }
-.agent-sidebar textview.agent-text, .agent-sidebar textview.agent-text > text,
-.agent-sidebar textview.agent-thought, .agent-sidebar textview.agent-thought > text { background: transparent; }
 .agent-sidebar .agent-thought { opacity: 0.7; font-style: italic; }
 .agent-sidebar .agent-note { opacity: 0.8; font-size: smaller; }
 ";

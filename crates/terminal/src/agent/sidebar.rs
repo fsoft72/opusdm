@@ -27,9 +27,9 @@
 //! permission request) goes out as a [`SidebarOutput`] over an unbounded
 //! `async_channel`. The owner takes the receiving end once with
 //! [`Sidebar::take_output`] and drives the sidebar back through its content
-//! methods (`append_agent_text`, `set_tool_call`, `set_state`, ...). In this
-//! task the owner is a stub ([`spawn_stub_owner`]) that answers every prompt
-//! with a fixed text; the ACP owner replaces it.
+//! methods (`append_agent_text`, `set_tool_call`, `set_state`, ...). The
+//! owner is the agent session of the window (`agent::session`), started
+//! when the sidebar is attached.
 
 use crate::actions::Action;
 use crate::agent::config::{AgentConfig, AgentServer};
@@ -64,9 +64,6 @@ pub const MAX_ROWS: usize = 500;
 /// `Rc<Sidebar>` is ever stored under it.
 const SIDEBAR_KEY: &str = "opusdm-agent-sidebar";
 
-/// Reply of the stub owner until the sidebar talks to an agent.
-const NOT_CONNECTED_REPLY: &str = "Agent not connected yet (Task 8b)";
-
 /// Hint under the input while no turn runs.
 const HINT_IDLE: &str = "Enter sends, Shift+Enter new line";
 
@@ -76,12 +73,18 @@ const HINT_BUSY: &str = "The agent is answering: Stop interrupts it";
 /// Text of the "waiting for the prompt" note.
 const WAITING_TEXT: &str = "Waiting for the prompt of the terminal (finish or clear the line you are typing)";
 
+/// Note of a passing self-check when everything is alive.
+pub const SELF_CHECK_ALIVE: &str = "window, sidebar and slot alive and connected";
+
 /// Delay of the self-check after the sidebar was attached.
 const SELF_CHECK_DELAY: Duration = Duration::from_secs(2);
 
 /// Distance from the bottom, in pixels, under which the conversation still
 /// counts as "at the bottom" and follows new content.
 const FOLLOW_SLACK: f64 = 16.0;
+
+/// Most buttons on one line of a permission row.
+const PERMISSION_BUTTONS_PER_LINE: u32 = 2;
 
 /// Smallest and largest height of the input, in pixels.
 const INPUT_HEIGHT: (i32, i32) = (56, 160);
@@ -158,9 +161,10 @@ impl BlockKind {
 }
 
 /// Text chunks waiting to be written into the conversation. Chunks of a
-/// streamed answer arrive one by one; they are collected here and written
-/// once per main loop iteration, so a long answer costs one append per
-/// iteration instead of one redraw of the whole text per chunk.
+/// streamed answer arrive one by one (often dozens per main loop
+/// iteration); they are collected here and written once per iteration, so
+/// the label of the block is laid out once per iteration instead of once
+/// per chunk.
 #[derive(Debug, Default)]
 struct Coalescer {
     /// Pending text by block kind, in arrival order; neighbours of the same
@@ -212,10 +216,13 @@ struct ToolRow {
     status: String,
 }
 
-/// The streamed text block at the end of the conversation.
+/// The streamed text block at the end of the conversation. A label (not a
+/// `TextView`, whose height is computed lazily: a new block was once seen
+/// with no height until the next layout) and its whole text.
 struct TextBlock {
     kind: BlockKind,
-    view: gtk::TextView,
+    label: gtk::Label,
+    text: String,
 }
 
 /// The sidebar of one terminal window.
@@ -355,11 +362,6 @@ impl Sidebar {
         Some(sidebar)
     }
 
-    /// The root widget of the sidebar.
-    pub fn widget(&self) -> &gtk::Box {
-        &self.root
-    }
-
     /// The receiving end of the user's actions. Returns it once; later
     /// calls get `None`.
     pub fn take_output(&self) -> Option<async_channel::Receiver<SidebarOutput>> {
@@ -477,11 +479,6 @@ impl Sidebar {
         self.hint.set_text(if running { HINT_BUSY } else { HINT_IDLE });
     }
 
-    /// True while a turn runs (see `set_turn_running`).
-    pub fn turn_running(&self) -> bool {
-        self.turn_running.get()
-    }
-
     /// Add a message of the user to the conversation.
     pub fn append_user_message(&self, text: &str) {
         let label = _message_label(text, "agent-user");
@@ -526,19 +523,23 @@ impl Sidebar {
         });
     }
 
-    /// Write the pending chunks into the text blocks, in order.
+    /// Write the pending chunks into the text blocks, in order: one
+    /// `set_text` per block and flush.
     fn _flush_text(&self) {
         let segments = self.pending.borrow_mut().take();
         for (kind, text) in segments {
-            let current = self.block.borrow().as_ref().filter(|b| b.kind == kind).map(|b| b.view.buffer());
-            match current {
-                Some(buffer) => buffer.insert(&mut buffer.end_iter(), &text),
-                None => {
-                    let view = _text_block(&text, kind);
-                    self._push_row(&view);
-                    *self.block.borrow_mut() = Some(TextBlock { kind, view });
+            let extended = match self.block.borrow_mut().as_mut() {
+                Some(block) if block.kind == kind => {
+                    block.text.push_str(&text);
+                    block.label.set_text(&block.text);
+                    true
                 }
-            }
+                _ => false,
+            };
+            if extended { continue; }
+            let label = _message_label(&text, kind.css_class());
+            self._push_row(&label);
+            *self.block.borrow_mut() = Some(TextBlock { kind, label, text });
         }
     }
 
@@ -573,6 +574,13 @@ impl Sidebar {
         }
     }
 
+    /// Show an error row that does not end the session (a refused or
+    /// failed command); the state stays as it is.
+    pub fn append_error(&self, message: &str) {
+        let label = _message_label(message, "agent-error");
+        self._push_row(&label);
+    }
+
     /// Show an error row, set the Error state and show the Restart button.
     pub fn show_error(&self, message: &str) {
         let label = _message_label(message, "agent-error");
@@ -588,20 +596,29 @@ impl Sidebar {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
         row.add_css_class("agent-permission");
         row.append(&_message_label(title, "agent-permission-title"));
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // Wrapping, so a row with many or long answers never widens the
+        // sidebar (which would narrow the terminals).
+        let buttons = gtk::FlowBox::new();
+        buttons.set_selection_mode(gtk::SelectionMode::None);
+        buttons.set_column_spacing(6);
+        buttons.set_row_spacing(4);
+        buttons.set_max_children_per_line(PERMISSION_BUTTONS_PER_LINE);
         for choice in choices {
             let button = gtk::Button::with_label(&choice.label);
             let tx = self.output_tx.clone();
             let key = choice.key.clone();
             let row_weak = row.downgrade();
+            let input = self.input.downgrade();
             button.connect_clicked(move |_| {
+                // The row goes away: give the focus back to the input first.
+                _focus_input(&input);
                 match row_weak.upgrade() {
                     Some(row) => row.set_sensitive(false),
                     None => opusdm_ipc::err_log!(TAG, "agent sidebar: permission row {id} is gone, answer sent anyway"),
                 }
                 _send(&tx, SidebarOutput::Permission { id, key: key.clone() });
             });
-            buttons.append(&button);
+            buttons.insert(&button, -1);
         }
         row.append(&buttons);
         self._push_row(&row);
@@ -674,7 +691,7 @@ impl Sidebar {
     fn _row_in_use(&self, row: &gtk::Widget) -> bool {
         let permission = self.permissions.borrow().values().any(|p| p.upcast_ref::<gtk::Widget>() == row);
         let waiting = self.waiting.borrow().as_ref().is_some_and(|w| w.upcast_ref::<gtk::Widget>() == row);
-        let block = self.block.borrow().as_ref().is_some_and(|b| b.view.upcast_ref::<gtk::Widget>() == row);
+        let block = self.block.borrow().as_ref().is_some_and(|b| b.label.upcast_ref::<gtk::Widget>() == row);
         permission || waiting || block
     }
 
@@ -706,12 +723,17 @@ impl Sidebar {
         _send(&self.output_tx, SidebarOutput::Prompt(message));
     }
 
-    /// Wire Stop and Restart to the output channel.
+    /// Wire Stop and Restart to the output channel. Both buttons hide or
+    /// go insensitive right after, so the focus goes back to the input.
     fn _connect_buttons(&self) {
-        let tx = self.output_tx.clone();
-        self.stop.connect_clicked(move |_| _send(&tx, SidebarOutput::Stop));
-        let tx = self.output_tx.clone();
-        self.restart.connect_clicked(move |_| _send(&tx, SidebarOutput::Restart));
+        for (button, output) in [(&self.stop, SidebarOutput::Stop), (&self.restart, SidebarOutput::Restart)] {
+            let tx = self.output_tx.clone();
+            let input = self.input.downgrade();
+            button.connect_clicked(move |_| {
+                _focus_input(&input);
+                _send(&tx, output.clone());
+            });
+        }
     }
 
     /// Keep the conversation at its bottom when content arrives, unless the
@@ -795,52 +817,18 @@ pub fn toggle_for(shared: &Rc<Shared>, window: &gtk::ApplicationWindow) {
 }
 
 /// Build the sidebar of `window`, put it into the agent slot, make the
-/// window its owner, start the stub owner and schedule the self-check.
-/// `None` (logged by `Sidebar::new`) when the window has no slot.
+/// window its owner, start the agent session and schedule the self-check.
+/// `None` (logged by `Sidebar::new`) when the window has no slot. A session
+/// that cannot start is logged by `session::start`; the sidebar then shows
+/// it is not connected.
 fn _attach(shared: &Rc<Shared>, window: &gtk::ApplicationWindow) -> Option<Rc<Sidebar>> {
     let sidebar = Sidebar::new(shared, window)?;
     sidebar.slot.set_child(Some(&sidebar.root));
     // SAFETY: SIDEBAR_KEY is private to this module and only holds this type.
     unsafe { window.set_data(SIDEBAR_KEY, sidebar.clone()) };
-    spawn_stub_owner(&sidebar, window);
+    if crate::agent::session::start(shared, window, &sidebar).is_none() { sidebar.show_error("The agent session could not start (see the log)"); }
     schedule_self_check(window, &sidebar);
     Some(sidebar)
-}
-
-/// The owner of a sidebar until it talks to an agent: every prompt gets
-/// the fixed `NOT_CONNECTED_REPLY`, Stop ends the turn, a permission answer
-/// removes its row. Holds weak references to the sidebar and the window; it
-/// ends when the sidebar is dropped with its window.
-pub fn spawn_stub_owner(sidebar: &Rc<Sidebar>, window: &gtk::ApplicationWindow) {
-    let Some(rx) = sidebar.take_output() else {
-        opusdm_ipc::err_log!(TAG, "agent sidebar: its output was already taken, the stub owner does not start");
-        return;
-    };
-    let sidebar_weak = Rc::downgrade(sidebar);
-    let window_weak = window.downgrade();
-    glib::spawn_future_local(async move {
-        while let Ok(output) = rx.recv().await {
-            let Some(sidebar) = sidebar_weak.upgrade() else {
-                opusdm_ipc::err_log!(TAG, "agent sidebar: gone while its output was read, {output:?} dropped");
-                return;
-            };
-            match output {
-                SidebarOutput::Prompt(_) => {
-                    sidebar.append_agent_text(NOT_CONNECTED_REPLY);
-                    sidebar.end_agent_block();
-                }
-                SidebarOutput::Stop => sidebar.set_turn_running(false),
-                SidebarOutput::Restart => sidebar.set_state(SidebarState::NotConnected),
-                SidebarOutput::Permission { id, .. } => sidebar.remove_permission(id),
-            }
-        }
-        // The sender lives in the sidebar: a closed channel means the
-        // sidebar was dropped, which must only happen with its window.
-        match window_weak.upgrade() {
-            Some(_) => opusdm_ipc::err_log!(TAG, "agent sidebar: dropped while its window is still open, the stub owner stops"),
-            None => opusdm_ipc::debug_log!(TAG, "agent sidebar: window closed, the stub owner ends"),
-        }
-    });
 }
 
 /// After `SELF_CHECK_DELAY`, check that the window still owns a live
@@ -870,7 +858,18 @@ pub fn self_check(window: &glib::WeakRef<gtk::ApplicationWindow>, sidebar: &Weak
     let Some(slot) = window::agent_slot(window.upcast_ref()) else { return Err("the agent slot is not in the window any more".into()) };
     if slot != sidebar.slot { return Err("the sidebar points to a slot that is not the window's".into()); }
     if sidebar.root.parent().as_ref() != Some(slot.upcast_ref()) { return Err("the sidebar is not the child of the agent slot".into()); }
-    Ok("window, sidebar and slot alive and connected")
+    Ok(SELF_CHECK_ALIVE)
+}
+
+/// Give the focus to the input (after a button that goes away was
+/// pressed); a refusal or a dead input is logged.
+fn _focus_input(input: &glib::WeakRef<gtk::TextView>) {
+    match input.upgrade() {
+        Some(input) => {
+            if !input.grab_focus() { opusdm_ipc::err_log!(TAG, "agent sidebar: the input refused the focus after a button press"); }
+        }
+        None => opusdm_ipc::err_log!(TAG, "agent sidebar: the input is gone, the focus stays on the button"),
+    }
 }
 
 /// Push `output` to the owner; a closed channel (owner gone) is logged.
@@ -889,17 +888,6 @@ fn _message_label(text: &str, class: &str) -> gtk::Label {
     label.set_selectable(true);
     label.add_css_class(class);
     label
-}
-
-/// A read-only, wrapping text view for a streamed text block.
-fn _text_block(text: &str, kind: BlockKind) -> gtk::TextView {
-    let view = gtk::TextView::new();
-    view.set_editable(false);
-    view.set_cursor_visible(false);
-    view.set_wrap_mode(gtk::WrapMode::WordChar);
-    view.add_css_class(kind.css_class());
-    view.buffer().set_text(text);
-    view
 }
 
 /// Width of the sidebar in a window `window_width` pixels wide: half the
