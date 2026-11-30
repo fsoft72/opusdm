@@ -10,8 +10,9 @@
 //!
 //! Life of a slot: `Queued` (created, waiting for its turn on the
 //! terminal), `Waiting` (the prompt of the terminal is not free), `Typed`
-//! (the command was typed and runs), then finished with the `RunResult` or
-//! the error of the bridge. `release` forgets it.
+//! (the command was typed and runs), `Ended` (its end was seen, the screen
+//! is being read: the prompt is the owner's again), then finished with the
+//! `RunResult` or the error of the bridge. `release` forgets it.
 
 use crate::agent::client::TerminalOutput;
 use crate::agent::exec::RunResult;
@@ -39,6 +40,9 @@ pub enum Phase {
     Waiting,
     /// Typed into the terminal; it runs.
     Typed,
+    /// It ended; the result is being read. Never interrupted from here on:
+    /// a Ctrl+C would reach the owner's prompt.
+    Ended,
 }
 
 /// What the caller must do to stop a command.
@@ -60,6 +64,8 @@ struct Slot<T> {
     phase: Phase,
     /// The result once finished.
     outcome: Option<Result<RunResult, String>>,
+    /// Ctrl+C was already sent for it (by a kill or a release): never twice.
+    interrupted: bool,
     /// `wait_for_exit` requests waiting for the end.
     waiters: Vec<ExitReply>,
     /// The caller's data (the GTK side keeps its task and terminal here).
@@ -67,10 +73,14 @@ struct Slot<T> {
 }
 
 impl<T> Slot<T> {
-    /// What stopping this slot needs.
+    /// What stopping this slot needs: nothing once it ended or was already
+    /// interrupted, Ctrl+C while it runs, dropping the task before it was
+    /// typed.
     fn kill_action(&self) -> KillAction {
         if self.outcome.is_some() { return KillAction::Nothing; }
         match self.phase {
+            Phase::Ended => KillAction::Nothing,
+            Phase::Typed if self.interrupted => KillAction::Nothing,
             Phase::Typed => KillAction::Interrupt,
             Phase::Queued | Phase::Waiting => KillAction::Abort,
         }
@@ -110,7 +120,7 @@ impl<T> Slots<T> {
     pub fn create(&mut self, command: &str, data: T) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.slots.insert(id, Slot { command: command.to_string(), phase: Phase::Queued, outcome: None, waiters: Vec::new(), data });
+        self.slots.insert(id, Slot { command: command.to_string(), phase: Phase::Queued, outcome: None, interrupted: false, waiters: Vec::new(), data });
         id
     }
 
@@ -180,11 +190,13 @@ impl<T> Slots<T> {
 
     /// Serve `terminal/kill` of slot `id`. A command still waiting for its
     /// turn or the prompt ends at once with `KILLED_BEFORE_RUN` (the caller
-    /// drops its task); a typed one is interrupted (the caller sends
-    /// Ctrl+C) and ends with its exit code as usual.
+    /// drops its task); a typed one is interrupted once (the caller sends
+    /// Ctrl+C) and ends with its exit code as usual; an ended or already
+    /// interrupted one needs nothing.
     pub fn kill(&mut self, id: u64) -> Result<KillAction, String> {
         let slot = self.slots.get_mut(&id).ok_or_else(|| _unknown(id))?;
         let action = slot.kill_action();
+        if action == KillAction::Interrupt { slot.interrupted = true; }
         if action == KillAction::Abort {
             let outcome = Err(KILLED_BEFORE_RUN.to_string());
             slot.answer_waiters(id, &_exit_answer(&outcome));
@@ -347,6 +359,34 @@ mod tests {
             assert!(!slots.finish(id, Ok(result("late", 0))), "a late result is not used");
             assert_eq!(slots.output(id), Err(KILLED_BEFORE_RUN.to_string()));
         }
+    }
+
+    #[test]
+    fn kill_after_the_end_was_seen_sends_nothing() {
+        let mut slots = Slots::default();
+        let id = slots.create("echo hi", ());
+        slots.set_phase(id, Phase::Typed);
+        slots.set_phase(id, Phase::Ended);
+        assert_eq!(slots.kill(id), Ok(KillAction::Nothing));
+        assert_eq!(slots.release(id), Ok(((), KillAction::Nothing)), "release of an ended slot sends nothing");
+    }
+
+    #[test]
+    fn kill_twice_sends_one_ctrl_c() {
+        let mut slots = Slots::default();
+        let id = slots.create("sleep 30", ());
+        slots.set_phase(id, Phase::Typed);
+        assert_eq!(slots.kill(id), Ok(KillAction::Interrupt));
+        assert_eq!(slots.kill(id), Ok(KillAction::Nothing));
+    }
+
+    #[test]
+    fn kill_then_release_sends_one_ctrl_c() {
+        let mut slots = Slots::default();
+        let id = slots.create("sleep 30", ());
+        slots.set_phase(id, Phase::Typed);
+        assert_eq!(slots.kill(id), Ok(KillAction::Interrupt));
+        assert_eq!(slots.release(id), Ok(((), KillAction::Nothing)));
     }
 
     #[test]

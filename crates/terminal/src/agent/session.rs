@@ -218,6 +218,7 @@ fn _phase_status(phase: Phase) -> &'static str {
         Phase::Queued => "queued",
         Phase::Waiting => "waiting for the prompt",
         Phase::Typed => "running",
+        Phase::Ended => "ended, reading the output",
     }
 }
 
@@ -665,6 +666,7 @@ impl Session {
         let phase = match phase {
             RunPhase::Waiting => Phase::Waiting,
             RunPhase::Typed => Phase::Typed,
+            RunPhase::Ended => Phase::Ended,
         };
         if !self.slots.borrow_mut().set_phase(id, phase) { opusdm_ipc::err_log!(TAG, "agent: phase {phase:?} of terminal {id}, which is unknown or finished"); }
         self.sidebar.set_tool_call(&_tool_id(id), "", _phase_status(phase));

@@ -343,6 +343,10 @@ pub enum RunPhase {
     Waiting,
     /// The command was typed into the terminal and runs.
     Typed,
+    /// The command ended (its exit code came, or the shell gave the prompt
+    /// back without one); the screen is being read. Reported before the
+    /// wait for the new prompt, so a kill from now on sends nothing.
+    Ended,
 }
 
 /// What an agent command gave back.
@@ -516,6 +520,9 @@ impl Bridge {
         state.input.borrow_mut().on_commit("\r");
         report(RunPhase::Typed);
         let (end, seen) = _wait_done(term, &state, rx, &mark).await?;
+        // Before the wait for the new prompt: from now on the prompt is the
+        // owner's again, and a kill must send nothing.
+        report(RunPhase::Ended);
         _settle(term).await;
         let marker = helper_marker(id);
         let (exit_code, note) = match end {
