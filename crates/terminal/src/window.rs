@@ -14,6 +14,9 @@ use vte4::prelude::*;
 /// Title of a window (and label of a tab) whose shell set no title.
 const DEFAULT_TITLE: &str = "OpusDM Terminal";
 
+/// CSS class of the revealer that will hold the agent sidebar.
+pub const SLOT_CLASS: &str = "agent-slot";
+
 /// Default window size in pixels.
 const DEFAULT_SIZE: (i32, i32) = (900, 560);
 
@@ -53,10 +56,47 @@ pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[St
             glib::idle_add_local_once(move || focus_tab(&shared, &page));
         });
     }
-    window.set_child(Some(&notebook));
+    window.set_child(Some(&build_root(&notebook)));
+    if notebook_of(window.upcast_ref()).is_none() || agent_slot(window.upcast_ref()).is_none() {
+        opusdm_ipc::err_log!("opusdm-terminal", "window layout self-check failed: notebook or agent slot not found right after build");
+    }
+    debug_assert!(notebook_of(window.upcast_ref()).is_some());
     attach_hotkeys(&window, shared);
     new_tab(shared, &notebook, cwd, command);
     window.present();
+}
+
+/// Build the window child: a horizontal box with the notebook and a closed,
+/// empty revealer (the slot of the agent sidebar). With the slot closed the
+/// notebook gets all the width.
+fn build_root(notebook: &gtk::Notebook) -> gtk::Box {
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    notebook.set_hexpand(true);
+    root.append(notebook);
+    let slot = gtk::Revealer::new();
+    slot.add_css_class(SLOT_CLASS);
+    slot.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+    slot.set_reveal_child(false);
+    root.append(&slot);
+    root
+}
+
+/// The notebook of `window`, wherever the layout puts it.
+pub fn notebook_of(window: &gtk::Window) -> Option<gtk::Notebook> {
+    let root = window.child().and_downcast::<gtk::Box>()?;
+    root.first_child().and_downcast::<gtk::Notebook>()
+}
+
+/// The revealer that holds the agent sidebar (closed and empty until the
+/// sidebar is opened).
+pub fn agent_slot(window: &gtk::Window) -> Option<gtk::Revealer> {
+    let root = window.child().and_downcast::<gtk::Box>()?;
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if w.has_css_class(SLOT_CLASS) { return w.downcast::<gtk::Revealer>().ok(); }
+        child = w.next_sibling();
+    }
+    None
 }
 
 /// Add a tab to `notebook` running `command` in `cwd` and switch to it.
@@ -181,7 +221,7 @@ fn current_terminal(shared: &Shared, window: &gtk::ApplicationWindow) -> Option<
             .or_else(|| focus.ancestor(vte4::Terminal::static_type()).and_downcast());
         if term.is_some() { return term; }
     }
-    let notebook = window.child().and_downcast::<gtk::Notebook>()?;
+    let notebook = notebook_of(window.upcast_ref())?;
     let page = notebook.nth_page(notebook.current_page())?;
     shared.last_focused_in(&page).or_else(|| layout::terminals_in(&page).into_iter().next())
 }
