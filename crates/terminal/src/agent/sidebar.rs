@@ -323,7 +323,8 @@ pub struct Sidebar {
     /// True while a turn runs: Enter does not send then.
     turn_running: Cell<bool>,
     hint: gtk::Label,
-    stop: gtk::Button,
+    /// "Stop" while a turn runs, "Send" otherwise (see `action_button`).
+    action: gtk::Button,
     restart: gtk::Button,
     /// The text block that streamed chunks extend.
     block: RefCell<Option<TextBlock>>,
@@ -417,11 +418,12 @@ impl Sidebar {
         hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
         hint.set_max_width_chars(ELLIPSIZED_WIDTH_CHARS);
         hint.add_css_class("dim-label");
-        let stop = gtk::Button::with_label("Stop");
-        stop.set_sensitive(false);
-        stop.set_tooltip_text(Some("Stop the running answer"));
+        let idle = action_button(false, true);
+        let action = gtk::Button::with_label(idle.label);
+        action.set_sensitive(idle.sensitive);
+        action.set_tooltip_text(Some(idle.tooltip));
         footer.append(&hint);
-        footer.append(&stop);
+        footer.append(&action);
 
         body.append(&header);
         body.append(&scroller);
@@ -445,7 +447,7 @@ impl Sidebar {
             composing: Rc::new(Cell::new(false)),
             turn_running: Cell::new(false),
             hint,
-            stop,
+            action,
             restart,
             block: RefCell::new(None),
             pending: RefCell::new(Coalescer::default()),
@@ -463,6 +465,7 @@ impl Sidebar {
         sidebar._connect_buttons();
         sidebar._connect_follow();
         sidebar._connect_input();
+        sidebar._connect_input_changes();
         Some(sidebar)
     }
 
@@ -699,12 +702,27 @@ impl Sidebar {
         self.state.get()
     }
 
-    /// While a turn runs the Stop button is sensitive and Enter does not
+    /// While a turn runs the action button is Stop and Enter does not
     /// send (the text stays in the input; the hint says why).
     pub fn set_turn_running(&self, running: bool) {
         self.turn_running.set(running);
-        self.stop.set_sensitive(running);
+        self._refresh_action();
         self.hint.set_text(if running { HINT_BUSY } else { HINT_IDLE });
+    }
+
+    /// Apply `action_button` to the action button: the one place that sets
+    /// its label, tooltip, sensitivity and style.
+    fn _refresh_action(&self) {
+        let buffer = self.input.buffer();
+        let (start, end) = buffer.bounds();
+        let state = action_button(self.turn_running.get(), input_is_blank(&buffer.text(&start, &end, false)));
+        self.action.set_label(state.label);
+        self.action.set_tooltip_text(Some(state.tooltip));
+        self.action.set_sensitive(state.sensitive);
+        opusdm_ipc::debug_log!(TAG, "agent sidebar: action button {:?} (sensitive {})", state.kind, self.action.is_sensitive());
+        let stopping = state.kind == ActionKind::Stop;
+        if stopping { self.action.add_css_class("destructive-action"); } else { self.action.remove_css_class("destructive-action"); }
+        if stopping { self.action.remove_css_class("suggested-action"); } else { self.action.add_css_class("suggested-action"); }
     }
 
     /// Add a message of the user to the conversation.
@@ -991,17 +1009,46 @@ impl Sidebar {
         _send(&self.output_tx, SidebarOutput::Prompt(message));
     }
 
-    /// Wire Stop and Restart to the output channel. Both buttons hide or
-    /// go insensitive right after, so the focus goes back to the input.
+    /// Wire the action button (Stop while a turn runs, else the same send
+    /// as Enter) and Restart to the output channel. The buttons hide or go
+    /// insensitive right after, so the focus goes back to the input.
     fn _connect_buttons(&self) {
-        for (button, output) in [(&self.stop, SidebarOutput::Stop), (&self.restart, SidebarOutput::Restart)] {
+        {
             let tx = self.output_tx.clone();
             let input = self.input.downgrade();
-            button.connect_clicked(move |_| {
+            let this = self.this.clone();
+            self.action.connect_clicked(move |_| {
+                let Some(sidebar) = this.upgrade() else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: the action button was clicked after its sidebar is gone");
+                    return;
+                };
                 _focus_input(&input);
-                _send(&tx, output.clone());
+                if sidebar.turn_running.get() {
+                    _send(&tx, SidebarOutput::Stop);
+                } else {
+                    sidebar._send_input();
+                }
             });
         }
+        let tx = self.output_tx.clone();
+        let input = self.input.downgrade();
+        self.restart.connect_clicked(move |_| {
+            _focus_input(&input);
+            _send(&tx, SidebarOutput::Restart);
+        });
+    }
+
+    /// Refresh the action button on every change of the input text (Send is
+    /// sensitive only for a non-blank input). The handler holds a weak
+    /// reference: the sidebar owns the buffer through its input.
+    fn _connect_input_changes(&self) {
+        let this = self.this.clone();
+        self.input.buffer().connect_changed(move |_| {
+            match this.upgrade() {
+                Some(sidebar) => sidebar._refresh_action(),
+                None => opusdm_ipc::err_log!(TAG, "agent sidebar: the input changed after its sidebar is gone"),
+            }
+        });
     }
 
     /// Keep the conversation at its bottom when content arrives, unless the
@@ -1282,6 +1329,42 @@ fn _edit_key(action: Action) -> Option<EditKey> {
     }
 }
 
+/// What the action button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    /// Send the typed message (same as Enter).
+    Send,
+    /// Stop the running answer.
+    Stop,
+}
+
+/// How the action button looks and whether it can be pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionButton {
+    /// The button label.
+    pub label: &'static str,
+    /// The tooltip.
+    pub tooltip: &'static str,
+    /// Whether a click is possible.
+    pub sensitive: bool,
+    /// What a click does.
+    pub kind: ActionKind,
+}
+
+/// The action button for the current state: Stop (always sensitive) while a
+/// turn runs, else Send, sensitive only when the input is not blank.
+pub fn action_button(turn_running: bool, input_blank: bool) -> ActionButton {
+    if turn_running {
+        return ActionButton { label: "Stop", tooltip: "Stop the running answer", sensitive: true, kind: ActionKind::Stop };
+    }
+    ActionButton { label: "Send", tooltip: "Send the message (Enter)", sensitive: !input_blank, kind: ActionKind::Send }
+}
+
+/// True when `text` would send nothing (the same rule as Enter).
+pub fn input_is_blank(text: &str) -> bool {
+    _sanitize_message(text).is_none()
+}
+
 /// The message to send for the input `text`: control characters other
 /// than newline and tab removed, surrounding blank space trimmed, `None`
 /// when nothing is left.
@@ -1306,6 +1389,34 @@ fn _choose_target<T: Clone>(history: &[T], eligible: impl Fn(&T) -> bool, fallba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_action_button_is_stop_while_a_turn_runs_whatever_the_input() {
+        for blank in [true, false] {
+            let b = action_button(true, blank);
+            assert_eq!(b.kind, ActionKind::Stop);
+            assert_eq!(b.label, "Stop");
+            assert_eq!(b.tooltip, "Stop the running answer");
+            assert!(b.sensitive);
+        }
+    }
+
+    #[test]
+    fn the_action_button_is_send_when_idle_and_needs_text() {
+        let with_text = action_button(false, false);
+        assert_eq!((with_text.kind, with_text.label, with_text.sensitive), (ActionKind::Send, "Send", true));
+        assert_eq!(with_text.tooltip, "Send the message (Enter)");
+        let blank = action_button(false, true);
+        assert_eq!((blank.kind, blank.label, blank.sensitive), (ActionKind::Send, "Send", false));
+    }
+
+    #[test]
+    fn whitespace_and_controls_count_as_a_blank_input() {
+        assert!(input_is_blank(""));
+        assert!(input_is_blank("  \n\t "));
+        assert!(input_is_blank("\u{1b}\u{7}"));
+        assert!(!input_is_blank(" a "));
+    }
 
     #[test]
     fn enter_sends_and_shift_enter_does_not() {

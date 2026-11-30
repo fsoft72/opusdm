@@ -1060,7 +1060,8 @@ split panes in the style of Terminator.
     desktop); a `mailto` link that asks to attach a file (`?attach=`) and any other link do
     nothing and are logged. The agent's reasoning, your messages
     and the tool rows stay plain text.
-  - **Stop:** ends the agent's current turn: the sidebar asks the server to cancel (ACP
+  - **Send / Stop:** one button next to the input. When no answer runs it reads **Send** and does exactly what Enter does (it is active only when the input holds some text); while an answer runs it reads **Stop**.
+  - **Stop** (the button while an answer runs) ends the agent's current turn: the sidebar asks the server to cancel (ACP
     `session/cancel`). It does not touch the terminal itself: a command still running gets Ctrl+C
     only if the server then asks to kill it. If it does not, the
     command keeps running in front of you and you can press Ctrl+C yourself.
