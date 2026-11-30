@@ -3,6 +3,7 @@
 //! previewed live; Save keeps them, Cancel puts the saved ones back.
 
 use crate::actions::Action;
+use crate::agent::config::{AgentConfig, AgentServer};
 use crate::config::{CursorShape, TerminalConfig, MAX_SCROLLBACK_LINES};
 use crate::shared::Shared;
 use crate::theme::{user_theme_path, user_themes_dir};
@@ -11,12 +12,50 @@ use gtk4 as gtk;
 use gtk::{gdk, gio, glib, pango};
 use gtk::prelude::*;
 use std::path::Path;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Gap between the columns and rows of the option grids.
 const GRID_SPACING: i32 = 8;
 /// Room above a section heading.
 const HEADING_MARGIN_TOP: i32 = 6;
+
+/// Labels of the agent servers in the dropdown, in `AGENT_SERVERS` order.
+const AGENT_SERVER_LABELS: [&str; 3] = ["Claude Code", "pi", "Custom"];
+/// The servers in dropdown order.
+const AGENT_SERVERS: [AgentServer; 3] = [AgentServer::ClaudeCode, AgentServer::Pi, AgentServer::Custom];
+/// Dropdown index of the custom server.
+const AGENT_CUSTOM_INDEX: u32 = 2;
+/// The note under the agent options.
+const AGENT_HINT: &str = "Needs Node.js (npx) and network at the first start. Changes apply when the agent is (re)started: use Restart in the agent sidebar.";
+
+/// The agent config described by the Agent page: the server at dropdown
+/// index `server_index` (an unknown index gives the default server) and,
+/// for the custom server only, the typed `command` (trimmed) and
+/// `arguments`. The arguments are split on whitespace: quotes are not
+/// interpreted, so an argument cannot hold a space. The presets keep empty
+/// custom fields, so the stored config stays canonical.
+pub fn agent_config_from_form(server_index: u32, command: &str, arguments: &str) -> AgentConfig {
+    match AGENT_SERVERS.get(server_index as usize) {
+        Some(AgentServer::Custom) => AgentConfig { server: AgentServer::Custom, command: command.trim().to_string(), arguments: split_arguments(arguments) },
+        Some(&server) => AgentConfig { server, ..Default::default() },
+        None => AgentConfig::default(),
+    }
+}
+
+/// `text` split on whitespace (no quote handling).
+fn split_arguments(text: &str) -> Vec<String> {
+    text.split_whitespace().map(String::from).collect()
+}
+
+/// What the Agent page shows for `config`: the dropdown index, the command
+/// and the arguments text. A preset shows the program it resolves to, so the
+/// user sees what runs.
+pub fn agent_form_values(config: &AgentConfig) -> (u32, String, String) {
+    let index = AGENT_SERVERS.iter().position(|s| *s == config.server).unwrap_or(0) as u32;
+    let (command, arguments) = config.resolved();
+    (index, command, arguments.join(" "))
+}
 
 /// The widgets holding the edited values.
 struct Form {
@@ -30,6 +69,18 @@ struct Form {
     audible_bell: gtk::CheckButton,
     bold_is_bright: gtk::CheckButton,
     hotkeys: Vec<(Action, gtk::Entry)>,
+    agent: AgentWidgets,
+}
+
+/// The widgets of the Agent page.
+struct AgentWidgets {
+    page: gtk::Box,
+    server: gtk::DropDown,
+    command: gtk::Entry,
+    arguments: gtk::Entry,
+    /// The command and arguments text of the custom server, kept while a
+    /// preset is selected (the entries then show what the preset runs).
+    custom: Rc<RefCell<(String, String)>>,
 }
 
 /// Open the Preferences dialog over `parent`.
@@ -264,15 +315,76 @@ fn build_form(shared: &Shared, config: &TerminalConfig, content: &gtk::Box) -> F
     theme_buttons.append(&export_theme);
     theme_page.append(&theme_buttons);
 
+    let agent = build_agent_page(&config.agent);
+
     let notebook = gtk::Notebook::new();
     notebook.set_vexpand(true);
     notebook.append_page(&scrolled(&general), Some(&gtk::Label::new(Some("General"))));
     notebook.append_page(&scrolled(&theme_page), Some(&gtk::Label::new(Some("Theme"))));
     notebook.append_page(&scrolled(&keys_page), Some(&gtk::Label::new(Some("Hotkeys"))));
+    notebook.append_page(&scrolled(&agent.page), Some(&gtk::Label::new(Some("Agent"))));
     content.set_vexpand(true);
     content.append(&notebook);
 
-    Form { theme, reset_theme, export_theme, font, scrollback, cursor_shape, cursor_blink, audible_bell, bold_is_bright, hotkeys }
+    Form {
+        theme, reset_theme, export_theme, font, scrollback, cursor_shape, cursor_blink, audible_bell, bold_is_bright, hotkeys,
+        agent,
+    }
+}
+
+/// The Agent page: server dropdown, command and arguments (editable only for
+/// the custom server; a preset shows what it runs) and the hint. Returns the
+/// widgets and the stash of the custom text. Nothing here touches
+/// a running agent session: the options are read when the agent (re)starts.
+fn build_agent_page(agent: &AgentConfig) -> AgentWidgets {
+    let page = page_box();
+    page.append(&heading("AI Agent"));
+    let server = gtk::DropDown::from_strings(&AGENT_SERVER_LABELS);
+    let command = gtk::Entry::new();
+    let arguments = gtk::Entry::new();
+    command.set_placeholder_text(Some("Program of the agent server"));
+    arguments.set_placeholder_text(Some("Arguments, separated by spaces"));
+    let options = grid();
+    row(&options, 0, "Server", &server);
+    row(&options, 1, "Command", &command);
+    row(&options, 2, "Arguments", &arguments);
+    page.append(&options);
+    let hint = gtk::Label::new(Some(AGENT_HINT));
+    hint.set_wrap(true);
+    hint.set_xalign(0.0);
+    hint.add_css_class("dim-label");
+    page.append(&hint);
+
+    let custom = Rc::new(RefCell::new((agent.command.clone(), agent.arguments.join(" "))));
+    let (index, _, _) = agent_form_values(agent);
+    server.set_selected(index);
+    let show = {
+        let (server, command, arguments, custom) = (server.clone(), command.clone(), arguments.clone(), custom.clone());
+        move || {
+            let is_custom = server.selected() == AGENT_CUSTOM_INDEX;
+            let (text_command, text_arguments) = if is_custom {
+                custom.borrow().clone()
+            } else {
+                let (_, c, a) = agent_form_values(&agent_config_from_form(server.selected(), "", ""));
+                (c, a)
+            };
+            command.set_text(&text_command);
+            arguments.set_text(&text_arguments);
+            command.set_sensitive(is_custom);
+            arguments.set_sensitive(is_custom);
+        }
+    };
+    show();
+    server.connect_selected_notify(move |_| show());
+    for (entry, is_command) in [(&command, true), (&arguments, false)] {
+        let (server, custom) = (server.clone(), custom.clone());
+        entry.connect_changed(move |e| {
+            if server.selected() != AGENT_CUSTOM_INDEX { return; }
+            let mut stash = custom.borrow_mut();
+            if is_command { stash.0 = e.text().to_string() } else { stash.1 = e.text().to_string() }
+        });
+    }
+    AgentWidgets { page, server, command, arguments, custom }
 }
 
 /// The config described by `form`, starting from `config`. Fails with a
@@ -280,6 +392,7 @@ fn build_form(shared: &Shared, config: &TerminalConfig, content: &gtk::Box) -> F
 /// same keys.
 fn read_form(form: &Form, config: TerminalConfig) -> Result<TerminalConfig, String> {
     let mut config = read_general(form, config);
+    config.agent = read_agent(form);
     config.hotkeys.clear();
     let mut used: Vec<(Action, gdk::Key, gdk::ModifierType)> = Vec::new();
     for (action, entry) in &form.hotkeys {
@@ -303,6 +416,18 @@ fn read_form(form: &Form, config: TerminalConfig) -> Result<TerminalConfig, Stri
         }
     }
     Ok(config)
+}
+
+/// The agent config of `form`. A preset keeps the custom command and
+/// arguments the user typed, so they are still there after a switch back.
+fn read_agent(form: &Form) -> AgentConfig {
+    let index = form.agent.server.selected();
+    if index == AGENT_CUSTOM_INDEX { return agent_config_from_form(index, form.agent.command.text().as_str(), form.agent.arguments.text().as_str()); }
+    let mut agent = agent_config_from_form(index, "", "");
+    let (command, arguments) = form.agent.custom.borrow().clone();
+    agent.command = command.trim().to_string();
+    agent.arguments = split_arguments(&arguments);
+    agent
 }
 
 /// `config` with the General options (appearance, scrolling) of `form`.
@@ -411,4 +536,69 @@ fn open_themes_folder(button: &gtk::Button) {
 fn open_in_lister(dir: &Path) -> std::io::Result<()> {
     let msg = opusdm_ipc::ToHub::SpawnLister { start_path: Some(dir.to_path_buf()) };
     opusdm_ipc::sockpath::send_oneshot(&opusdm_ipc::sockpath::hub_sock_path(), &[msg])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_ignore_the_typed_fields() {
+        let claude = agent_config_from_form(0, "x", "y z");
+        assert_eq!(claude, AgentConfig { server: AgentServer::ClaudeCode, command: String::new(), arguments: vec![] });
+        let pi = agent_config_from_form(1, "x", "y");
+        assert_eq!(pi.server, AgentServer::Pi);
+        assert!(pi.command.is_empty() && pi.arguments.is_empty());
+    }
+
+    #[test]
+    fn custom_keeps_the_typed_fields_and_splits_arguments_on_whitespace() {
+        let c = agent_config_from_form(2, "  my-agent ", "  --acp   --verbose	-x ");
+        assert_eq!(c.server, AgentServer::Custom);
+        assert_eq!(c.command, "my-agent");
+        assert_eq!(c.arguments, vec!["--acp", "--verbose", "-x"]);
+    }
+
+    #[test]
+    fn an_empty_custom_command_stays_empty() {
+        let c = agent_config_from_form(2, "   ", "");
+        assert_eq!(c.server, AgentServer::Custom);
+        assert_eq!(c.command, "");
+        assert!(c.arguments.is_empty());
+        assert!(c.resolved().0.trim().is_empty(), "the client rejects it later");
+    }
+
+    #[test]
+    fn an_unknown_index_gives_the_default_server() {
+        assert_eq!(agent_config_from_form(99, "x", "y"), AgentConfig::default());
+    }
+
+    #[test]
+    fn the_form_shows_the_resolved_command_of_a_preset() {
+        let (index, command, args) = agent_form_values(&AgentConfig::default());
+        assert_eq!((index, command.as_str()), (0, "npx"));
+        assert_eq!(args, "-y @agentclientprotocol/claude-agent-acp@latest");
+        let pi = AgentConfig { server: AgentServer::Pi, ..Default::default() };
+        assert_eq!(agent_form_values(&pi), (1, "npx".to_string(), "-y pi-acp".to_string()));
+    }
+
+    #[test]
+    fn the_form_round_trips_every_server() {
+        let configs = [
+            AgentConfig::default(),
+            AgentConfig { server: AgentServer::Pi, ..Default::default() },
+            AgentConfig { server: AgentServer::Custom, command: "my-agent".into(), arguments: vec!["--acp".into(), "-v".into()] },
+            AgentConfig { server: AgentServer::Custom, command: String::new(), arguments: vec![] },
+        ];
+        for config in configs {
+            let (index, command, args) = agent_form_values(&config);
+            assert_eq!(agent_config_from_form(index, &command, &args), config);
+        }
+    }
+
+    #[test]
+    fn the_labels_and_servers_line_up() {
+        assert_eq!(AGENT_SERVER_LABELS.len(), AGENT_SERVERS.len());
+        assert_eq!(AGENT_SERVERS[AGENT_CUSTOM_INDEX as usize], AgentServer::Custom);
+    }
 }
