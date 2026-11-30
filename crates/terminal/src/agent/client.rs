@@ -42,7 +42,7 @@ use super::config::AgentConfig;
 
 /// The commands a session reads: the GTK side's commands and the internal stop.
 type Inputs = futures::stream::Fuse<BoxStream<'static, AgentCommand>>;
-use super::paths::{resolve_in_cwd, slice_lines, write_in_cwd};
+use super::paths::{read_in_cwd, write_in_cwd};
 use crate::quote::shell_quote;
 
 /// Log tag of the terminal process.
@@ -566,11 +566,10 @@ impl SessionEnv {
         decision
     }
 
-    /// Serves `fs/read_text_file` inside the session directory.
+    /// Serves `fs/read_text_file` inside the session directory: a regular
+    /// UTF-8 file of at most `MAX_READ_BYTES` (see [`read_in_cwd`]).
     fn read_file(&self, req: &ReadTextFileRequest) -> Result<String, String> {
-        let path = resolve_in_cwd(&self.cwd, &req.path)?;
-        let content = std::fs::read_to_string(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        Ok(slice_lines(&content, req.line, req.limit))
+        read_in_cwd(&self.cwd, &req.path, req.line, req.limit)
     }
 
     /// Serves `fs/write_text_file` inside the session directory, creating

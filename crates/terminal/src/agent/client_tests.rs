@@ -408,6 +408,28 @@ fn a_path_outside_the_cwd_is_refused_for_fs_requests() {
 }
 
 #[test]
+fn a_fifo_or_an_oversized_file_is_refused_without_freezing_the_session() {
+    let rig = Rig::ready(&[]);
+    let pipe = rig.cwd.path().join("pipe");
+    let c_path = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path for the whole call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+    let big = rig.cwd.path().join("big");
+    std::fs::File::create(&big).unwrap().set_len(crate::agent::paths::MAX_READ_BYTES + 1).unwrap();
+    let cases = [(format!("read {}", pipe.display()), "not a regular file"), (format!("write {}", pipe.display()), "not a regular file"), (format!("read {}", big.display()), "too large")];
+    for (prompt, expected) in cases {
+        send(&rig.handle, AgentCommand::Prompt(prompt.clone()));
+        let text = wait_text(&rig.handle);
+        assert!(text.starts_with("refused:") && text.contains(expected), "{prompt}: {text}");
+        wait_turn_end(&rig.handle);
+    }
+    // The session still answers.
+    send(&rig.handle, AgentCommand::Prompt("still there".into()));
+    assert_eq!(wait_text(&rig.handle), "echo: still there");
+    wait_turn_end(&rig.handle);
+}
+
+#[test]
 fn a_replaced_session_stays_silent() {
     let mut rig = Rig::ready(&["--tag-old"]);
     let old_pid = rig.handle.server_pid().unwrap();
