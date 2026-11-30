@@ -217,6 +217,8 @@ pub fn run_action(shared: &Rc<Shared>, action: Action, term: &vte4::Terminal) {
         Action::Preferences => {
             if let Some(window) = term.root().and_downcast::<gtk::Window>() { crate::prefs::open(shared, &window); }
         }
+        // Wired to the sidebar in a later task.
+        Action::ToggleAgent => {}
     }
 }
 

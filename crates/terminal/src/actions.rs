@@ -28,11 +28,13 @@ pub enum Action {
     ResetClear,
     Export,
     Preferences,
+    /// Show or hide the AI agent sidebar.
+    ToggleAgent,
 }
 
 impl Action {
     /// Every action, in the order the Preferences dialog lists them.
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 23] = [
         Action::SplitHorizontal,
         Action::SplitVertical,
         Action::ClosePane,
@@ -55,6 +57,7 @@ impl Action {
         Action::ResetClear,
         Action::Export,
         Action::Preferences,
+        Action::ToggleAgent,
     ];
 
     /// Stable id, used as the key in `terminal.json` and as the GAction name.
@@ -82,6 +85,7 @@ impl Action {
             Action::ResetClear => "reset-clear",
             Action::Export => "export",
             Action::Preferences => "preferences",
+            Action::ToggleAgent => "toggle-agent",
         }
     }
 
@@ -110,6 +114,7 @@ impl Action {
             Action::ResetClear => "Reset and Clear",
             Action::Export => "Export Contents...",
             Action::Preferences => "Preferences...",
+            Action::ToggleAgent => "Toggle AI Agent",
         }
     }
 
@@ -138,6 +143,7 @@ impl Action {
             Action::ResetClear => "<Ctrl><Shift>g",
             Action::Export => "<Ctrl><Shift>s",
             Action::Preferences => "<Ctrl>comma",
+            Action::ToggleAgent => "<Ctrl><Shift>l",
         }
     }
 }
@@ -146,6 +152,14 @@ impl Action {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn toggle_agent_has_its_id_label_and_hotkey() {
+        assert_eq!(Action::ToggleAgent.id(), "toggle-agent");
+        assert_eq!(Action::ToggleAgent.label(), "Toggle AI Agent");
+        assert_eq!(Action::ToggleAgent.default_hotkey(), "<Ctrl><Shift>l");
+        assert!(Action::ALL.contains(&Action::ToggleAgent));
+    }
 
     #[test]
     fn ids_and_default_hotkeys_are_unique() {

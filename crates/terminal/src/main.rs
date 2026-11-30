@@ -3,6 +3,7 @@
 //! scrollback and drop of files from a Lister or the desktop.
 
 mod actions;
+mod agent;
 mod cli;
 mod config;
 mod layout;

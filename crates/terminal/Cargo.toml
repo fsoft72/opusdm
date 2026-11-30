@@ -17,6 +17,8 @@ vte4 = { version = "0.9", features = ["v0_70"] }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+agent-client-protocol = "=2.2.0"
+futures = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true

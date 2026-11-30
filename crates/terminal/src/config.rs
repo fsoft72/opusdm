@@ -3,6 +3,7 @@
 //! hotkeys of the terminal actions.
 
 use crate::actions::Action;
+use crate::agent::config::AgentConfig;
 use opusdm_ipc::settings::{config_dir, load_json, save_json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -61,6 +62,8 @@ pub struct TerminalConfig {
     /// Accelerator (GTK syntax, e.g. `<Ctrl><Shift>o`) per action id. A
     /// missing entry falls back to the default; an empty string disables it.
     pub hotkeys: BTreeMap<String, String>,
+    /// The AI agent sidebar: which ACP server to start.
+    pub agent: AgentConfig,
 }
 
 impl Default for TerminalConfig {
@@ -74,6 +77,7 @@ impl Default for TerminalConfig {
             audible_bell: false,
             bold_is_bright: true,
             hotkeys: BTreeMap::new(),
+            agent: AgentConfig::default(),
         }
     }
 }
