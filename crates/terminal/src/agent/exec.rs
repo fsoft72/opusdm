@@ -79,6 +79,11 @@ const NO_ROW: &str = "\n";
 /// Only `Rc<TermState>` is ever stored under it.
 const STATE_KEY: &str = "opusdm-agent-term-state";
 
+/// What VTE sends to the child when the terminal gains or loses the focus
+/// while the program asked for focus reports (mode 1004). Each one comes in
+/// a `commit` signal of its own.
+const FOCUS_REPORTS: [&str; 2] = ["\x1b[I", "\x1b[O"];
+
 /// Log tag of this module.
 const TAG: &str = "opusdm-terminal";
 
@@ -96,8 +101,12 @@ pub struct InputTracker {
 }
 
 impl InputTracker {
-    /// Account for `text`, sent to the child by a key press or a paste.
+    /// Account for `text`, sent to the child by a key press or a paste. A
+    /// focus report (`ESC [ I` / `ESC [ O`, sent when the program turned
+    /// mode 1004 on and the focus moves, for example to the agent sidebar)
+    /// leaves the line as it was; it comes in a commit of its own.
     pub fn on_commit(&mut self, text: &str) {
+        if FOCUS_REPORTS.contains(&text) { return; }
         for c in text.chars() {
             self.dirty = !matches!(c, '\r' | '\n' | '\x03');
         }
@@ -749,6 +758,25 @@ mod tests {
         t.on_commit("again");
         t.on_commit("\n");
         assert!(!t.dirty());
+    }
+
+    #[test]
+    fn focus_reports_leave_the_line_as_it_was() {
+        let mut t = InputTracker::default();
+        t.on_commit("\x1b[O");
+        t.on_commit("\x1b[I");
+        assert!(!t.dirty());
+        t.on_commit("ls");
+        t.on_commit("\x1b[O");
+        t.on_commit("\x1b[I");
+        assert!(t.dirty());
+    }
+
+    #[test]
+    fn a_focus_report_glued_to_other_text_still_counts() {
+        let mut t = InputTracker::default();
+        t.on_commit("\x1b[Ix");
+        assert!(t.dirty());
     }
 
     #[test]
