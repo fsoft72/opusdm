@@ -26,6 +26,8 @@ const TERMINAL_CSS: &str = "
 .term-pane.focused { border-color: #3daee9; }
 window.opusdm-terminal notebook > header tab { padding: 2px 6px; min-height: 0; }
 window.opusdm-terminal notebook > header tab button { min-height: 0; min-width: 0; padding: 0; }
+.agent-sidebar-handle { background: transparent; }
+.agent-sidebar-handle:hover, .agent-sidebar-handle.dragging { background: alpha(#3daee9, 0.35); }
 .agent-sidebar { border-left: 1px solid alpha(currentColor, 0.25); padding: 6px; }
 .agent-sidebar .agent-conversation { padding: 4px; }
 .agent-sidebar .agent-user { background: alpha(#3daee9, 0.15); border-radius: 4px; padding: 4px 6px; }

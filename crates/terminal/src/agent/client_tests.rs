@@ -50,7 +50,7 @@ fn mock_path() -> PathBuf {
 
 /// A `Custom` config running the mock with `args`.
 fn mock_config(args: &[&str]) -> AgentConfig {
-    AgentConfig { server: AgentServer::Custom, command: mock_path().to_string_lossy().to_string(), arguments: args.iter().map(|arg| arg.to_string()).collect() }
+    AgentConfig { server: AgentServer::Custom, command: mock_path().to_string_lossy().to_string(), arguments: args.iter().map(|arg| arg.to_string()).collect(), ..Default::default() }
 }
 
 /// Waits up to `timeout` for the next event.
@@ -336,7 +336,7 @@ fn wait_error_then_disconnected(handle: &AgentHandle) -> String {
 
 #[test]
 fn a_server_that_cannot_start_reports_an_error_event() {
-    let config = AgentConfig { server: AgentServer::Custom, command: "/nonexistent".into(), arguments: Vec::new() };
+    let config = AgentConfig { server: AgentServer::Custom, command: "/nonexistent".into(), arguments: Vec::new(), ..Default::default() };
     let handle = start(&config, std::env::temp_dir());
     let message = wait_error_then_disconnected(&handle);
     assert!(message.contains("/nonexistent"), "{message}");
@@ -373,7 +373,7 @@ fn a_server_that_dies_shows_its_stderr() {
 #[test]
 fn an_empty_custom_command_is_rejected_without_spawning() {
     for command in ["", "   "] {
-        let config = AgentConfig { server: AgentServer::Custom, command: command.into(), arguments: vec!["x".into()] };
+        let config = AgentConfig { server: AgentServer::Custom, command: command.into(), arguments: vec!["x".into()], ..Default::default() };
         let handle = start(&config, std::env::temp_dir());
         let message = wait_error_then_disconnected(&handle);
         assert!(message.contains("command"), "{message}");

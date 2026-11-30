@@ -994,6 +994,14 @@ split panes in the style of Terminator.
   changed under **Hotkeys**) opens a sidebar on the right of the window where you chat with an AI
   coding agent that speaks the Agent Client Protocol (ACP). It is off until you open it: a window
   that never opens the sidebar starts nothing.
+  - **Width:** the column has a fixed width (380 px at first) that never changes by itself: not
+    when you open and close it, not when the answers get long. Drag its left edge (a thin strip
+    that highlights under the pointer) to make it wider or narrower, between 200 and 1200 px; the
+    new width is saved in `terminal.json` (`agent.sidebar_width`) and used at the next run. It is
+    limited only when the window is too narrow to show it (the terminal keeps at least 200 px,
+    and the column never gets narrower than 200 px): the saved width is not changed then, and it
+    is back in full when the window is wide enough again. A window cannot be made narrower than
+    the column plus a few pixels: narrow the column first.
   - **Server:** chosen in **Preferences > Agent**: **Claude Code** (default) or **pi**, both started
     with `npx`, so they need **Node.js** and a network connection at the first start, or
     **Custom**, any ACP server you give as a command and arguments. A change applies the next

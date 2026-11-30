@@ -32,7 +32,7 @@
 //! when the sidebar is attached.
 
 use crate::actions::Action;
-use crate::agent::config::{AgentConfig, AgentServer};
+use crate::agent::config::{AgentConfig, AgentServer, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_MIN_WIDTH};
 use crate::agent::markdown_block::MarkdownBlock;
 use crate::layout;
 use crate::shared::Shared;
@@ -48,13 +48,21 @@ use vte4::prelude::*;
 /// CSS class of the sidebar root box (left border, see `TERMINAL_CSS`).
 pub const SIDEBAR_CLASS: &str = "agent-sidebar";
 
-/// Width the sidebar asks for in a window of twice that width or more, in
-/// pixels.
-const SIDEBAR_WIDTH: i32 = 380;
+/// CSS class of the sidebar root (the drag handle and the body side by side).
+pub const SIDEBAR_ROOT_CLASS: &str = "agent-sidebar-root";
 
-/// Narrowest the sidebar gets: in a window narrower than twice
-/// `SIDEBAR_WIDTH` it takes half the window, but never less than this.
-const SIDEBAR_MIN_WIDTH: i32 = 200;
+/// CSS class of the drag handle on the left edge of the sidebar.
+const HANDLE_CLASS: &str = "agent-sidebar-handle";
+
+/// CSS class of the handle while the owner drags it.
+const HANDLE_DRAGGING_CLASS: &str = "dragging";
+
+/// Width of the drag handle strip, in pixels.
+const HANDLE_WIDTH: i32 = 6;
+
+/// Characters an ellipsized label of the sidebar asks for: one, so its text
+/// never sets the narrowest (or natural) width of the column.
+const ELLIPSIZED_WIDTH_CHARS: i32 = 1;
 
 /// Most rows the conversation keeps; past it the oldest rows that are not
 /// in use (a pending permission row, the waiting note, the text block being
@@ -212,6 +220,9 @@ enum EditKey {
 /// A tool call row: the expander and the parts shown in its label.
 struct ToolRow {
     expander: gtk::Expander,
+    /// The title in the expander header: ellipsized, so a long title never
+    /// widens the column.
+    heading: gtk::Label,
     detail: gtk::Label,
     title: String,
     status: String,
@@ -286,6 +297,9 @@ pub struct Sidebar {
     slot: gtk::Revealer,
     /// Root of the sidebar widgets, child of `slot`.
     root: gtk::Box,
+    /// True while the owner drags the handle: the live width of the drag
+    /// must not be overwritten by `_apply_width`.
+    dragging: Cell<bool>,
     status: gtk::Label,
     state: Cell<SidebarState>,
     /// Name of the server shown in the status line: the one the running
@@ -326,13 +340,25 @@ impl Sidebar {
             opusdm_ipc::err_log!(TAG, "agent sidebar: the window has no agent slot, no sidebar");
             return None;
         };
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        root.add_css_class(SIDEBAR_CLASS);
-        root.set_width_request(SIDEBAR_WIDTH);
+        // The root is the handle and the body side by side. Its width
+        // request (set only by `_apply_width`) is the width of the column.
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root.add_css_class(SIDEBAR_ROOT_CLASS);
         // Set explicitly: the expanding children inside (status, hint)
         // would otherwise make the slot expand too, and a closed slot would
         // keep a share of the window width.
         root.set_hexpand(false);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        body.add_css_class(SIDEBAR_CLASS);
+        body.set_hexpand(true);
+        let handle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        handle.add_css_class(HANDLE_CLASS);
+        handle.set_width_request(HANDLE_WIDTH);
+        handle.set_hexpand(false);
+        handle.set_cursor_from_name(Some("col-resize"));
+        handle.set_tooltip_text(Some("Drag to resize the agent column"));
+        root.append(&handle);
+        root.append(&body);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.add_css_class("agent-header");
@@ -340,6 +366,7 @@ impl Sidebar {
         status.set_xalign(0.0);
         status.set_hexpand(true);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.set_max_width_chars(ELLIPSIZED_WIDTH_CHARS);
         status.add_css_class("agent-status");
         let restart = gtk::Button::with_label("Restart");
         restart.set_visible(false);
@@ -379,6 +406,7 @@ impl Sidebar {
         hint.set_hexpand(true);
         // Ellipsized, so the hint does not set the narrowest sidebar width.
         hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        hint.set_max_width_chars(ELLIPSIZED_WIDTH_CHARS);
         hint.add_css_class("dim-label");
         let stop = gtk::Button::with_label("Stop");
         stop.set_sensitive(false);
@@ -386,10 +414,10 @@ impl Sidebar {
         footer.append(&hint);
         footer.append(&stop);
 
-        root.append(&header);
-        root.append(&scroller);
-        root.append(&input_scroller);
-        root.append(&footer);
+        body.append(&header);
+        body.append(&scroller);
+        body.append(&input_scroller);
+        body.append(&footer);
 
         let (output_tx, output_rx) = async_channel::unbounded();
         let sidebar = Rc::new_cyclic(|this| Sidebar {
@@ -398,6 +426,7 @@ impl Sidebar {
             window: window.downgrade(),
             slot,
             root,
+            dragging: Cell::new(false),
             status,
             state: Cell::new(SidebarState::NotConnected),
             server_name: RefCell::new(_server_name(&shared.config().agent)),
@@ -419,6 +448,9 @@ impl Sidebar {
             output_rx: RefCell::new(Some(output_rx)),
         });
         sidebar.set_state(SidebarState::NotConnected);
+        sidebar._apply_width();
+        sidebar._connect_handle(&handle);
+        sidebar._connect_window_resize(window);
         sidebar._connect_buttons();
         sidebar._connect_follow();
         sidebar._connect_input();
@@ -442,13 +474,10 @@ impl Sidebar {
         if self.is_open() { self.close() } else { self.open() }
     }
 
-    /// Show the sidebar and focus the input. The width is chosen from the
-    /// window width at each opening (see `_sidebar_width`).
+    /// Show the sidebar and focus the input. The width is the stored one,
+    /// limited by the current window width (see `effective_width`).
     pub fn open(&self) {
-        match self.window.upgrade() {
-            Some(window) => self.root.set_width_request(_sidebar_width(window.width())),
-            None => opusdm_ipc::err_log!(TAG, "agent sidebar: opened while its window is gone, width unchanged"),
-        }
+        self._apply_width();
         self.slot.set_reveal_child(true);
         if self.input.grab_focus() { return; }
         // The revealer may map its child only on the next frame.
@@ -459,6 +488,123 @@ impl Sidebar {
             }
             None => opusdm_ipc::err_log!(TAG, "agent sidebar: the input is gone before it could get the focus"),
         });
+    }
+
+
+    /// Set the width of the column from the stored width and the current
+    /// window width. The only place that sets the width request of the
+    /// root, besides the live feedback of a drag. A window that is gone is
+    /// logged and the width stays as it is.
+    fn _apply_width(&self) {
+        if self.dragging.get() { return; }
+        let Some(window) = self.window.upgrade() else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: the window is gone, width unchanged");
+            return;
+        };
+        let stored = self.shared.config().agent.sidebar_width;
+        self.root.set_width_request(effective_width(stored, window.width()));
+    }
+
+    /// Re-apply the width when the window is resized while the sidebar is
+    /// open (a drag of the window edge, maximize, tiling). The handler lives
+    /// in the surface of the window and holds the sidebar weakly: a failed
+    /// upgrade (the window is still alive, so the sidebar was dropped) is
+    /// logged. The width is applied on the next idle, because the window
+    /// reports its new width only after its next layout.
+    fn _connect_window_resize(&self, window: &gtk::ApplicationWindow) {
+        let Some(surface) = window.surface() else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: the window has no surface, the width is not updated when the window is resized");
+            return;
+        };
+        let this = self.this.clone();
+        let last_width = Cell::new(0);
+        surface.connect_layout(move |_, width, _| {
+            // A relayout of the same size (the width request changed) is not a resize.
+            if last_width.replace(width) == width { return; }
+            let this = this.clone();
+            glib::idle_add_local_once(move || match this.upgrade() {
+                Some(sidebar) => {
+                    if sidebar.is_open() { sidebar._apply_width(); }
+                }
+                None => opusdm_ipc::err_log!(TAG, "agent sidebar: the window was resized but its sidebar is gone, width not updated"),
+            });
+        });
+    }
+
+    /// Connect the drag gesture of the handle. The gesture and its closures
+    /// belong to the handle (owned by the root, owned by the sidebar) and
+    /// hold the sidebar weakly; a failed upgrade is logged. The pointer is
+    /// measured in window coordinates, because the handle itself moves while
+    /// the column changes width.
+    fn _connect_handle(&self, handle: &gtk::Box) {
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gdk::BUTTON_PRIMARY);
+        let start_width = Rc::new(Cell::new(0));
+        let start_x = Rc::new(Cell::new(0.0_f64));
+        let width_now = Rc::new(Cell::new(0));
+        {
+            let this = self.this.clone();
+            let handle = handle.downgrade();
+            let (start_width, start_x, width_now) = (start_width.clone(), start_x.clone(), width_now.clone());
+            drag.connect_drag_begin(move |_, x, y| {
+                let (Some(sidebar), Some(handle)) = (this.upgrade(), handle.upgrade()) else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag started but the sidebar is gone");
+                    return;
+                };
+                let Some(window_x) = _window_x(&handle, x, y) else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag started but the handle is not in a window, no resize");
+                    return;
+                };
+                sidebar.dragging.set(true);
+                start_width.set(sidebar.root.width());
+                start_x.set(window_x);
+                width_now.set(sidebar.root.width());
+                handle.add_css_class(HANDLE_DRAGGING_CLASS);
+            });
+        }
+        {
+            let this = self.this.clone();
+            let handle = handle.downgrade();
+            let (start_width, start_x, width_now) = (start_width.clone(), start_x.clone(), width_now.clone());
+            drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+                let (Some(sidebar), Some(handle)) = (this.upgrade(), handle.upgrade()) else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag update but the sidebar is gone");
+                    return;
+                };
+                let Some((x, y)) = gesture.start_point().map(|(x, y)| (x + offset_x, y + offset_y)) else { return };
+                let Some(window_x) = _window_x(&handle, x, y) else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag update but the handle is not in a window");
+                    return;
+                };
+                let dragged = dragged_width(start_width.get(), window_x - start_x.get());
+                width_now.set(dragged);
+                let Some(window) = sidebar.window.upgrade() else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag update but the window is gone");
+                    return;
+                };
+                sidebar.root.set_width_request(effective_width(dragged, window.width()));
+            });
+        }
+        {
+            let this = self.this.clone();
+            let handle = handle.downgrade();
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some(handle) = handle.upgrade() { handle.remove_css_class(HANDLE_DRAGGING_CLASS); }
+                let Some(sidebar) = this.upgrade() else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag ended but the sidebar is gone, width not saved");
+                    return;
+                };
+                sidebar.dragging.set(false);
+                // A drag that never moved keeps the stored width.
+                if width_now.get() != start_width.get() {
+                    if let Err(e) = sidebar.shared.set_agent_sidebar_width(width_now.get()) {
+                        opusdm_ipc::err_log!(TAG, "agent sidebar: the new width {} was not saved: {e}", width_now.get());
+                    }
+                }
+                sidebar._apply_width();
+            });
+        }
+        handle.add_controller(drag);
     }
 
     /// Hide the sidebar and give the focus back to the target terminal (the
@@ -620,10 +766,17 @@ impl Sidebar {
         if let Some(row) = self.tool_calls.borrow_mut().get_mut(id) {
             if !title.is_empty() { row.title = title.to_string(); }
             if !status.is_empty() { row.status = status.to_string(); }
-            row.expander.set_label(Some(&display_text(&_tool_label(&row.title, &row.status))));
+            _set_heading(&row.heading, &_tool_label(&row.title, &row.status));
             return;
         }
-        let expander = gtk::Expander::new(Some(&display_text(&_tool_label(title, status))));
+        let heading = gtk::Label::new(None);
+        heading.set_xalign(0.0);
+        heading.set_hexpand(true);
+        heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        heading.set_max_width_chars(ELLIPSIZED_WIDTH_CHARS);
+        _set_heading(&heading, &_tool_label(title, status));
+        let expander = gtk::Expander::new(None);
+        expander.set_label_widget(Some(&heading));
         expander.add_css_class("agent-tool");
         let detail = gtk::Label::new(None);
         detail.set_xalign(0.0);
@@ -632,7 +785,7 @@ impl Sidebar {
         detail.set_selectable(true);
         expander.set_child(Some(&detail));
         self._push_row(&expander);
-        let row = ToolRow { expander, detail, title: title.to_string(), status: status.to_string() };
+        let row = ToolRow { expander, heading, detail, title: title.to_string(), status: status.to_string() };
         self.tool_calls.borrow_mut().insert(id.to_string(), row);
     }
 
@@ -950,6 +1103,22 @@ fn _send(tx: &async_channel::Sender<SidebarOutput>, output: SidebarOutput) {
     }
 }
 
+/// The x coordinate, in the window of `handle`, of the point (`x`, `y`) given
+/// in the coordinates of `handle`. `None` when the handle is in no window.
+fn _window_x(handle: &gtk::Box, x: f64, y: f64) -> Option<f64> {
+    let window = handle.root()?;
+    let point = handle.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32))?;
+    Some(f64::from(point.x()))
+}
+
+/// Show `text` (made safe for GTK) in the tool heading `label`, with the
+/// whole text as its tooltip for when it is cut by the ellipsis.
+fn _set_heading(label: &gtk::Label, text: &str) {
+    let text = display_text(text);
+    label.set_text(&text);
+    label.set_tooltip_text(Some(&text));
+}
+
 /// A wrapping, selectable label for a conversation row.
 fn _message_label(text: &str, class: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(&display_text(text)));
@@ -961,13 +1130,26 @@ fn _message_label(text: &str, class: &str) -> gtk::Label {
     label
 }
 
-/// Width of the sidebar in a window `window_width` pixels wide: half the
-/// window, between `SIDEBAR_MIN_WIDTH` and `SIDEBAR_WIDTH`, so opening it
-/// never makes a narrow window grow. `SIDEBAR_WIDTH` when the width is not
-/// known yet (0).
-fn _sidebar_width(window_width: i32) -> i32 {
-    if window_width <= 0 { return SIDEBAR_WIDTH; }
-    (window_width / 2).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH)
+/// The width the sidebar takes in a window `window_width` pixels wide when
+/// the owner stored `stored`: the stored value (clamped to the allowed
+/// range) in a window wide enough, otherwise limited so that
+/// `TERMINAL_MIN_WIDTH` pixels stay for the terminals, but never below
+/// `SIDEBAR_MIN_WIDTH`. The clamped stored value when the window width is
+/// not known yet (`window_width <= 0`). Pure: the stored value is never
+/// changed by this.
+pub fn effective_width(stored: i32, window_width: i32) -> i32 {
+    let stored = stored.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    if window_width <= 0 { return stored; }
+    stored.min((window_width - TERMINAL_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH))
+}
+
+/// The width of a drag that started at `start` pixels and moved the pointer
+/// `offset_x` pixels to the right: dragging left widens the sidebar (it is
+/// the right column), dragging right narrows it. Rounded and clamped to
+/// `SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH`.
+pub fn dragged_width(start: i32, offset_x: f64) -> i32 {
+    let width = (f64::from(start) - offset_x).round();
+    width.clamp(f64::from(SIDEBAR_MIN_WIDTH), f64::from(SIDEBAR_MAX_WIDTH)) as i32
 }
 
 /// Indexes of the rows to remove so that at most `cap` rows stay: the
@@ -1117,12 +1299,54 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_takes_half_a_narrow_window() {
-        assert_eq!(_sidebar_width(0), SIDEBAR_WIDTH);
-        assert_eq!(_sidebar_width(1200), SIDEBAR_WIDTH);
-        assert_eq!(_sidebar_width(760), SIDEBAR_WIDTH);
-        assert_eq!(_sidebar_width(600), 300);
-        assert_eq!(_sidebar_width(300), SIDEBAR_MIN_WIDTH);
+    fn effective_width_keeps_the_stored_value_in_a_wide_window() {
+        assert_eq!(effective_width(380, 1600), 380);
+        assert_eq!(effective_width(700, 1600), 700);
+        assert_eq!(effective_width(380, 580), 380);
+        assert_eq!(effective_width(99999, 5000), SIDEBAR_MAX_WIDTH);
+    }
+
+    #[test]
+    fn effective_width_leaves_room_for_the_terminal() {
+        assert_eq!(effective_width(380, 500), 300);
+        assert_eq!(effective_width(700, 800), 600);
+        assert_eq!(effective_width(380, 579), 379);
+    }
+
+    #[test]
+    fn effective_width_never_below_the_minimum() {
+        assert_eq!(effective_width(380, 300), SIDEBAR_MIN_WIDTH);
+        assert_eq!(effective_width(380, 1), SIDEBAR_MIN_WIDTH);
+        assert_eq!(effective_width(0, 1600), SIDEBAR_MIN_WIDTH);
+        assert_eq!(effective_width(-7, 1600), SIDEBAR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn effective_width_without_a_window_width_gives_the_stored_value() {
+        assert_eq!(effective_width(380, 0), 380);
+        assert_eq!(effective_width(512, -1), 512);
+        assert_eq!(effective_width(5, 0), SIDEBAR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn dragged_width_grows_when_dragging_left() {
+        assert_eq!(dragged_width(380, -50.0), 430);
+        assert_eq!(dragged_width(380, -0.4), 380);
+        assert_eq!(dragged_width(380, -0.6), 381);
+    }
+
+    #[test]
+    fn dragged_width_shrinks_when_dragging_right() {
+        assert_eq!(dragged_width(380, 80.0), 300);
+        assert_eq!(dragged_width(380, 0.0), 380);
+    }
+
+    #[test]
+    fn dragged_width_is_clamped() {
+        assert_eq!(dragged_width(380, 5000.0), SIDEBAR_MIN_WIDTH);
+        assert_eq!(dragged_width(380, -5000.0), SIDEBAR_MAX_WIDTH);
+        assert_eq!(dragged_width(380, f64::MAX), SIDEBAR_MIN_WIDTH);
+        assert_eq!(dragged_width(380, f64::MIN), SIDEBAR_MAX_WIDTH);
     }
 
     #[test]

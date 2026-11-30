@@ -42,7 +42,7 @@ const AGENT_HINT: &str = "Needs Node.js (npx) and network at the first start. Ch
 /// back to Custom (the presets ignore those fields when they run).
 pub fn agent_config_from_form(server_index: u32, command: &str, arguments: &str) -> AgentConfig {
     match AGENT_SERVERS.get(server_index as usize) {
-        Some(AgentServer::Custom) => AgentConfig { server: AgentServer::Custom, command: command.trim().to_string(), arguments: split_arguments(arguments) },
+        Some(AgentServer::Custom) => AgentConfig { server: AgentServer::Custom, command: command.trim().to_string(), arguments: split_arguments(arguments), ..Default::default() },
         Some(&server) => AgentConfig { server, ..Default::default() },
         None => AgentConfig::default(),
     }
@@ -424,7 +424,7 @@ fn build_agent_page(agent: &AgentConfig) -> AgentWidgets {
 /// same keys.
 fn read_form(form: &Form, config: TerminalConfig) -> Result<TerminalConfig, String> {
     let mut config = read_general(form, config);
-    config.agent = read_agent(form);
+    config.agent = _keep_sidebar_width(&config.agent, read_agent(form));
     config.hotkeys.clear();
     let mut used: Vec<(Action, gdk::Key, gdk::ModifierType)> = Vec::new();
     for (action, entry) in &form.hotkeys {
@@ -448,6 +448,14 @@ fn read_form(form: &Form, config: TerminalConfig) -> Result<TerminalConfig, Stri
         }
     }
     Ok(config)
+}
+
+/// `from_form` with the sidebar width of `current`: the Preferences page has
+/// no control for the width (only a drag of the sidebar edge changes it), so
+/// saving the page must never reset it.
+fn _keep_sidebar_width(current: &AgentConfig, mut from_form: AgentConfig) -> AgentConfig {
+    from_form.sidebar_width = current.sidebar_width;
+    from_form
 }
 
 /// The agent config of `form`. A preset keeps the custom command and
@@ -577,7 +585,7 @@ mod tests {
     #[test]
     fn presets_ignore_the_typed_fields() {
         let claude = agent_config_from_form(0, "x", "y z");
-        assert_eq!(claude, AgentConfig { server: AgentServer::ClaudeCode, command: String::new(), arguments: vec![] });
+        assert_eq!(claude, AgentConfig::default());
         let pi = agent_config_from_form(1, "x", "y");
         assert_eq!(pi.server, AgentServer::Pi);
         assert!(pi.command.is_empty() && pi.arguments.is_empty());
@@ -601,6 +609,14 @@ mod tests {
     }
 
     #[test]
+    fn saving_the_form_keeps_the_dragged_sidebar_width() {
+        let current = AgentConfig { sidebar_width: 640, ..Default::default() };
+        let saved = _keep_sidebar_width(&current, agent_config_from_form(1, "", ""));
+        assert_eq!(saved.sidebar_width, 640);
+        assert_eq!(saved.server, AgentServer::Pi);
+    }
+
+    #[test]
     fn an_unknown_index_gives_the_default_server() {
         assert_eq!(agent_config_from_form(99, "x", "y"), AgentConfig::default());
     }
@@ -619,8 +635,8 @@ mod tests {
         let configs = [
             AgentConfig::default(),
             AgentConfig { server: AgentServer::Pi, ..Default::default() },
-            AgentConfig { server: AgentServer::Custom, command: "my-agent".into(), arguments: vec!["--acp".into(), "-v".into()] },
-            AgentConfig { server: AgentServer::Custom, command: String::new(), arguments: vec![] },
+            AgentConfig { server: AgentServer::Custom, command: "my-agent".into(), arguments: vec!["--acp".into(), "-v".into()], ..Default::default() },
+            AgentConfig { server: AgentServer::Custom, ..Default::default() },
         ];
         for config in configs {
             let (index, command, args) = agent_form_values(&config);

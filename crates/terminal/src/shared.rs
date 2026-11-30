@@ -1,6 +1,7 @@
 //! State shared by every window of one `opusdm-terminal` process: the
 //! config, the loaded themes and the order in which terminals got the focus.
 
+use crate::agent::config::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
 use crate::agent::exec::Bridge;
 use crate::config::{self, TerminalConfig};
 use crate::theme::{self, TerminalTheme};
@@ -71,6 +72,19 @@ impl Shared {
         self.reload_themes();
         self.preview(&self.config());
         Ok(())
+    }
+
+    /// Remember `width` as the agent sidebar width (clamped to the allowed
+    /// range) and save it to `terminal.json`. Lighter than `update_config`:
+    /// the themes are not reloaded and no terminal is touched. The width is
+    /// kept for the rest of the run even when the save fails (the error
+    /// message is returned for the caller to log), so a drag is never undone
+    /// by a full disk.
+    pub fn set_agent_sidebar_width(&self, width: i32) -> Result<(), String> {
+        let mut config = self.config();
+        config.agent.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        *self.config.borrow_mut() = config.clone();
+        config::save(&config)
     }
 
     /// Apply `config` to every open terminal without storing it, for the

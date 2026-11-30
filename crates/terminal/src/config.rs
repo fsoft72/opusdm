@@ -3,7 +3,7 @@
 //! hotkeys of the terminal actions.
 
 use crate::actions::Action;
-use crate::agent::config::AgentConfig;
+use crate::agent::config::{AgentConfig, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
 use opusdm_ipc::settings::{config_dir, load_json, save_json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -86,6 +86,7 @@ impl TerminalConfig {
     /// The config with every value inside its allowed range.
     fn sanitized(mut self) -> Self {
         self.scrollback_lines = self.scrollback_lines.min(MAX_SCROLLBACK_LINES);
+        self.agent.sidebar_width = self.agent.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         if self.font.trim().is_empty() {
             self.font = DEFAULT_FONT.to_string();
         }
@@ -129,12 +130,12 @@ pub fn save(config: &TerminalConfig) -> Result<(), String> {
 }
 
 /// Load the config from `path`.
-fn load_from(path: &Path) -> TerminalConfig {
+pub(crate) fn load_from(path: &Path) -> TerminalConfig {
     load_json::<TerminalConfig>(path, "opusdm-terminal", "terminal options").sanitized()
 }
 
 /// Save the config to `path`; the error names the file.
-fn save_to(path: &Path, config: &TerminalConfig) -> Result<(), String> {
+pub(crate) fn save_to(path: &Path, config: &TerminalConfig) -> Result<(), String> {
     save_json(path, &config.clone().sanitized()).map_err(|e| format!("Cannot save the options to {}: {e}", path.display()))
 }
 
