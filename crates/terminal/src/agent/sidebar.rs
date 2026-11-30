@@ -32,6 +32,7 @@
 //! when the sidebar is attached.
 
 use crate::actions::Action;
+use crate::agent::command_row::{command_heading, CommandActions, COMMAND_CLASS};
 use crate::agent::config::{AgentConfig, AgentServer, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_MIN_WIDTH};
 use crate::agent::markdown_block::MarkdownBlock;
 use crate::layout;
@@ -226,9 +227,14 @@ struct ToolRow {
     /// The title in the expander header: ellipsized, so a long title never
     /// widens the column.
     heading: gtk::Label,
+    /// The header of the expander: the heading, and the "copy" and "show"
+    /// buttons of a command row.
+    header: gtk::Box,
     detail: gtk::Label,
     title: String,
     status: String,
+    /// The buttons of a command row (`None` for any other tool call).
+    command: Option<CommandActions>,
 }
 
 /// The streamed text block at the end of the conversation.
@@ -780,8 +786,11 @@ impl Sidebar {
         heading.set_ellipsize(gtk::pango::EllipsizeMode::End);
         heading.set_max_width_chars(ELLIPSIZED_WIDTH_CHARS);
         _set_heading(&heading, &_tool_label(title, status));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        header.set_hexpand(true);
+        header.append(&heading);
         let expander = gtk::Expander::new(None);
-        expander.set_label_widget(Some(&heading));
+        expander.set_label_widget(Some(&header));
         expander.add_css_class("agent-tool");
         let detail = gtk::Label::new(None);
         detail.set_xalign(0.0);
@@ -790,8 +799,30 @@ impl Sidebar {
         detail.set_selectable(true);
         expander.set_child(Some(&detail));
         self._push_row(&expander);
-        let row = ToolRow { expander, heading, detail, title: title.to_string(), status: status.to_string() };
+        let row = ToolRow { expander, heading, header, detail, title: title.to_string(), status: status.to_string(), command: None };
         self.tool_calls.borrow_mut().insert(id.to_string(), row);
+    }
+
+    /// Mark tool call `id` as a shell command: its heading and detail use a
+    /// monospace font, the heading shows the first line of `command`, and the
+    /// row gets a "copy" and a "show" button that act on the whole `command`,
+    /// byte for byte (the command check refuses control characters other
+    /// than tab and newline, so the text drawn is the text sent). Logged when
+    /// the tool call is unknown.
+    pub fn set_tool_command(&self, id: &str, command: &str) {
+        let mut rows = self.tool_calls.borrow_mut();
+        let Some(row) = rows.get_mut(id) else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: command for unknown tool call {id}, no copy or show button");
+            return;
+        };
+        row.title = command_heading(command);
+        _set_heading(&row.heading, &_tool_label(&row.title, &row.status));
+        row.heading.add_css_class(COMMAND_CLASS);
+        row.detail.add_css_class(COMMAND_CLASS);
+        match &row.command {
+            Some(actions) => actions.set_command(command),
+            None => row.command = Some(CommandActions::new(&row.header, command)),
+        }
     }
 
     /// Set the text shown when tool call `id` is expanded (its command or
@@ -807,6 +838,14 @@ impl Sidebar {
     /// failed command); the state stays as it is.
     pub fn append_error(&self, message: &str) {
         let label = _message_label(message, "agent-error");
+        self._push_row(&label);
+    }
+
+    /// Show an error row for a failed command: like [`Self::append_error`],
+    /// with the command in a monospace font.
+    pub fn append_command_error(&self, command: &str, error: &str) {
+        let label = _message_label("", "agent-error");
+        label.set_markup(&_command_error_markup(command, error));
         self._push_row(&label);
     }
 
@@ -1140,6 +1179,14 @@ fn _set_heading(label: &gtk::Label, text: &str) {
     label.set_tooltip_text(Some(&text));
 }
 
+/// Pango markup of "Command `x` failed: e": the command part in monospace,
+/// everything escaped and cleaned like the other rows.
+fn _command_error_markup(command: &str, error: &str) -> String {
+    let command = glib::markup_escape_text(&display_text(command));
+    let error = glib::markup_escape_text(&display_text(error));
+    format!("Command <tt>{command}</tt> failed: {error}")
+}
+
 /// A wrapping, selectable label for a conversation row.
 fn _message_label(text: &str, class: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(&display_text(text)));
@@ -1278,6 +1325,12 @@ mod tests {
         assert_eq!(display_text("\x1b[31mred\r"), "\u{fffd}[31mred\u{fffd}");
         assert_eq!(display_text("x\x7fy\u{85}z\u{9f}"), "x\u{fffd}y\u{fffd}z\u{fffd}");
         assert_eq!(display_text("\u{a0}"), "\u{a0}");
+    }
+
+    #[test]
+    fn a_failed_command_is_marked_up_in_monospace_and_escaped() {
+        assert_eq!(_command_error_markup("echo '<b>&'", "no <shell>"), "Command <tt>echo &apos;&lt;b&gt;&amp;&apos;</tt> failed: no &lt;shell&gt;");
+        assert_eq!(_command_error_markup("a\u{1b}b", "x"), "Command <tt>a\u{fffd}b</tt> failed: x");
     }
 
     #[test]

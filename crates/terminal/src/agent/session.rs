@@ -34,6 +34,7 @@
 //!   `JoinHandle` is kept in the slot, and aborted on kill, release, restart,
 //!   end of the server and window close.
 
+use crate::agent::command_row::command_heading;
 use crate::agent::client::{self, AgentCommand, AgentEvent, AgentHandle, AgentStatus, PermissionChoice, TerminalRequest};
 use crate::agent::exec::{self, RunPhase, RunResult};
 use crate::agent::sidebar::{self, PermissionButton, Sidebar, SidebarOutput, SidebarState};
@@ -639,7 +640,8 @@ impl Session {
         let bridge = self.shared.bridge()?;
         let id = self.slots.borrow_mut().create(&command, SlotTask { term: term.downgrade(), task: None, output_limit });
         let tool = _tool_id(id);
-        self.sidebar.set_tool_call(&tool, &format!("$ {command}"), _phase_status(Phase::Queued));
+        self.sidebar.set_tool_call(&tool, &command_heading(&command), _phase_status(Phase::Queued));
+        self.sidebar.set_tool_command(&tool, &command);
         if let Some(note) = cwd_note(cwd.as_deref(), pane::working_directory(&term).as_deref()) {
             opusdm_ipc::debug_log!(TAG, "agent: {note}");
             self.sidebar.set_tool_call_detail(&tool, &note);
@@ -690,7 +692,7 @@ impl Session {
         self.sidebar.set_tool_call_detail(&tool, &detail);
         if let Err(e) = &result {
             let command = self.slots.borrow().command(id).unwrap_or_default().to_string();
-            self.sidebar.append_error(&format!("Command `{command}` failed: {e}"));
+            self.sidebar.append_command_error(&command, e);
         }
         let used = self.slots.borrow_mut().finish(id, result);
         if !used { opusdm_ipc::err_log!(TAG, "agent: terminal {id} ended after it was killed or released, its result is not used"); }

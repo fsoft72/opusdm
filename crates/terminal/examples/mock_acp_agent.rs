@@ -10,6 +10,8 @@
 //!   command go in `args`), waits for its exit, reads its output, releases it
 //!   and streams `exit <code>: <output>`.
 //! - `terminal-line <shell line>`: the same with the whole line as `command`.
+//! - `terminal-file <path>`: the same with the whole content of the file as
+//!   `command` (newlines, tabs, quotes, any size; for the command rows).
 //! - `read <path>` / `write <path>`: asks the client to read or write the file
 //!   and streams `read: <content>`, `written` or `refused: <error>`.
 //! - `slow`: streams `slow` and waits for `session/cancel`, then ends the turn
@@ -355,6 +357,10 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
         "permission-long" => return ask_permission(&connection, &session_id, true).await,
         "terminal" if !rest.is_empty() => run_terminal(&connection, &session_id, rest[0].clone(), rest[1..].to_vec()).await?,
         "terminal-line" => run_terminal(&connection, &session_id, rest.join(" "), Vec::new()).await?,
+        "terminal-file" => match std::fs::read_to_string(rest.join(" ")) {
+            Ok(command) => run_terminal(&connection, &session_id, command, Vec::new()).await?,
+            Err(err) => say(&connection, &session_id, &format!("cannot read the command file: {err}"))?,
+        },
         "read" => read_file(&connection, &session_id, &rest.join(" ")).await?,
         "write" => write_file(&connection, &session_id, &rest.join(" ")).await?,
         "run" => run_with_permission(&connection, &session_id, rest.join(" ")).await?,

@@ -1,6 +1,7 @@
 //! The AI agent sidebar of the terminal (ACP client).
 
 pub mod client;
+pub mod command_row;
 pub mod config;
 pub mod done;
 pub mod exec;

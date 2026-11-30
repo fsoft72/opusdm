@@ -37,6 +37,8 @@ window.opusdm-terminal notebook > header tab button { min-height: 0; min-width: 
 .agent-sidebar .agent-input { padding: 4px; }
 .agent-sidebar .agent-thought { opacity: 0.7; font-style: italic; }
 .agent-sidebar .agent-note { opacity: 0.8; font-size: smaller; }
+.agent-sidebar .agent-command, .agent-command { font-family: monospace; }
+.agent-sidebar button.agent-command-button { min-height: 0; min-width: 0; padding: 0 4px; font-size: smaller; }
 .agent-sidebar textview.agent-markdown, .agent-sidebar textview.agent-markdown > text { background: transparent; }
 ";
 

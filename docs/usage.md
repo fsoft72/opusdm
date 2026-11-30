@@ -1012,7 +1012,15 @@ split panes in the style of Terminator.
     last (else the first one of the current tab). Its commands are typed at your prompt and run
     there, visibly, in your own shell, so `cd`, variables and aliases persist like commands you
     typed yourself. Each one appears in the sidebar as a `$ command` row with its state and exit
-    code.
+    code. The command is drawn in a monospace font (a command of several lines shows its first
+    line and `...`). Two small buttons sit at the right of the row: **copy** puts the whole
+    command, exactly as the agent sent it, in the clipboard (the button says "copied" for a
+    second), and **show** opens a popup with the whole command in a monospace font (it scrolls
+    when long; Escape or a click outside closes it). The buttons never widen the column: a long
+    command is cut with `...` in the row. A command the terminal refuses (too long, or with a
+    control character) gets only an error row, with no buttons; when a command fails, the error
+    row shows it in a monospace font. The title of a permission question is shown as the server
+    sent it (not monospace).
   - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
     bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
     You can select their text with the mouse and copy it with Ctrl+C or the right-click menu. A long code
