@@ -289,8 +289,9 @@ impl MarkdownBlock {
         if self.timer.borrow().is_some() { return; }
         let this = self.this.clone();
         let id = glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms.into()), move || {
+            // `Drop` removes this timer, so a failed upgrade is a bug.
             let Some(block) = this.upgrade() else {
-                opusdm_ipc::err_log!(TAG, "agent markdown block: gone before its refresh, the last chunks are not shown");
+                opusdm_ipc::err_log!(TAG, "agent markdown block: gone before its refresh although its drop removes the timer, the last chunks are not shown");
                 return;
             };
             block.timer.borrow_mut().take();
@@ -328,6 +329,15 @@ impl MarkdownBlock {
         self.renders.set(self.renders.get() + 1);
         let (total, longest) = self.render_ms.get();
         self.render_ms.set((total + took, longest.max(took)));
+    }
+}
+
+impl Drop for MarkdownBlock {
+    /// Remove the pending refresh timer: a block dropped while it streams
+    /// (its window closed) has nothing left to show, so the timer must not
+    /// fire and report lost chunks.
+    fn drop(&mut self) {
+        if let Some(id) = self.timer.get_mut().take() { id.remove(); }
     }
 }
 
@@ -560,6 +570,22 @@ mod tests {
         _wide_content_does_not_widen_the_block();
         _a_rendering_keeps_the_selection();
         _a_big_block_renders_only_at_the_end();
+        _a_dropped_block_removes_its_timer();
+    }
+
+    /// Dropping a block with a pending refresh removes the timer source.
+    fn _a_dropped_block_removes_its_timer() {
+        let block = MarkdownBlock::new();
+        block.append("first ");
+        block.append("second");
+        let raw = block.timer.borrow().as_ref().map(|id| id.as_raw()).expect("a pending timer");
+        // SAFETY: a lookup by id in the default main context (NULL), on the
+        // thread that runs it; the returned pointer is only compared to NULL.
+        let source = || unsafe { glib::ffi::g_main_context_find_source_by_id(std::ptr::null_mut(), raw) };
+        assert!(!source().is_null(), "the timer is pending before the drop");
+        drop(block);
+        assert!(source().is_null(), "the drop removed the timer");
+        _spin(u64::from(MARKDOWN_REFRESH_MS) * 2);
     }
 
     /// Past `MARKDOWN_LIVE_MAX_BYTES` the text shown stays as it was, with
