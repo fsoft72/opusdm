@@ -1000,22 +1000,40 @@ split panes in the style of Terminator.
     time the agent is started: after an error or when the server ended, press **Restart** in the
     sidebar to start it again with the new choice. A running session is never restarted by saving
     Preferences.
-  - **It works in your terminal:** the agent sees the terminal of the window that had the focus
-    last. Its commands are typed at your prompt and run there, visibly, in your own shell, so
-    `cd`, variables and aliases persist like commands you typed yourself. **Stop** sends Ctrl+C to
-    a command still running.
-  - **Permission:** before a command runs, the sidebar asks once with **Allow**, **Reject** and
-    **Allow always for this session**. The last answer is forgotten when the agent is restarted.
+  - **It works in your terminal:** the agent uses the terminal of this window that had the focus
+    last (else the first one of the current tab). Its commands are typed at your prompt and run
+    there, visibly, in your own shell, so `cd`, variables and aliases persist like commands you
+    typed yourself. Each one appears in the sidebar as a `$ command` row with its state and exit
+    code.
+  - **Stop:** ends the agent's current turn: the sidebar asks the server to cancel (ACP
+    `session/cancel`). It does not touch the terminal itself: a command still running gets Ctrl+C
+    only if the server then asks to kill it. If it does not, the
+    command keeps running in front of you and you can press Ctrl+C yourself.
+  - **Permission:** whether you are asked before a command runs or a file is written is decided by
+    the server, not by the terminal. When the server asks, the sidebar shows its options (such as
+    **Allow** and **Reject**) plus **Allow always for this session** (which answers its later
+    questions with "allow" until the agent is restarted) and **Deny** when the server offers no
+    refusal. A server set to allow everything, or with its own allow-list (for example the
+    permission settings of Claude Code), types its commands with no question: you only see the
+    `$ command` row appear. To run with a stricter mode, configure the server itself (for
+    **Custom**, through its command and arguments).
+  - **Files:** the agent may read and write only inside the directory it was started in (the
+    directory of the target terminal at start), and only regular UTF-8 text files of at most
+    8 MiB. FIFOs, devices, directories and larger files are refused with an error; a symbolic
+    link is followed for reading only when it stays inside that directory, and never written
+    through.
   - **Limits:**
     - the shell must be bash, zsh or fish style, with a line editor;
     - the output of full-screen programs (`vim`, `top`, ...) is not captured;
-    - a command with control characters (other than tab and newline) is refused;
+    - a command with control characters (other than tab and newline) or bidirectional override
+      characters is refused;
     - the agent waits up to 60 seconds for a free prompt (not busy, nothing typed on the line);
     - a command that continues on a second line (an open quote, a trailing backslash, the `>`
       continuation prompt) is not detected as finished.
   - **Logs:** the terminal writes problems, always, and traces when `OPUSDM_DEBUG=1`, as
     `[opusdm-terminal:PID] ...` lines on its standard error, wherever that goes for the way the
-    terminal was started. Errors also appear in the sidebar.
+    terminal was started. Errors also appear in the sidebar. A command shows up in the log only as
+    its length and first 40 characters; prompts are never logged.
 - **Themes:** separate from the Lister and desktop themes. Built in: OpusDM Dark (default), Tango
   Dark, Tango Light, Solarized Dark, Solarized Light, Dracula, Gruvbox Dark, Nord, One Dark and
   Classic Amiga. Add your own as one JSON file per theme in `~/.config/opusdm/terminal-themes/`
