@@ -7,6 +7,7 @@ pub mod done;
 pub mod exec;
 pub mod guard;
 pub mod markdown_block;
+pub mod options;
 pub mod paths;
 pub mod screen;
 pub mod session;

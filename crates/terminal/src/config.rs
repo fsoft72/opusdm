@@ -3,7 +3,8 @@
 //! hotkeys of the terminal actions.
 
 use crate::actions::Action;
-use crate::agent::config::{AgentConfig, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
+use crate::agent::config::{clean_choice, AgentConfig, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
+use crate::agent::options::OptionKind;
 use opusdm_ipc::settings::{config_dir, load_json, save_json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -87,6 +88,8 @@ impl TerminalConfig {
     fn sanitized(mut self) -> Self {
         self.scrollback_lines = self.scrollback_lines.min(MAX_SCROLLBACK_LINES);
         self.agent.sidebar_width = self.agent.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        self.agent.model = clean_choice(self.agent.model.take());
+        self.agent.effort = clean_choice(self.agent.effort.take());
         if self.font.trim().is_empty() {
             self.font = DEFAULT_FONT.to_string();
         }
@@ -137,13 +140,28 @@ pub fn save(config: &TerminalConfig) -> Result<(), String> {
 /// `fallback` (the config of this process) with the width. `width` is
 /// clamped to the allowed range.
 pub(crate) fn save_sidebar_width_to(path: &Path, width: i32, fallback: &TerminalConfig) -> Result<(), String> {
+    _update_file(path, fallback, "the sidebar width", |config| config.agent.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH))
+}
+
+/// Store `value` as the saved choice of `kind` (`agent.model` or
+/// `agent.effort`) in the file at `path`, changing nothing else, exactly
+/// like [`save_sidebar_width_to`]: the file is read again, an unreadable one
+/// is left alone (error returned), a missing one is written from `fallback`.
+pub(crate) fn save_agent_choice_to(path: &Path, kind: OptionKind, value: &str, fallback: &TerminalConfig) -> Result<(), String> {
+    _update_file(path, fallback, "the agent choice", |config| config.agent.set_choice(kind, value))
+}
+
+/// Read the config at `path` again (or take `fallback` when there is no
+/// file), apply `change` and save it. A file that exists but cannot be read
+/// or parsed is never replaced: the error names `what` and the file.
+fn _update_file(path: &Path, fallback: &TerminalConfig, what: &str, change: impl FnOnce(&mut TerminalConfig)) -> Result<(), String> {
     let mut config = if path.exists() {
         opusdm_ipc::settings::read_json::<TerminalConfig>(path, "opusdm-terminal", "terminal options")
-            .ok_or_else(|| format!("Cannot save the sidebar width: {} cannot be read, it is left as it is", path.display()))?
+            .ok_or_else(|| format!("Cannot save {what}: {} cannot be read, it is left as it is", path.display()))?
     } else {
         fallback.clone()
     };
-    config.agent.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    change(&mut config);
     save_to(path, &config)
 }
 
@@ -153,6 +171,16 @@ pub fn save_sidebar_width(width: i32, fallback: &TerminalConfig) -> Result<(), S
     let result = save_sidebar_width_to(&config_path(), width, fallback);
     if let Err(e) = &result {
         opusdm_ipc::err_log!("opusdm-terminal", "the new sidebar width {width} was not saved, it stays for this run: {e}");
+    }
+    result
+}
+
+/// Store the saved choice of `kind` in `terminal.json`, see
+/// [`save_agent_choice_to`]. A failure is logged here and returned.
+pub fn save_agent_choice(kind: OptionKind, value: &str, fallback: &TerminalConfig) -> Result<(), String> {
+    let result = save_agent_choice_to(&config_path(), kind, value, fallback);
+    if let Err(e) = &result {
+        opusdm_ipc::err_log!("opusdm-terminal", "the {} choice {value:?} was not saved, it stays for this run: {e}", kind.label());
     }
     result
 }
@@ -256,6 +284,64 @@ mod tests {
         let loaded = load_from(&path);
         assert_eq!(loaded.theme, "Dracula");
         assert_eq!(loaded.agent.sidebar_width, 450);
+    }
+
+    #[test]
+    fn saving_a_choice_changes_only_that_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        let stale = TerminalConfig { theme: "Dracula".into(), ..Default::default() };
+        let mut other = TerminalConfig { theme: "Nord".into(), font: "Fira 14".into(), scrollback_lines: 77, ..Default::default() };
+        other.hotkeys.insert("split-vertical".into(), "<Alt>v".into());
+        other.agent.sidebar_width = 640;
+        other.agent.effort = Some("low".into());
+        save_to(&path, &other).unwrap();
+        save_agent_choice_to(&path, OptionKind::Model, "opus", &stale).unwrap();
+        let mut expected = other.clone();
+        expected.agent.model = Some("opus".into());
+        assert_eq!(load_from(&path), expected);
+        save_agent_choice_to(&path, OptionKind::Effort, "max", &stale).unwrap();
+        expected.agent.effort = Some("max".into());
+        assert_eq!(load_from(&path), expected);
+    }
+
+    #[test]
+    fn the_width_save_and_the_choice_save_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        // Two processes with old copies of the config, saving in turn.
+        let a = TerminalConfig::default();
+        let b = TerminalConfig::default();
+        save_to(&path, &a).unwrap();
+        save_agent_choice_to(&path, OptionKind::Model, "sonnet", &a).unwrap();
+        save_sidebar_width_to(&path, 512, &b).unwrap();
+        save_agent_choice_to(&path, OptionKind::Effort, "high", &a).unwrap();
+        save_sidebar_width_to(&path, 300, &b).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.agent.sidebar_width, 300);
+        assert_eq!((loaded.agent.model.as_deref(), loaded.agent.effort.as_deref()), (Some("sonnet"), Some("high")));
+    }
+
+    #[test]
+    fn saving_a_choice_never_replaces_an_unparseable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let message = save_agent_choice_to(&path, OptionKind::Model, "opus", &TerminalConfig::default()).unwrap_err();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_blank_saved_choice_is_sanitised_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        let mut config = TerminalConfig::default();
+        config.agent.model = Some("  ".into());
+        config.agent.effort = Some(String::new());
+        save_to(&path, &config).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("model") && !text.contains("effort"), "{text}");
     }
 
     #[test]

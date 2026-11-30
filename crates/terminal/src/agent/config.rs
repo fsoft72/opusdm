@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::options::OptionKind;
+
 /// Program the presets run.
 const PRESET_COMMAND: &str = "npx";
 
@@ -80,6 +82,28 @@ fn _sidebar_width_or_default<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     Ok(SIDEBAR_DEFAULT_WIDTH)
 }
 
+/// Reads the `model` and `effort` fields without ever failing: a string
+/// that is blank becomes `None`, `null` is `None`, and any other type is
+/// logged and read as `None`, so one bad field cannot reset the whole
+/// `terminal.json`.
+fn _choice_or_none<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => Ok(clean_choice(Some(text))),
+        other => {
+            opusdm_ipc::err_log!(TAG, "terminal options: invalid agent model or effort {other}, ignored");
+            Ok(None)
+        }
+    }
+}
+
+/// A saved choice as it is kept: `None` for a missing or blank value, the
+/// value as it is otherwise (value ids are compared byte for byte).
+pub fn clean_choice(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 /// The `agent` section of `terminal.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,16 +119,42 @@ pub struct AgentConfig {
     /// edge (tolerant read, see [`_sidebar_width_or_default`]).
     #[serde(deserialize_with = "_sidebar_width_or_default")]
     pub sidebar_width: i32,
+    /// The value id of the model the owner chose last in the sidebar,
+    /// applied again when a session starts and the server offers it
+    /// (tolerant read, see [`_choice_or_none`]; not written when `None`).
+    #[serde(deserialize_with = "_choice_or_none", skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The value id of the effort (thinking level) the owner chose last,
+    /// like `model`.
+    #[serde(deserialize_with = "_choice_or_none", skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl Default for AgentConfig {
     /// The default server, no custom command, the default sidebar width.
     fn default() -> Self {
-        Self { server: AgentServer::default(), command: String::new(), arguments: Vec::new(), sidebar_width: SIDEBAR_DEFAULT_WIDTH }
+        Self { server: AgentServer::default(), command: String::new(), arguments: Vec::new(), sidebar_width: SIDEBAR_DEFAULT_WIDTH, model: None, effort: None }
     }
 }
 
 impl AgentConfig {
+    /// The saved choice for an option of `kind`, if any.
+    pub fn saved_choice(&self, kind: OptionKind) -> Option<&str> {
+        match kind {
+            OptionKind::Model => self.model.as_deref(),
+            OptionKind::Effort => self.effort.as_deref(),
+        }
+    }
+
+    /// Remember `value` as the choice for `kind` (a blank value forgets it).
+    pub fn set_choice(&mut self, kind: OptionKind, value: &str) {
+        let value = clean_choice(Some(value.to_string()));
+        match kind {
+            OptionKind::Model => self.model = value,
+            OptionKind::Effort => self.effort = value,
+        }
+    }
+
     /// The program and arguments to spawn for the chosen server.
     pub fn resolved(&self) -> (String, Vec<String>) {
         match self.server {
@@ -182,7 +232,7 @@ mod tests {
 
     #[test]
     fn the_agent_config_round_trips() {
-        let config = AgentConfig { server: AgentServer::Custom, command: "x".into(), arguments: vec!["a".into(), "b".into()], sidebar_width: 555 };
+        let config = AgentConfig { server: AgentServer::Custom, command: "x".into(), arguments: vec!["a".into(), "b".into()], sidebar_width: 555, model: Some("opus".into()), effort: Some("high".into()) };
         let json = serde_json::to_string(&config).unwrap();
         assert_eq!(serde_json::from_str::<AgentConfig>(&json).unwrap(), config);
     }
@@ -213,11 +263,49 @@ mod tests {
         let path = dir.path().join("terminal.json");
         let mut config = TerminalConfig { theme: "Dracula".into(), font: "Hack 13".into(), scrollback_lines: 77, ..Default::default() };
         config.hotkeys.insert("split-vertical".into(), "<Alt>v".into());
-        config.agent = AgentConfig { server: AgentServer::Custom, command: "c".into(), arguments: vec!["a".into()], sidebar_width: 512 };
+        config.agent = AgentConfig { server: AgentServer::Custom, command: "c".into(), arguments: vec!["a".into()], sidebar_width: 512, ..Default::default() };
         crate::config::save_to(&path, &config).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"sidebar_width\": 512"), "{text}");
         assert_eq!(crate::config::load_from(&path), config);
+    }
+
+    #[test]
+    fn the_model_and_effort_are_absent_from_old_files() {
+        let config: TerminalConfig = serde_json::from_str(r#"{"theme": "Dracula", "agent": {"server": "Pi", "sidebar_width": 400}}"#).unwrap();
+        assert_eq!((config.agent.model.as_deref(), config.agent.effort.as_deref()), (None, None));
+        let json = serde_json::to_string(&AgentConfig::default()).unwrap();
+        assert!(!json.contains("model") && !json.contains("effort"), "None is not written: {json}");
+    }
+
+    #[test]
+    fn the_model_and_effort_are_read_and_written() {
+        let config: AgentConfig = serde_json::from_str(r#"{"model": "anthropic/claude-sonnet-4-5", "effort": "high"}"#).unwrap();
+        assert_eq!(config.saved_choice(OptionKind::Model), Some("anthropic/claude-sonnet-4-5"));
+        assert_eq!(config.saved_choice(OptionKind::Effort), Some("high"));
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""model":"anthropic/claude-sonnet-4-5""#) && json.contains(r#""effort":"high""#), "{json}");
+    }
+
+    #[test]
+    fn a_wrong_or_blank_model_or_effort_is_none_and_keeps_the_rest() {
+        for bad in ["5", "true", "[\"a\"]", "{}", "null", "\"\"", "\"  \""] {
+            let json = format!(r#"{{"theme": "Dracula", "agent": {{"server": "Pi", "sidebar_width": 420, "model": {bad}, "effort": {bad}}}}}"#);
+            let config: TerminalConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.theme, "Dracula", "{bad}");
+            assert_eq!((config.agent.server, config.agent.sidebar_width), (AgentServer::Pi, 420), "{bad}");
+            assert_eq!((config.agent.model.as_deref(), config.agent.effort.as_deref()), (None, None), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_blank_choice_set_in_code_is_forgotten() {
+        let mut config = AgentConfig::default();
+        config.set_choice(OptionKind::Model, "opus");
+        config.set_choice(OptionKind::Effort, "max");
+        assert_eq!((config.model.as_deref(), config.effort.as_deref()), (Some("opus"), Some("max")));
+        config.set_choice(OptionKind::Model, " ");
+        assert_eq!(config.model, None);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use crate::agent::config::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
 use crate::agent::exec::Bridge;
+use crate::agent::options::OptionKind;
 use crate::config::{self, TerminalConfig};
 use crate::theme::{self, TerminalTheme};
 use gtk4 as gtk;
@@ -88,6 +89,20 @@ impl Shared {
         config.agent.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         *self.config.borrow_mut() = config.clone();
         config::save_sidebar_width(config.agent.sidebar_width, &config)
+    }
+
+    /// Remember `value` as the saved choice of `kind` (the model or the
+    /// effort picked in the agent sidebar) and save it to `terminal.json`,
+    /// like `set_agent_sidebar_width`: only that field is written (the file
+    /// is read again first, so the width and the options saved by another
+    /// terminal process stay), an unreadable file is left alone, and the
+    /// choice is kept for the rest of the run even when the save fails
+    /// (logged by `config::save_agent_choice`).
+    pub fn set_agent_choice(&self, kind: OptionKind, value: &str) -> Result<(), String> {
+        let mut config = self.config();
+        config.agent.set_choice(kind, value);
+        *self.config.borrow_mut() = config.clone();
+        config::save_agent_choice(kind, value, &config)
     }
 
     /// Apply `config` to every open terminal without storing it, for the

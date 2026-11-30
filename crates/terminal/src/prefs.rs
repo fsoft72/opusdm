@@ -424,7 +424,7 @@ fn build_agent_page(agent: &AgentConfig) -> AgentWidgets {
 /// same keys.
 fn read_form(form: &Form, config: TerminalConfig) -> Result<TerminalConfig, String> {
     let mut config = read_general(form, config);
-    config.agent = _keep_sidebar_width(&config.agent, read_agent(form));
+    config.agent = _keep_sidebar_values(&config.agent, read_agent(form));
     config.hotkeys.clear();
     let mut used: Vec<(Action, gdk::Key, gdk::ModifierType)> = Vec::new();
     for (action, entry) in &form.hotkeys {
@@ -450,11 +450,14 @@ fn read_form(form: &Form, config: TerminalConfig) -> Result<TerminalConfig, Stri
     Ok(config)
 }
 
-/// `from_form` with the sidebar width of `current`: the Preferences page has
-/// no control for the width (only a drag of the sidebar edge changes it), so
-/// saving the page must never reset it.
-fn _keep_sidebar_width(current: &AgentConfig, mut from_form: AgentConfig) -> AgentConfig {
+/// `from_form` with the sidebar width and the saved model and effort of
+/// `current`: the Preferences page has no control for them (only a drag of
+/// the sidebar edge and the sidebar dropdowns change them), so saving the
+/// page must never reset them.
+fn _keep_sidebar_values(current: &AgentConfig, mut from_form: AgentConfig) -> AgentConfig {
     from_form.sidebar_width = current.sidebar_width;
+    from_form.model = current.model.clone();
+    from_form.effort = current.effort.clone();
     from_form
 }
 
@@ -609,11 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn saving_the_form_keeps_the_dragged_sidebar_width() {
-        let current = AgentConfig { sidebar_width: 640, ..Default::default() };
-        let saved = _keep_sidebar_width(&current, agent_config_from_form(1, "", ""));
+    fn saving_the_form_keeps_the_dragged_sidebar_width_and_the_saved_choices() {
+        let current = AgentConfig { sidebar_width: 640, model: Some("opus".into()), effort: Some("high".into()), ..Default::default() };
+        let saved = _keep_sidebar_values(&current, agent_config_from_form(1, "", ""));
         assert_eq!(saved.sidebar_width, 640);
         assert_eq!(saved.server, AgentServer::Pi);
+        assert_eq!((saved.model.as_deref(), saved.effort.as_deref()), (Some("opus"), Some("high")));
     }
 
     #[test]
