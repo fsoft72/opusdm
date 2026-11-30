@@ -1014,7 +1014,8 @@ split panes in the style of Terminator.
     Pictures are never loaded: only their description is shown, as `[image: ...]`. HTML tags
     are dropped, never interpreted. A link shows its target when the pointer rests on it, and
     opens on a click only for `http`, `https` and `mailto` (through the default handler of the
-    desktop); any other link does nothing and is logged. The agent's reasoning, your messages
+    desktop); a `mailto` link that asks to attach a file (`?attach=`) and any other link do
+    nothing and are logged. The agent's reasoning, your messages
     and the tool rows stay plain text.
   - **Stop:** ends the agent's current turn: the sidebar asks the server to cancel (ACP
     `session/cancel`). It does not touch the terminal itself: a command still running gets Ctrl+C

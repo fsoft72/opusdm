@@ -37,9 +37,9 @@
 //! - `markdown [port]`: streams [`markdown_sample`] in one chunk: every
 //!   Markdown feature the sidebar renders plus hostile input (a remote
 //!   picture at `http://127.0.0.1:<port>/pwned.png`, default port
-//!   `MARKDOWN_IMAGE_PORT`, raw HTML, `javascript:` and `file:` links, an
-//!   unterminated code fence, a 5000 character word, a wide table, deeply
-//!   nested lists).
+//!   `MARKDOWN_IMAGE_PORT`, raw HTML, `javascript:`, `file:` and
+//!   `mailto:?attach=` links, an unterminated code fence, a 5000 character
+//!   word, a wide table, deeply nested lists).
 //! - `stream-markdown [port]`: the same text in `MARKDOWN_CHUNK_CHARS`
 //!   character chunks with a `MARKDOWN_CHUNK_PAUSE_MS` pause every
 //!   `MARKDOWN_CHUNKS_PER_PAUSE` chunks.
@@ -219,7 +219,7 @@ Some **bold**, *italic*, ~~strike~~ and `inline code` text.\n\n\
 - item one\n  - nested two\n    - nested three\n- item four\n\n\
 1. first\n2. second\n\n\
 > a quoted line\n\n---\n\n\
-Links: [web](https://example.org/page), [js](javascript:alert(1)), [file](file:///etc/passwd), [mail](mailto:someone@example.org).\n\n\
+Links: [web](https://example.org/page), [js](javascript:alert(1)), [file](file:///etc/passwd), [mail](mailto:someone@example.org), [att](mailto:someone@example.org?attach=/etc/passwd).\n\n\
 Picture: ![remote picture](http://127.0.0.1:{port}/pwned.png)\n\n\
 Raw HTML: <script>alert(1)</script><b>bold</b> end.\n\n\
 Long word: {long_word}\n\n\

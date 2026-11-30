@@ -40,3 +40,4 @@ Left on purpose after the final review of the `terminal-ai` branch (2026-11-30).
 - `agent/session.rs`: a `terminal/release` of a slot whose command was typed and still runs sends Ctrl+C and aborts the run task; safe because the next run on that terminal waits for a free prompt anyway.
 - `agent/session.rs`: one `connect_shutdown` handler is added per window that opened the sidebar and never removed (small, bounded by the windows of the process).
 - `agent/exec.rs`: a command with Windows line ends (`\r\n`) is refused (`\r` is a control character) instead of being converted.
+- `agent/text.rs`: zero-width and direction marks (U+200B, U+200E, U+200F, U+061C) pass `is_unsafe_char`, so they reach the sidebar (Markdown answers included) and could hide or reorder characters; same rule as the rest of the sidebar today.

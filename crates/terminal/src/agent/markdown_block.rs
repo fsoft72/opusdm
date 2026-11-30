@@ -71,19 +71,62 @@ const CLICK_SLOP_PX: f64 = 4.0;
 /// Schemes of the links that open on a click, lower case, with the colon.
 const OPENABLE_SCHEMES: [&str; 3] = ["http:", "https:", "mailto:"];
 
+/// Percent-decoding passes applied to a `mailto:` query before looking for
+/// `attach`; a query still changing after them is refused.
+const MAILTO_DECODE_PASSES: usize = 4;
+
 /// Log tag of this module.
 const TAG: &str = "opusdm-terminal";
 
 /// True only for a link target that may be opened: `http:`, `https:` or
 /// `mailto:` (scheme in any case) after trimming the surrounding blanks.
 /// Anything else (`javascript:`, `file:`, `data:`, other schemes, relative
-/// or empty targets, a target holding a control character) is refused.
+/// or empty targets, a target holding a control character) is refused, and
+/// so is a `mailto:` whose query mentions `attach` (some mail clients
+/// attach the file named by `?attach=/path`), percent-encoded or not.
 pub fn link_is_openable(target: &str) -> bool {
     if target.chars().any(char::is_control) { return false; }
     let target = target.trim();
     let Some(colon) = target.find(':') else { return false };
     let scheme = &target[..=colon];
-    OPENABLE_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme))
+    if !OPENABLE_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)) { return false; }
+    if !scheme.eq_ignore_ascii_case("mailto:") { return true; }
+    let Some((_, query)) = target.split_once('?') else { return true };
+    !_mailto_query_attaches(query)
+}
+
+/// True when a `mailto:` `query` asks for an attachment: `attach` in any
+/// case after up to `MAILTO_DECODE_PASSES` percent-decodings, or a query
+/// still encoded after them.
+fn _mailto_query_attaches(query: &str) -> bool {
+    let mut bytes = query.as_bytes().to_vec();
+    for _ in 0..MAILTO_DECODE_PASSES {
+        let decoded = _percent_decode(&bytes);
+        if decoded == bytes { break; }
+        bytes = decoded;
+    }
+    if _percent_decode(&bytes) != bytes { return true; }
+    bytes.to_ascii_lowercase().windows(b"attach".len()).any(|w| w == b"attach")
+}
+
+/// `bytes` with every `%XX` (two hex digits) replaced by its byte; other
+/// bytes as they are.
+fn _percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let high = bytes.get(i + 1).copied().and_then(hex);
+        let low = bytes.get(i + 2).copied().and_then(hex);
+        if let (b'%', Some(high), Some(low)) = (bytes[i], high, low) {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 /// True when a block must be rendered now: it has text not yet shown
@@ -419,7 +462,7 @@ fn _link_under(view: &gtk::TextView, links: &[LinkRange], x: f64, y: f64) -> Opt
 /// do nothing otherwise, or when the launch fails.
 fn _open_link(view: &gtk::TextView, url: &str) {
     if !link_is_openable(url) {
-        opusdm_ipc::err_log!(TAG, "agent markdown block: link not opened, only http, https and mailto open: {}", crate::agent::text::log_excerpt(url));
+        opusdm_ipc::err_log!(TAG, "agent markdown block: link not opened, only http, https and mailto (without an attachment) open: {}", crate::agent::text::log_excerpt(url));
         return;
     }
     let target = url.trim().to_string();
@@ -447,6 +490,19 @@ mod tests {
             "javascript:alert(1)", "JavaScript:alert(1)", "file:///etc/passwd", "data:text/html,x", "ftp://example.org", "ftp:", "a/b", "./a.md", "#anchor",
             "", "   ", "\u{1}https://example.org", "\x1bhttps://x", "https\u{0}://x", "https://x\u{7f}", "//example.org", "httpx://a", "http", "vbscript:x",
             "\u{202e}https://x",
+        ] {
+            assert!(!link_is_openable(target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn a_mailto_link_that_asks_for_an_attachment_is_refused() {
+        for target in ["mailto:a@b.c", "mailto:a@b.c?subject=Hello", "MAILTO:a@b.c?subject=x&body=hi", "mailto:a@b.c?cc=d@e.f"] {
+            assert!(link_is_openable(target), "{target:?}");
+        }
+        for target in [
+            "mailto:a@b.c?attach=/etc/passwd", "mailto:a@b.c?ATTACH=/x", "mailto:a@b.c?subject=x&attachment=/x", "mailto:a@b.c?%61ttach=/x",
+            "mailto:a@b.c?%41TTACH=/x", "mailto:a@b.c?subject=x&at%74ach=/x", "mailto:a@b.c?%2561ttach=/x", "MailTo:a@b.c?Attach=~/.ssh/id_rsa",
         ] {
             assert!(!link_is_openable(target), "{target:?}");
         }
