@@ -129,6 +129,34 @@ pub fn save(config: &TerminalConfig) -> Result<(), String> {
     result
 }
 
+/// Store `width` as `agent.sidebar_width` in the file at `path`, changing
+/// nothing else: the file is read again, because another `opusdm-terminal`
+/// process may have saved other options since this one started. A file
+/// that exists but cannot be read or parsed is left alone (never replaced
+/// by defaults) and an error is returned. A missing file is written from
+/// `fallback` (the config of this process) with the width. `width` is
+/// clamped to the allowed range.
+pub(crate) fn save_sidebar_width_to(path: &Path, width: i32, fallback: &TerminalConfig) -> Result<(), String> {
+    let mut config = if path.exists() {
+        opusdm_ipc::settings::read_json::<TerminalConfig>(path, "opusdm-terminal", "terminal options")
+            .ok_or_else(|| format!("Cannot save the sidebar width: {} cannot be read, it is left as it is", path.display()))?
+    } else {
+        fallback.clone()
+    };
+    config.agent.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    save_to(path, &config)
+}
+
+/// Store the sidebar width in `terminal.json`, see [`save_sidebar_width_to`].
+/// A failure is logged and returned.
+pub fn save_sidebar_width(width: i32, fallback: &TerminalConfig) -> Result<(), String> {
+    let result = save_sidebar_width_to(&config_path(), width, fallback);
+    if let Err(e) = &result {
+        opusdm_ipc::err_log!("opusdm-terminal", "{e}");
+    }
+    result
+}
+
 /// Load the config from `path`.
 pub(crate) fn load_from(path: &Path) -> TerminalConfig {
     load_json::<TerminalConfig>(path, "opusdm-terminal", "terminal options").sanitized()
@@ -193,5 +221,50 @@ mod tests {
         assert_eq!(config.hotkey(Action::SplitVertical), Action::SplitVertical.default_hotkey());
         config.hotkeys.insert(Action::SplitVertical.id().into(), String::new());
         assert_eq!(config.hotkey(Action::SplitVertical), "");
+    }
+
+    #[test]
+    fn saving_the_sidebar_width_keeps_what_another_process_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        let a = TerminalConfig { theme: "Dracula".into(), font: "Hack 10".into(), ..Default::default() };
+        save_to(&path, &a).unwrap();
+        let mut b = TerminalConfig { theme: "Nord".into(), font: "Fira 14".into(), scrollback_lines: 77, ..Default::default() };
+        b.hotkeys.insert("split-vertical".into(), "<Alt>v".into());
+        save_to(&path, &b).unwrap();
+        save_sidebar_width_to(&path, 555, &a).unwrap();
+        let mut expected = b.clone();
+        expected.agent.sidebar_width = 555;
+        assert_eq!(load_from(&path), expected);
+    }
+
+    #[test]
+    fn saving_the_sidebar_width_clamps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        save_to(&path, &TerminalConfig::default()).unwrap();
+        save_sidebar_width_to(&path, 99999, &TerminalConfig::default()).unwrap();
+        assert_eq!(load_from(&path).agent.sidebar_width, SIDEBAR_MAX_WIDTH);
+    }
+
+    #[test]
+    fn saving_the_sidebar_width_without_a_file_writes_the_fallback_with_the_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("terminal.json");
+        let fallback = TerminalConfig { theme: "Dracula".into(), ..Default::default() };
+        save_sidebar_width_to(&path, 450, &fallback).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.theme, "Dracula");
+        assert_eq!(loaded.agent.sidebar_width, 450);
+    }
+
+    #[test]
+    fn saving_the_sidebar_width_never_replaces_an_unparseable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let message = save_sidebar_width_to(&path, 450, &TerminalConfig::default()).unwrap_err();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
     }
 }

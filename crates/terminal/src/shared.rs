@@ -76,15 +76,18 @@ impl Shared {
 
     /// Remember `width` as the agent sidebar width (clamped to the allowed
     /// range) and save it to `terminal.json`. Lighter than `update_config`:
-    /// the themes are not reloaded and no terminal is touched. The width is
-    /// kept for the rest of the run even when the save fails (the error
-    /// message is returned for the caller to log), so a drag is never undone
-    /// by a full disk.
+    /// the themes are not reloaded and no terminal is touched. Only the
+    /// width is written: the file is read again first (`config::save_sidebar_width`),
+    /// so options saved by another terminal process are not overwritten by
+    /// this process's older copy, and an unreadable file is left alone. The
+    /// width is kept for the rest of the run even when the save fails (the
+    /// error message is returned for the caller to log), so a drag is never
+    /// undone by a full disk.
     pub fn set_agent_sidebar_width(&self, width: i32) -> Result<(), String> {
         let mut config = self.config();
         config.agent.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         *self.config.borrow_mut() = config.clone();
-        config::save(&config)
+        config::save_sidebar_width(config.agent.sidebar_width, &config)
     }
 
     /// Apply `config` to every open terminal without storing it, for the
