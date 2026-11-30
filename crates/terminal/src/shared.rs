@@ -81,7 +81,7 @@ impl Shared {
     /// so options saved by another terminal process are not overwritten by
     /// this process's older copy, and an unreadable file is left alone. The
     /// width is kept for the rest of the run even when the save fails (the
-    /// error message is returned for the caller to log), so a drag is never
+    /// failure is logged by `config::save_sidebar_width`, once), so a drag is never
     /// undone by a full disk.
     pub fn set_agent_sidebar_width(&self, width: i32) -> Result<(), String> {
         let mut config = self.config();

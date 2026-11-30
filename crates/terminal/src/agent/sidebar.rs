@@ -493,7 +493,6 @@ impl Sidebar {
         });
     }
 
-
     /// Set the width of the column from the stored width and the current
     /// window width. The only place that sets the width request of the
     /// root, besides the live feedback of a drag. A window that is gone is
@@ -604,9 +603,8 @@ impl Sidebar {
                 sidebar.dragging.set(false);
                 // A drag that never moved keeps the stored width.
                 if width_now.get() != start_width.get() {
-                    if let Err(e) = sidebar.shared.set_agent_sidebar_width(width_now.get()) {
-                        opusdm_ipc::err_log!(TAG, "agent sidebar: the new width {} was not saved: {e}", width_now.get());
-                    }
+                    // A failed save is already logged by the config module.
+                    let _saved = sidebar.shared.set_agent_sidebar_width(width_now.get());
                 }
                 sidebar._apply_width();
             });

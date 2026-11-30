@@ -20,7 +20,7 @@ pub const CODE_BG: &str = "rgba(128,128,128,0.22)";
 pub const LINK_COLOR: &str = "#4a90ff";
 /// Colour of a horizontal rule and of the text of a quote.
 pub const RULE_COLOR: &str = "#888888";
-/// Deepest indent tag created (matches `markdown::indent_tag`).
+/// Deepest indent tag created (matches `crate::parse::indent_tag`).
 const MAX_INDENT: usize = crate::parse::MAX_INDENT;
 
 /// A link of the text: character range and target.

@@ -148,11 +148,11 @@ pub(crate) fn save_sidebar_width_to(path: &Path, width: i32, fallback: &Terminal
 }
 
 /// Store the sidebar width in `terminal.json`, see [`save_sidebar_width_to`].
-/// A failure is logged and returned.
+/// A failure is logged here (once, with the width) and returned.
 pub fn save_sidebar_width(width: i32, fallback: &TerminalConfig) -> Result<(), String> {
     let result = save_sidebar_width_to(&config_path(), width, fallback);
     if let Err(e) = &result {
-        opusdm_ipc::err_log!("opusdm-terminal", "{e}");
+        opusdm_ipc::err_log!("opusdm-terminal", "the new sidebar width {width} was not saved, it stays for this run: {e}");
     }
     result
 }

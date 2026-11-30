@@ -142,8 +142,11 @@ pub fn should_refresh(now_ms: u64, last_ms: u64, gap_ms: u32, dirty: bool) -> bo
 
 /// The wait before the next rendering after one that took `render_ms`:
 /// twice that time, at least `MARKDOWN_REFRESH_MS` and at most
-/// `MARKDOWN_MAX_DELAY_MS`, so the main loop (shared by every terminal
-/// window of the process) spends at most a third of its time rendering.
+/// `MARKDOWN_MAX_DELAY_MS`. While the gap is below the cap the main loop
+/// (shared by every terminal window of the process) spends at most a third
+/// of its time rendering; once the gap reaches the cap the share grows (a
+/// 4 s rendering waits 2 s, about two thirds), bounded by the live cap
+/// `MARKDOWN_LIVE_MAX_BYTES` on the text rendered while streaming.
 pub fn next_gap_ms(render_ms: u64) -> u32 {
     let doubled = render_ms.saturating_mul(2).min(u64::from(MARKDOWN_MAX_DELAY_MS));
     u32::try_from(doubled).unwrap_or(MARKDOWN_MAX_DELAY_MS).max(MARKDOWN_REFRESH_MS)
