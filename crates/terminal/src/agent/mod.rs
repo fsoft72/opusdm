@@ -5,5 +5,6 @@
 
 pub mod config;
 pub mod done;
+pub mod exec;
 pub mod screen;
 pub mod wrap;
