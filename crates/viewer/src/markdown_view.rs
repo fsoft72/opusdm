@@ -4,13 +4,13 @@
 use crate::font_scale::DOC_TEXT_CLASS;
 use crate::epub::Book;
 use crate::loader::{decode_within, load_within};
-use opusdm_markdown::{indent_tag, parse};
-use crate::text_doc::{create_match_tags, create_syntax_tags, set_doc_dark, TextDoc, TextSearch};
+use opusdm_markdown::parse;
+use opusdm_markdown::tags::{create_markdown_tags_with_margin, insert_runs, ImageMode, LinkRange, RenderOptions};
+use crate::text_doc::{create_match_tags, set_doc_dark, TextDoc, TextSearch};
 use gtk4 as gtk;
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
-use gtk::pango;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,14 +21,6 @@ use std::rc::Rc;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Margin around the text, in pixels.
 const PAGE_MARGIN: i32 = 24;
-/// Pixels of left margin per indent level.
-const INDENT_PX: i32 = 24;
-/// Text scale of the headings `h1`..`h6`.
-const HEADING_SCALES: [f64; 6] = [2.0, 1.6, 1.35, 1.15, 1.0, 0.9];
-/// Shade behind code, whatever the theme.
-const CODE_BG: &str = "rgba(128,128,128,0.22)";
-const LINK_COLOR: &str = "#4a90ff";
-const RULE_COLOR: &str = "#888888";
 /// Widest a picture is drawn, in pixels; a wider one is scaled down.
 const MAX_IMAGE_WIDTH: i32 = 800;
 /// Biggest side a picture is decoded at: room for a tall picture while a
@@ -38,15 +30,6 @@ const MAX_DECODE_PX: i32 = 2 * MAX_IMAGE_WIDTH;
 const WEB_TIMEOUT_SECS: u32 = 20;
 /// Biggest picture downloaded from the web, in bytes.
 const MAX_WEB_BYTES: u64 = 16 * 1024 * 1024;
-/// Deepest indent tag created (matches `markdown::indent_tag`).
-const MAX_INDENT: usize = 6;
-
-/// A link of the text: character range and target.
-struct LinkRange {
-    start: i32,
-    end: i32,
-    url: String,
-}
 
 /// The scrolled text view and the links of the file on screen.
 pub struct MarkdownView {
@@ -112,26 +95,17 @@ impl MarkdownView {
         let buffer = self.view.buffer();
         buffer.set_text("");
         self.search.forget();
-        let mut links = Vec::new();
-        for run in parse(source) {
-            let start = buffer.end_iter().offset();
-            let mut at = buffer.end_iter();
-            let picture = run.image.as_deref().and_then(|url| self._picture(url, &run.text, run.image_width));
-            match &picture {
-                Some(picture) => {
-                    let anchor = buffer.create_child_anchor(&mut at);
-                    self.view.add_child_at_anchor(picture, &anchor);
-                }
-                None if run.image.is_some() => buffer.insert(&mut at, &format!("[image: {}]", run.text)),
-                None => buffer.insert(&mut at, &run.text),
-            }
-            let (from, to) = (buffer.iter_at_offset(start), buffer.end_iter());
-            for name in &run.tags {
-                if buffer.tag_table().lookup(name).is_none() { opusdm_ipc::err_log!("viewer", "unknown Markdown tag {name}"); continue; }
-                buffer.apply_tag_by_name(name, &from, &to);
-            }
-            if let Some(url) = run.link { links.push(LinkRange { start, end: to.offset(), url }); }
-        }
+        // A picture becomes a widget at a child anchor; one that cannot be
+        // had falls back to its `[image: alt]` text.
+        let place = |run: &opusdm_markdown::Run, buffer: &gtk::TextBuffer, at: &mut gtk::TextIter| {
+            let Some(url) = run.image.as_deref() else { return false };
+            let Some(picture) = self._picture(url, &run.text, run.image_width) else { return false };
+            let anchor = buffer.create_child_anchor(at);
+            self.view.add_child_at_anchor(&picture, &anchor);
+            true
+        };
+        let options = RenderOptions { images: ImageMode::Hook(&place), log_tag: "viewer" };
+        let links = insert_runs(&buffer, &parse(source), &options);
         *self.links.borrow_mut() = links;
         buffer.place_cursor(&buffer.start_iter());
         self.root.vadjustment().set_value(0.0);
@@ -311,24 +285,10 @@ fn display_size(w: i32, h: i32, wanted: Option<i32>) -> (i32, i32) {
     (target, (h as i64 * target as i64 / w as i64) as i32)
 }
 
-/// The tags of `markdown::Run`, by name.
+/// The tags of `opusdm_markdown::Run`, by name, light coloured (the dark
+/// switch recolours them), and the search marks.
 fn _create_tags(buffer: &gtk::TextBuffer) {
-    for (i, scale) in HEADING_SCALES.iter().enumerate() {
-        buffer.create_tag(Some(&format!("h{}", i + 1)), &[("weight", &700), ("scale", scale)]);
-    }
-    buffer.create_tag(Some("bold"), &[("weight", &700)]);
-    buffer.create_tag(Some("italic"), &[("style", &pango::Style::Italic)]);
-    buffer.create_tag(Some("strike"), &[("strikethrough", &true)]);
-    buffer.create_tag(Some("code"), &[("family", &"monospace"), ("background", &CODE_BG)]);
-    buffer.create_tag(Some("codeblock"), &[("family", &"monospace"), ("background", &CODE_BG), ("wrap-mode", &gtk::WrapMode::None)]);
-    buffer.create_tag(Some("quote"), &[("style", &pango::Style::Italic), ("foreground", &RULE_COLOR)]);
-    buffer.create_tag(Some("link"), &[("foreground", &LINK_COLOR), ("underline", &pango::Underline::Single)]);
-    buffer.create_tag(Some("table"), &[("family", &"monospace"), ("wrap-mode", &gtk::WrapMode::None)]);
-    buffer.create_tag(Some("rule"), &[("foreground", &RULE_COLOR)]);
-    for level in 1..=MAX_INDENT {
-        buffer.create_tag(Some(&indent_tag(level)), &[("left-margin", &(INDENT_PX * level as i32 + PAGE_MARGIN))]);
-    }
-    create_syntax_tags(buffer);
+    create_markdown_tags_with_margin(buffer, false, PAGE_MARGIN);
     // The match tags are created last: they win over every other tag.
     create_match_tags(buffer);
 }

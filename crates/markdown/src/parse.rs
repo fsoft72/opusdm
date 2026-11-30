@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Deepest indent level that has its own tag name.
-const MAX_INDENT: usize = 6;
+pub(crate) const MAX_INDENT: usize = 6;
 /// Line drawn for a horizontal rule.
 const RULE_TEXT: &str = "────────────────────────────────";
 

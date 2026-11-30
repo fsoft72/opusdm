@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 opusdm-highlight = { path = "../highlight" }
+opusdm-ipc = { path = "../ipc" }
+gtk4.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = { version = "0.41", features = ["escape-html"] }
 unicode-width = "0.2"

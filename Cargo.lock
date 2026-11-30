@@ -4215,7 +4215,9 @@ dependencies = [
 name = "opusdm-markdown"
 version = "0.20.1"
 dependencies = [
+ "gtk4",
  "opusdm-highlight",
+ "opusdm-ipc",
  "pulldown-cmark",
  "quick-xml",
  "unicode-width",
