@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities, InitializeRequest,
-    KillTerminalRequest, KillTerminalResponse, NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
+    KillTerminalRequest, KillTerminalResponse, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
     ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionNotification, SessionUpdate, StopReason, TerminalExitStatus, TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
     ToolCallStatus, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
@@ -102,6 +102,18 @@ pub enum TerminalRequest {
     Release { terminal_id: u64 },
 }
 
+/// One answer the agent offers in a permission request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionChoice {
+    /// The ACP option id, sent back in [`AgentCommand::Permission`].
+    pub id: String,
+    /// The label the agent gave the option.
+    pub label: String,
+    /// True for the ACP kinds `allow_once` and `allow_always`, false for
+    /// `reject_once`, `reject_always` and any kind this client does not know.
+    pub allow: bool,
+}
+
 /// What the client thread tells the GTK side.
 #[derive(Debug)]
 pub enum AgentEvent {
@@ -116,7 +128,7 @@ pub enum AgentEvent {
     /// update did not change them. Status: pending, in_progress, completed, failed.
     ToolCall { id: String, title: String, status: String },
     /// The agent asks permission; answer with [`AgentCommand::Permission`].
-    Permission { id: u64, title: String, options: Vec<(String, String)> },
+    Permission { id: u64, title: String, options: Vec<PermissionChoice> },
     /// The turn ended with this stop reason (`EndTurn`, `Cancelled`, `Error`, ...).
     TurnEnded(String),
     /// Something failed; the message is for the user.
@@ -528,7 +540,7 @@ impl SessionEnv {
     /// Shows a permission request and returns the decision to await. A
     /// request that cannot be shown is cancelled at once, so the agent is
     /// not left waiting on a prompt nobody sees.
-    fn open_permission(&self, title: String, options: Vec<(String, String)>) -> oneshot::Receiver<Option<String>> {
+    fn open_permission(&self, title: String, options: Vec<PermissionChoice>) -> oneshot::Receiver<Option<String>> {
         let (id, decision) = self.broker.register();
         if !self.emit(AgentEvent::Permission { id, title, options }) { self.broker.reply(id, None); }
         decision
@@ -591,6 +603,17 @@ fn _block_text(block: ContentBlock) -> Option<String> {
         ContentBlock::Text(text) => Some(text.text),
         _ => None,
     }
+}
+
+/// The choice shown for an ACP permission option. An unknown kind counts
+/// as a refusal, so it can never be picked as an automatic "allow".
+fn _permission_choice(option: &PermissionOption) -> PermissionChoice {
+    let allow = match option.kind {
+        PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => true,
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => false,
+        _ => false,
+    };
+    PermissionChoice { id: option.option_id.to_string(), label: option.name.clone(), allow }
 }
 
 /// The name of a tool call status, as sent in [`AgentEvent::ToolCall`].
@@ -669,7 +692,7 @@ async fn _connect(
                 async move |req: RequestPermissionRequest, responder, cx| {
                     // Never await the user inside a handler: it would stop the connection.
                     let title = req.tool_call.fields.title.clone().unwrap_or_else(|| DEFAULT_PERMISSION_TITLE.to_string());
-                    let options = req.options.iter().map(|option| (option.option_id.to_string(), option.name.clone())).collect();
+                    let options = req.options.iter().map(_permission_choice).collect();
                     let decision = env.open_permission(title, options);
                     cx.spawn(async move {
                         let outcome = match decision.await {

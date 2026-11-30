@@ -236,7 +236,8 @@ fn permission_turn(option_id: Option<&str>) -> (String, String) {
         _ => None,
     });
     assert_eq!(title, "Run tool");
-    assert_eq!(options, vec![("allow".to_string(), "Allow".to_string()), ("reject".to_string(), "Reject".to_string())]);
+    let choice = |id: &str, label: &str, allow: bool| PermissionChoice { id: id.into(), label: label.into(), allow };
+    assert_eq!(options, vec![choice("allow", "Allow", true), choice("always", "Always allow", true), choice("reject", "Reject", false)]);
     send(&rig.handle, AgentCommand::Permission { id, option_id: option_id.map(String::from) });
     let mut status = String::new();
     loop {
@@ -260,6 +261,21 @@ fn a_denied_permission_cancels_the_tool() {
 #[test]
 fn an_allowed_permission_completes_the_tool() {
     assert_eq!(permission_turn(Some("allow")), ("completed".to_string(), "EndTurn".to_string()));
+    assert_eq!(permission_turn(Some("always")), ("completed".to_string(), "EndTurn".to_string()));
+}
+
+#[test]
+fn a_permission_option_is_an_allow_only_for_the_allow_kinds() {
+    let kinds = [
+        (PermissionOptionKind::AllowOnce, true),
+        (PermissionOptionKind::AllowAlways, true),
+        (PermissionOptionKind::RejectOnce, false),
+        (PermissionOptionKind::RejectAlways, false),
+    ];
+    for (kind, allow) in kinds {
+        let choice = _permission_choice(&PermissionOption::new("id-1", "Label", kind));
+        assert_eq!(choice, PermissionChoice { id: "id-1".into(), label: "Label".into(), allow }, "{kind:?}");
+    }
 }
 
 #[test]

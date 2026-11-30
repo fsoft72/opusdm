@@ -2,7 +2,8 @@
 //! stdio, answers `initialize` and `session/new`, and on every prompt streams
 //! a text chunk and runs a scripted behaviour chosen by the prompt text:
 //!
-//! - `permission`: reports tool call `tool-1`, asks for permission, then marks
+//! - `permission`: reports tool call `tool-1`, asks for permission (options
+//!   `allow` allow-once, `always` allow-always, `reject` reject-once), then marks
 //!   the tool completed (allowed) or failed (rejected or cancelled); a
 //!   cancelled request ends the turn with the `Cancelled` stop reason.
 //! - `terminal <command> [args...]`: creates a terminal (words after the
@@ -65,12 +66,13 @@ async fn ask_permission(connection: &ConnectionTo<Client>, session_id: &SessionI
     connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
     let options = vec![
         PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+        PermissionOption::new("always", "Always allow", PermissionOptionKind::AllowAlways),
         PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
     ];
     let fields = ToolCallUpdateFields::new().title("Run tool".to_string());
     let request = RequestPermissionRequest::new(session_id.clone(), ToolCallUpdate::new(TOOL_ID, fields), options);
     let answer = connection.send_request(request).block_task().await?;
-    let allowed = matches!(&answer.outcome, RequestPermissionOutcome::Selected(selected) if selected.option_id.to_string() == "allow");
+    let allowed = matches!(&answer.outcome, RequestPermissionOutcome::Selected(selected) if ["allow", "always"].contains(&selected.option_id.to_string().as_str()));
     if allowed {
         tool_status(connection, session_id, ToolCallStatus::Completed)?;
         say(connection, session_id, "allowed")?;
