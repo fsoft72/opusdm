@@ -997,7 +997,7 @@ split panes in the style of Terminator.
   - **Width:** the column has a fixed width (380 px at first) that never changes by itself: not
     when you open and close it, not when the answers get long. Drag its left edge (a thin strip
     that highlights under the pointer) to make it wider or narrower, between 200 and 1200 px; the
-    new width is saved in `terminal.json` (`agent.sidebar_width`) and used at the next run. It is
+    new width (the one you see, so never more than the window shows) is saved in `terminal.json` (`agent.sidebar_width`, the other options are left as they are) and used at the next run. It is
     limited only when the window is too narrow to show it (the terminal keeps at least 200 px,
     and the column never gets narrower than 200 px): the saved width is not changed then, and it
     is back in full when the window is wide enough again. A window cannot be made narrower than

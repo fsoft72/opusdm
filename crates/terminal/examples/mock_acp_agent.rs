@@ -275,13 +275,18 @@ fn tool_status(connection: &ConnectionTo<Client>, session_id: &SessionId, status
     connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCallUpdate(update)))
 }
 
-/// The `permission` behaviour. Returns the stop reason of the turn.
-async fn ask_permission(connection: &ConnectionTo<Client>, session_id: &SessionId) -> Result<StopReason> {
+/// Characters of the option label of the `permission-long` prompt.
+const LONG_OPTION_CHARS: usize = 200;
+
+/// The `permission` behaviour (with `long_label`, the "Always allow" option
+/// has a label of `LONG_OPTION_CHARS` characters without a space). Returns
+/// the stop reason of the turn.
+async fn ask_permission(connection: &ConnectionTo<Client>, session_id: &SessionId, long_label: bool) -> Result<StopReason> {
     let call = ToolCall::new(TOOL_ID, "Run tool").status(ToolCallStatus::Pending);
     connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
     let options = vec![
         PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
-        PermissionOption::new("always", "Always allow", PermissionOptionKind::AllowAlways),
+        PermissionOption::new("always", if long_label { "L".repeat(LONG_OPTION_CHARS) } else { "Always allow".to_string() }, PermissionOptionKind::AllowAlways),
         PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
     ];
     let fields = ToolCallUpdateFields::new().title("Run tool".to_string());
@@ -346,7 +351,8 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
     let verb = words.next().unwrap_or_default();
     let rest: Vec<String> = words.map(String::from).collect();
     match verb {
-        "permission" => return ask_permission(&connection, &session_id).await,
+        "permission" => return ask_permission(&connection, &session_id, false).await,
+        "permission-long" => return ask_permission(&connection, &session_id, true).await,
         "terminal" if !rest.is_empty() => run_terminal(&connection, &session_id, rest[0].clone(), rest[1..].to_vec()).await?,
         "terminal-line" => run_terminal(&connection, &session_id, rest.join(" "), Vec::new()).await?,
         "read" => read_file(&connection, &session_id, &rest.join(" ")).await?,

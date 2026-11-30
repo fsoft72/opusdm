@@ -95,6 +95,9 @@ const FOLLOW_SLACK: f64 = 16.0;
 /// Most buttons on one line of a permission row.
 const PERMISSION_BUTTONS_PER_LINE: u32 = 2;
 
+/// Characters after which the label of a permission button wraps.
+const CHOICE_LABEL_MAX_CHARS: i32 = 24;
+
 /// Smallest and largest height of the input, in pixels.
 const INPUT_HEIGHT: (i32, i32) = (56, 160);
 
@@ -571,18 +574,22 @@ impl Sidebar {
                     opusdm_ipc::err_log!(TAG, "agent sidebar: drag update but the sidebar is gone");
                     return;
                 };
-                let Some((x, y)) = gesture.start_point().map(|(x, y)| (x + offset_x, y + offset_y)) else { return };
+                let Some((x, y)) = gesture.start_point().map(|(x, y)| (x + offset_x, y + offset_y)) else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: drag update without a start point, this move is ignored");
+                    return;
+                };
                 let Some(window_x) = _window_x(&handle, x, y) else {
                     opusdm_ipc::err_log!(TAG, "agent sidebar: drag update but the handle is not in a window");
                     return;
                 };
-                let dragged = dragged_width(start_width.get(), window_x - start_x.get());
-                width_now.set(dragged);
                 let Some(window) = sidebar.window.upgrade() else {
                     opusdm_ipc::err_log!(TAG, "agent sidebar: drag update but the window is gone");
                     return;
                 };
-                sidebar.root.set_width_request(effective_width(dragged, window.width()));
+                // What is on screen is what is saved: the dragged width limited by the window.
+                let shown = effective_width(dragged_width(start_width.get(), window_x - start_x.get()), window.width());
+                width_now.set(shown);
+                sidebar.root.set_width_request(shown);
             });
         }
         {
@@ -828,7 +835,7 @@ impl Sidebar {
         buttons.set_row_spacing(4);
         buttons.set_max_children_per_line(PERMISSION_BUTTONS_PER_LINE);
         for choice in choices {
-            let button = gtk::Button::with_label(&display_text(&choice.label));
+            let button = _choice_button(&choice.label);
             let tx = self.output_tx.clone();
             let key = choice.key.clone();
             let row_weak = row.downgrade();
@@ -1111,6 +1118,22 @@ fn _window_x(handle: &gtk::Box, x: f64, y: f64) -> Option<f64> {
     Some(f64::from(point.x()))
 }
 
+/// A button for a permission choice. The label comes from the server, so it
+/// wraps by character (a long name, even without spaces, never widens the
+/// column) and the whole text is the tooltip.
+fn _choice_button(text: &str) -> gtk::Button {
+    let text = display_text(text);
+    let label = gtk::Label::new(Some(&text));
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_justify(gtk::Justification::Center);
+    label.set_max_width_chars(CHOICE_LABEL_MAX_CHARS);
+    let button = gtk::Button::new();
+    button.set_child(Some(&label));
+    button.set_tooltip_text(Some(&text));
+    button
+}
+
 /// Show `text` (made safe for GTK) in the tool heading `label`, with the
 /// whole text as its tooltip for when it is cut by the ellipsis.
 fn _set_heading(label: &gtk::Label, text: &str) {
@@ -1146,8 +1169,11 @@ pub fn effective_width(stored: i32, window_width: i32) -> i32 {
 /// The width of a drag that started at `start` pixels and moved the pointer
 /// `offset_x` pixels to the right: dragging left widens the sidebar (it is
 /// the right column), dragging right narrows it. Rounded and clamped to
-/// `SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH`.
+/// `SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH`. A NaN or infinite offset gives
+/// the start width.
 pub fn dragged_width(start: i32, offset_x: f64) -> i32 {
+    // A NaN or infinite offset counts as no movement.
+    let offset_x = if offset_x.is_finite() { offset_x } else { 0.0 };
     let width = (f64::from(start) - offset_x).round();
     width.clamp(f64::from(SIDEBAR_MIN_WIDTH), f64::from(SIDEBAR_MAX_WIDTH)) as i32
 }
@@ -1339,6 +1365,13 @@ mod tests {
     fn dragged_width_shrinks_when_dragging_right() {
         assert_eq!(dragged_width(380, 80.0), 300);
         assert_eq!(dragged_width(380, 0.0), 380);
+    }
+
+    #[test]
+    fn dragged_width_ignores_a_non_finite_offset() {
+        assert_eq!(dragged_width(380, f64::NAN), 380);
+        assert_eq!(dragged_width(380, f64::INFINITY), 380);
+        assert_eq!(dragged_width(380, f64::NEG_INFINITY), 380);
     }
 
     #[test]
