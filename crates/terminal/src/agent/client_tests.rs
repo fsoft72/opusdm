@@ -348,8 +348,19 @@ fn a_server_that_fails_the_handshake_shows_its_stderr() {
 fn a_server_that_dies_shows_its_stderr() {
     let rig = Rig::ready(&[]);
     send(&rig.handle, AgentCommand::Prompt("exit".into()));
-    let message = wait_error_then_disconnected(&rig.handle);
-    assert!(message.contains("dying on request"), "{message}");
+    // Every error until Disconnected: exactly one, the exit with the stderr,
+    // never the closed transport of the failed prompt.
+    let mut errors = Vec::new();
+    wait_for(&rig.handle, "Disconnected", |event| match event {
+        AgentEvent::Error(message) => {
+            errors.push(message);
+            None
+        }
+        AgentEvent::Status(AgentStatus::Disconnected) => Some(()),
+        _ => None,
+    });
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("dying on request") && errors[0].contains("exited"), "{errors:?}");
 }
 
 #[test]

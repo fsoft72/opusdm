@@ -32,7 +32,7 @@ use agent_client_protocol::schema::v1::{
     ToolCallStatus, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ByteStreams, Client, ConnectionTo, Error as AcpError};
+use agent_client_protocol::{is_incoming_transport_closed, AcpAgent, AcpAgentConfig, Agent, ByteStreams, Client, ConnectionTo, Error as AcpError};
 use futures::channel::oneshot;
 use futures::future::FusedFuture;
 use futures::stream::{BoxStream, StreamExt};
@@ -49,6 +49,9 @@ use crate::quote::shell_quote;
 const TAG: &str = "opusdm-terminal";
 /// How many trailing bytes of the server's stderr are kept for error messages.
 const STDERR_TAIL_LIMIT: usize = 2048;
+/// How long to wait for the server's exit after it closed its output, so
+/// the error names the exit status rather than the closed connection.
+const EXIT_GRACE: Duration = Duration::from_millis(1000);
 /// How long to wait for the rest of the server's stderr after it ended.
 const STDERR_GRACE: Duration = Duration::from_millis(500);
 /// Stop reason of a prompt cancelled before it reached the server.
@@ -308,11 +311,20 @@ async fn _run_session(env: &Arc<SessionEnv>, program: &str, args: Vec<String>, i
     futures::pin_mut!(drain, connection, exit);
     let result = loop {
         select! {
-            res = connection => break res.map_err(|err| err.to_string()),
-            status = exit => break Err(match status {
-                Ok(status) => format!("The agent server exited ({status})"),
-                Err(err) => format!("Cannot wait for the agent server: {err}"),
-            }),
+            res = connection => match res {
+                // The server closed its output, most likely because it died:
+                // report its exit (and stderr) instead of the closed transport.
+                Err(err) if is_incoming_transport_closed(&err) && !exit.is_terminated() => {
+                    let grace = _delay(EXIT_GRACE).fuse();
+                    futures::pin_mut!(grace);
+                    select! {
+                        status = exit => break Err(_exit_message(status)),
+                        () = grace => break Err("The agent server closed the connection".to_string()),
+                    }
+                }
+                res => break res.map_err(|err| err.to_string()),
+            },
+            status = exit => break Err(_exit_message(status)),
             () = drain => {},
         }
     };
@@ -334,6 +346,14 @@ async fn _run_session(env: &Arc<SessionEnv>, program: &str, args: Vec<String>, i
     let stderr = String::from_utf8_lossy(&bytes).trim().to_string();
     if stderr.is_empty() { return Err(message); }
     Err(format!("{message}: {stderr}"))
+}
+
+/// The error message of the server's end, from the result of waiting for it.
+fn _exit_message(status: std::io::Result<std::process::ExitStatus>) -> String {
+    match status {
+        Ok(status) => format!("The agent server exited ({status})"),
+        Err(err) => format!("Cannot wait for the agent server: {err}"),
+    }
 }
 
 /// Reads the server's stderr until it closes, keeping the last
@@ -873,6 +893,12 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
         match outcome {
             Ok(stop) => {
                 env.emit(AgentEvent::TurnEnded(format!("{stop:?}")));
+            }
+            // The connection is gone (the server died): the session end
+            // reports it once, with the exit status and the stderr tail.
+            Err(err) if is_incoming_transport_closed(&err) => {
+                opusdm_ipc::debug_log!(TAG, "agent: the prompt ended with the closed connection, the session end reports it");
+                return Err(err);
             }
             Err(err) => {
                 opusdm_ipc::err_log!(TAG, "agent: prompt failed: {err}");
