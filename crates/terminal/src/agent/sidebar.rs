@@ -1,5 +1,6 @@
-//! The agent sidebar of a terminal window: a status line, the conversation,
-//! a multi-line input and the Stop / Restart buttons.
+//! The agent sidebar of a terminal window: a status line, the model and
+//! effort dropdowns (only for the options the server offers), the
+//! conversation, a multi-line input and the Stop / Restart buttons.
 //!
 //! The sidebar is built on the first toggle of a window and put into the
 //! window's agent slot (the `gtk::Revealer` of `window::agent_slot`). A
@@ -19,7 +20,11 @@
 //! widgets strongly and the window only through a `glib::WeakRef`, so there
 //! is no cycle. Widget closures hold a `Weak<Sidebar>` (or only plain data:
 //! a channel sender, a `Rc<Cell<bool>>`); a failed upgrade is logged with
-//! `err_log!`.
+//! `err_log!`. The model and effort dropdowns are owned by the sidebar (as
+//! widgets of its root and in its `pickers`); their `selected` handlers hold
+//! a `Weak<Sidebar>` and the shared `updating` flag, which is set while the
+//! sidebar changes a dropdown itself, so a programmatic update never sends a
+//! change to the server.
 //!
 //! # Talking to the owner
 //!
@@ -36,6 +41,7 @@ use crate::agent::client::ServerCommand;
 use crate::agent::command_row::{command_heading, is_writing, CommandActions, COMMAND_CLASS};
 use crate::agent::config::{AgentConfig, AgentServer, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_MIN_WIDTH};
 use crate::agent::markdown_block::MarkdownBlock;
+use crate::agent::options::{option_of, ConfigOption, OptionKind};
 use crate::layout;
 use crate::shared::Shared;
 use crate::window;
@@ -117,6 +123,8 @@ pub enum SidebarOutput {
     Restart,
     /// Permission request `id` was answered with the choice `key`.
     Permission { id: u64, key: String },
+    /// The owner picked `value` in the dropdown of the config option `config_id`.
+    SetConfig { config_id: String, value: String },
 }
 
 /// Connection state shown in the status line.
@@ -241,6 +249,54 @@ struct ToolRow {
     raw_command_seen: bool,
 }
 
+/// The dropdown of one option kind (model or effort).
+struct Picker {
+    /// What it chooses.
+    kind: OptionKind,
+    dropdown: gtk::DropDown,
+    /// The names shown, one per choice of `option`.
+    list: gtk::StringList,
+    /// The option shown, `None` while the server offers none (hidden).
+    option: RefCell<Option<ConfigOption>>,
+}
+
+impl Picker {
+    /// A hidden dropdown for `kind`, empty, that never widens the column.
+    fn new(kind: OptionKind) -> Picker {
+        let list = gtk::StringList::new(&[]);
+        let dropdown = gtk::DropDown::new(Some(list.clone()), None::<gtk::Expression>);
+        dropdown.set_factory(Some(&_picker_factory(true)));
+        dropdown.set_list_factory(Some(&_picker_factory(false)));
+        dropdown.set_enable_search(false);
+        dropdown.set_hexpand(true);
+        dropdown.set_visible(false);
+        dropdown.set_tooltip_text(Some(kind.label()));
+        dropdown.add_css_class("agent-option");
+        Picker { kind, dropdown, list, option: RefCell::new(None) }
+    }
+
+    /// Show `option` (or hide the dropdown for `None`), its current value
+    /// selected. The caller sets the `updating` flag around it.
+    fn show(&self, option: Option<&ConfigOption>) {
+        let Some(option) = option else {
+            self.dropdown.set_visible(false);
+            *self.option.borrow_mut() = None;
+            return;
+        };
+        let same_choices = self.option.borrow().as_ref().is_some_and(|shown| shown.choices == option.choices);
+        if !same_choices {
+            let names: Vec<String> = option.choices.iter().map(|c| display_text(&c.name).into_owned()).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            self.list.splice(0, self.list.n_items(), &names);
+        }
+        let index = option.current_index().and_then(|i| u32::try_from(i).ok()).unwrap_or(gtk::INVALID_LIST_POSITION);
+        if self.dropdown.selected() != index { self.dropdown.set_selected(index); }
+        self.dropdown.set_tooltip_text(Some(&_picker_tooltip(self.kind, option)));
+        self.dropdown.set_visible(true);
+        *self.option.borrow_mut() = Some(option.clone());
+    }
+}
+
 /// The streamed text block at the end of the conversation.
 struct TextBlock {
     kind: BlockKind,
@@ -315,6 +371,13 @@ pub struct Sidebar {
     dragging: Cell<bool>,
     status: gtk::Label,
     state: Cell<SidebarState>,
+    /// The row of the model and effort dropdowns, hidden when neither is shown.
+    pickers_row: gtk::Box,
+    /// The model and effort dropdowns, in that order.
+    pickers: Vec<Picker>,
+    /// Set while the sidebar changes a dropdown itself: its `selected`
+    /// handler then sends nothing.
+    updating: Rc<Cell<bool>>,
     /// Name of the server shown in the status line: the one the running
     /// session was started with, not the one saved in Preferences since
     /// (see [`Sidebar::set_server`]).
@@ -388,6 +451,17 @@ impl Sidebar {
         header.append(&status);
         header.append(&restart);
 
+        // The model and effort dropdowns share the row equally and never
+        // widen it (their labels are ellipsized, see `_picker_factory`).
+        let pickers_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        pickers_row.add_css_class("agent-options");
+        pickers_row.set_homogeneous(true);
+        pickers_row.set_visible(false);
+        let pickers: Vec<Picker> = OptionKind::ALL.iter().map(|kind| Picker::new(*kind)).collect();
+        for picker in &pickers {
+            pickers_row.append(&picker.dropdown);
+        }
+
         let conversation = gtk::Box::new(gtk::Orientation::Vertical, 8);
         conversation.add_css_class("agent-conversation");
         let scroller = gtk::ScrolledWindow::new();
@@ -430,6 +504,7 @@ impl Sidebar {
         footer.append(&action);
 
         body.append(&header);
+        body.append(&pickers_row);
         body.append(&scroller);
         body.append(&input_scroller);
         body.append(&footer);
@@ -444,6 +519,9 @@ impl Sidebar {
             dragging: Cell::new(false),
             status,
             state: Cell::new(SidebarState::NotConnected),
+            pickers_row,
+            pickers,
+            updating: Rc::new(Cell::new(false)),
             server_name: RefCell::new(_server_name(&shared.config().agent)),
             conversation,
             scroller,
@@ -467,6 +545,7 @@ impl Sidebar {
         sidebar._connect_handle(&handle);
         sidebar._connect_window_resize(window);
         sidebar._connect_buttons();
+        sidebar._connect_pickers();
         sidebar._connect_follow();
         sidebar._connect_input();
         sidebar._connect_input_changes();
@@ -704,6 +783,65 @@ impl Sidebar {
     /// The state shown in the status line.
     pub fn state(&self) -> SidebarState {
         self.state.get()
+    }
+
+    /// Show the model and effort `options` the server offers now: a
+    /// dropdown per kind offered, with its current value selected; a kind not
+    /// offered is hidden, and so is the row when none is. Never sends a
+    /// change (the `updating` flag is set meanwhile), so it also puts a
+    /// dropdown back to the server's value after a refused change.
+    pub fn set_config_options(&self, options: &[ConfigOption]) {
+        self.updating.set(true);
+        for picker in &self.pickers {
+            picker.show(option_of(options, picker.kind));
+        }
+        self.updating.set(false);
+        // Not `is_visible()`: that is false while the row itself is hidden.
+        self.pickers_row.set_visible(self.pickers.iter().any(|p| p.option.borrow().is_some()));
+    }
+
+    /// Let the owner use the dropdowns (`true` only while the session is
+    /// Ready and no turn runs, see `options::dropdown_state`).
+    pub fn set_config_sensitive(&self, sensitive: bool) {
+        for picker in &self.pickers {
+            picker.dropdown.set_sensitive(sensitive);
+        }
+        opusdm_ipc::debug_log!(TAG, "agent sidebar: model and effort dropdowns sensitive {sensitive}");
+    }
+
+    /// Send the owner's pick of a dropdown as [`SidebarOutput::SetConfig`].
+    /// Each `selected` handler holds the sidebar weakly (a failed upgrade is
+    /// logged) and the shared `updating` flag: a change made by the sidebar
+    /// itself sends nothing, and so does a pick of the value in use.
+    fn _connect_pickers(&self) {
+        for (index, picker) in self.pickers.iter().enumerate() {
+            let this = self.this.clone();
+            let updating = self.updating.clone();
+            let tx = self.output_tx.clone();
+            picker.dropdown.connect_selected_notify(move |dropdown| {
+                if updating.get() { return; }
+                let Some(sidebar) = this.upgrade() else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: a model or effort dropdown changed after its sidebar is gone");
+                    return;
+                };
+                let Some(picker) = sidebar.pickers.get(index) else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: dropdown {index} is not known, the pick is ignored");
+                    return;
+                };
+                let option = picker.option.borrow().clone();
+                let Some(option) = option else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: the {} dropdown changed while it shows no option, ignored", picker.kind.label());
+                    return;
+                };
+                let choice = usize::try_from(dropdown.selected()).ok().and_then(|i| option.choices.get(i));
+                let Some(choice) = choice else {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: the {} dropdown selected nothing known, ignored", picker.kind.label());
+                    return;
+                };
+                if choice.value == option.current { return; }
+                _send(&tx, SidebarOutput::SetConfig { config_id: option.id.clone(), value: choice.value.clone() });
+            });
+        }
     }
 
     /// While a turn runs the action button is Stop and Enter does not
@@ -1241,6 +1379,52 @@ fn _choice_button(text: &str) -> gtk::Button {
     button
 }
 
+/// The item factory of a model or effort dropdown: one label per choice,
+/// ellipsized (`ellipsize`, for the button, so a long name never widens the
+/// column) or at its natural width (for the list in the popover, which is a
+/// surface of its own). A list item of an unexpected type is logged.
+fn _picker_factory(ellipsize: bool) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: a dropdown item is not a list item, left empty");
+            return;
+        };
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        if ellipsize {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_max_width_chars(ELLIPSIZED_WIDTH_CHARS);
+            label.set_hexpand(true);
+        }
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: a dropdown item is not a list item, not shown");
+            return;
+        };
+        let label = item.child().and_downcast::<gtk::Label>();
+        let text = item.item().and_downcast::<gtk::StringObject>();
+        let (Some(label), Some(text)) = (label, text) else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: a dropdown item has no label or no text, not shown");
+            return;
+        };
+        label.set_text(&text.string());
+    });
+    factory
+}
+
+/// The tooltip of the dropdown of `kind` showing `option`: the kind, the
+/// name of the current value and, when known, its description and group.
+fn _picker_tooltip(kind: OptionKind, option: &ConfigOption) -> String {
+    let Some(choice) = option.current_index().and_then(|i| option.choices.get(i)) else { return kind.label().to_string() };
+    let mut text = format!("{}: {}", kind.label(), choice.name);
+    if let Some(group) = &choice.group { text.push_str(&format!(" ({group})")); }
+    if let Some(description) = &choice.description { text.push_str(&format!("\n{description}")); }
+    display_text(&text).into_owned()
+}
+
 /// Show `text` (made safe for GTK) in the tool heading `label`, with the
 /// whole text as its tooltip for when it is cut by the ellipsis.
 fn _set_heading(label: &gtk::Label, text: &str) {
@@ -1628,6 +1812,18 @@ mod tests {
         assert_eq!(_server_name(&config), "Custom agent");
         config.command = "/usr/local/bin/my-agent".into();
         assert_eq!(_server_name(&config), "my-agent");
+    }
+
+    #[test]
+    fn the_dropdown_tooltip_names_the_kind_the_value_its_group_and_description() {
+        use crate::agent::options::ConfigChoice;
+        let choice = |value: &str, group: Option<&str>, description: Option<&str>| ConfigChoice { value: value.into(), name: value.to_uppercase(), description: description.map(String::from), group: group.map(String::from) };
+        let option = ConfigOption { id: "model".into(), name: "Model".into(), kind: OptionKind::Model, current: "b".into(), choices: vec![choice("a", None, None), choice("b", Some("Grp"), Some("Fast\u{1b}"))] };
+        assert_eq!(_picker_tooltip(OptionKind::Model, &option), "Model: B (Grp)\nFast\u{fffd}");
+        let plain = ConfigOption { current: "a".into(), ..option.clone() };
+        assert_eq!(_picker_tooltip(OptionKind::Effort, &plain), "Effort: A");
+        let unknown = ConfigOption { current: "zz".into(), ..option };
+        assert_eq!(_picker_tooltip(OptionKind::Model, &unknown), "Model");
     }
 
     #[test]

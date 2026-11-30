@@ -1008,6 +1008,27 @@ split panes in the style of Terminator.
     time the agent is started: after an error or when the server ended, press **Restart** in the
     sidebar to start it again with the new choice. A running session is never restarted by saving
     Preferences.
+  - **Model and effort:** under the status line, two dropdowns choose the model and the effort
+    (thinking level) of the session. They show only what the server offers through ACP (its
+    `configOptions` of category `model` and `thought_level`): a server that offers neither shows
+    no dropdown, and one that offers only the model shows only that one (Claude Code drops the
+    effort for a model without effort levels, so the effort dropdown may come and go when you
+    change the model). The names are the server's own (for example "Default (recommended)",
+    "Opus", "High" for Claude Code, "anthropic/Claude Sonnet 4.5" or "Thinking: medium" for pi);
+    the tooltip repeats the name with its description. They can be used only while the agent is
+    ready and not answering: while the server starts they are hidden, and while an answer runs they
+    are disabled. Picking a value asks the server to change it; the dropdown then shows what the
+    server answers. When the server refuses, an error row says why and the dropdown goes back to
+    the value in use (the session goes on). The last value you picked (once the server shows it in
+    use) is saved in `terminal.json` (`agent.model` and `agent.effort`, only these fields are
+    written, the width and the other options are left as they are) and applied again at the next
+    start or Restart, when the server offers it and the agent is idle; a saved value the server
+    does not offer (for example a Claude model after switching to pi) is ignored and the server's
+    default stays. A change made by the server itself (for example a `/model` command) is shown
+    but not saved. The dropdowns share the row and are cut with `...`, so they never widen the
+    column; the list opens at its natural width. This was NOT run with the real servers: it was
+    written from the sources of claude-agent-acp 0.113.0 and 0.73.0 and pi-acp 0.0.35 and tested
+    only with a mock server that sends their shapes.
   - **It works in your terminal:** the agent uses the terminal of this window that had the focus
     last (else the first one of the current tab). Its commands are typed at your prompt and run
     there, visibly, in your own shell, so `cd`, variables and aliases persist like commands you

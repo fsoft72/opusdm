@@ -41,6 +41,14 @@
 //!   not have reached the model: the directory line again, and the rule too
 //!   while no turn ended normally). It goes away with the session.
 //!
+//! - The session keeps the model and effort options of its agent session
+//!   (plain data: the last `ConfigOptions`, the restore of the saved
+//!   choices, the pick waiting for the server's answer). They are cleared at
+//!   every `Starting` and `Disconnected`, so a replaced session never shows
+//!   nor saves the options of the one before. A pick is saved (only its own
+//!   field of `terminal.json`, see `Shared::set_agent_choice`) once the
+//!   server's options show it in use.
+//!
 //! - The file root of the client session (`AgentHandle::file_root`) is moved
 //!   by the session to the active shell directory when a prompt is sent and
 //!   when an agent command ends; it is asked from the handle each time, so a
@@ -57,6 +65,7 @@ use crate::agent::command_row::command_heading;
 use crate::agent::client::{self, AgentCommand, AgentEvent, AgentHandle, AgentStatus, PermissionChoice, TerminalRequest};
 use crate::agent::exec::{self, RunPhase, RunResult};
 use crate::agent::guard::PromptContext;
+use crate::agent::options::{dropdown_state, option_of, saved_choice_to_apply, ConfigOption, OptionKind};
 use crate::agent::sidebar::{self, PermissionButton, Sidebar, SidebarOutput, SidebarState};
 use crate::agent::slots::{limit_output, KillAction, Phase, Slots, NOT_CAPTURABLE_TEXT};
 use crate::pane;
@@ -125,6 +134,9 @@ pub struct Flow {
     allow_always: bool,
     /// The first `TurnEnded` was seen (the lifetime check runs once).
     first_turn_seen: bool,
+    /// The connection state of the current session, `None` after a restart
+    /// until its `Starting`.
+    status: Option<AgentStatus>,
 }
 
 impl Flow {
@@ -143,6 +155,18 @@ impl Flow {
         self.awaiting_start = expect_starting;
         self.turn_running = false;
         self.allow_always = false;
+        self.status = None;
+    }
+
+    /// The current session reported `status`.
+    pub fn set_status(&mut self, status: AgentStatus) {
+        self.status = Some(status);
+    }
+
+    /// True when the model and effort dropdowns can be used (see
+    /// `options::dropdown_state`).
+    pub fn pickers_enabled(&self) -> bool {
+        self.status.is_some_and(|status| dropdown_state(self.turn_running, status))
     }
 
     /// A session (re)starts: no turn, no automatic permission.
@@ -192,6 +216,66 @@ impl Flow {
             Some(option) => Answer { option_id: Some(option.id.clone()), label: option.label.clone() },
             None => Answer { option_id: None, label: "denied (unknown answer)".into() },
         }
+    }
+}
+
+/// Applying the saved model and effort choices once per agent session.
+#[derive(Debug, Default)]
+pub struct Restore {
+    /// The kinds still to check, model first.
+    left: Vec<OptionKind>,
+    /// The session's options arrived (a server that offers none is never
+    /// restored).
+    seen_options: bool,
+    /// A `SetConfig` of the restore waits for its answer.
+    waiting: bool,
+}
+
+impl Restore {
+    /// A new agent session: every kind is checked again.
+    pub fn reset(&mut self) {
+        *self = Restore { left: OptionKind::ALL.to_vec(), seen_options: false, waiting: false };
+    }
+
+    /// The options of the session arrived (or changed): the answer of a
+    /// restore change came.
+    pub fn options_arrived(&mut self) {
+        self.seen_options = true;
+        self.waiting = false;
+    }
+
+    /// A change failed: the restore goes on with the next kind.
+    pub fn change_failed(&mut self) {
+        self.waiting = false;
+    }
+
+    /// The next change to send for the `saved` choices, given the `options`
+    /// in use, when `enabled` (the session is Ready and idle): `(config id,
+    /// value)`, and the restore then waits for its answer. Kinds with
+    /// nothing to apply are skipped (debug log: nothing saved, already in
+    /// use, or not offered by this server). `None` when there is nothing
+    /// (more) to do or it is not the moment.
+    pub fn next_change(&mut self, enabled: bool, options: &[ConfigOption], saved: impl Fn(OptionKind) -> Option<String>) -> Option<(String, String)> {
+        if self.waiting || !self.seen_options || !enabled { return None; }
+        while !self.left.is_empty() {
+            let kind = self.left.remove(0);
+            let saved = saved(kind);
+            let Some(option) = option_of(options, kind) else {
+                if saved.is_some() { opusdm_ipc::debug_log!(TAG, "agent: the server offers no {} option, the saved {saved:?} is not applied", kind.label()); }
+                continue;
+            };
+            match saved_choice_to_apply(saved.as_deref(), option) {
+                Some(value) => {
+                    self.waiting = true;
+                    return Some((option.id.clone(), value));
+                }
+                None if saved.as_deref().is_some_and(|v| !option.offers(v)) => {
+                    opusdm_ipc::debug_log!(TAG, "agent: the saved {} {saved:?} is not offered by this server, its default {:?} is kept", kind.label(), option.current);
+                }
+                None => opusdm_ipc::debug_log!(TAG, "agent: the saved {} {saved:?} needs no change", kind.label()),
+            }
+        }
+        None
     }
 }
 
@@ -286,6 +370,13 @@ pub struct Session {
     permissions: RefCell<HashMap<u64, PendingPermission>>,
     /// What this agent session was already told (rule, last directory).
     prompt_context: RefCell<PromptContext>,
+    /// The model and effort options of the agent session, as last received.
+    config_options: RefCell<Vec<ConfigOption>>,
+    /// The restore of the saved choices for this agent session.
+    restore: RefCell<Restore>,
+    /// The owner's pick waiting for the server: saved once the options show
+    /// it in use, dropped on a `ConfigError` or a new session.
+    pending_pick: RefCell<Option<(OptionKind, String)>>,
     /// Clones of the receivers of the two loops, closed by `shutdown`.
     events_rx: async_channel::Receiver<AgentEvent>,
     output_rx: async_channel::Receiver<SidebarOutput>,
@@ -325,6 +416,9 @@ pub fn start(shared: &Rc<Shared>, window: &gtk::ApplicationWindow, sidebar: &Rc<
         slots: RefCell::new(Slots::default()),
         permissions: RefCell::new(HashMap::new()),
         prompt_context: RefCell::new(PromptContext::new(config.server)),
+        config_options: RefCell::new(Vec::new()),
+        restore: RefCell::new(Restore::default()),
+        pending_pick: RefCell::new(None),
         events_rx: events_rx.clone(),
         output_rx: output_rx.clone(),
         closed: Cell::new(false),
@@ -456,6 +550,7 @@ impl Session {
                 *self.prompt_context.borrow_mut() = context;
                 self.flow.borrow_mut().prompt_sent();
                 self.sidebar.set_turn_running(true);
+                self._refresh_pickers();
             }
             SidebarOutput::Stop => {
                 if !self.flow.borrow().turn_running() { return; }
@@ -469,7 +564,73 @@ impl Session {
             }
             SidebarOutput::Restart => self._restart(),
             SidebarOutput::Permission { id, key } => self._answer_permission(id, &key),
+            SidebarOutput::SetConfig { config_id, value } => self._pick_config(config_id, value),
         }
+    }
+
+    /// The owner picked `value` for the option `config_id`: sent when the
+    /// session is Ready and idle (otherwise the dropdown goes back to the
+    /// value in use, logged), and remembered to be saved once the server
+    /// shows it in use.
+    fn _pick_config(&self, config_id: String, value: String) {
+        let kind = self.config_options.borrow().iter().find(|o| o.id == config_id).map(|o| o.kind);
+        let Some(kind) = kind else {
+            opusdm_ipc::err_log!(TAG, "agent: pick of {value:?} for the unknown option {config_id}, ignored");
+            self.sidebar.set_config_options(&self.config_options.borrow());
+            return;
+        };
+        if !self.flow.borrow().pickers_enabled() {
+            opusdm_ipc::err_log!(TAG, "agent: {} {value:?} picked while the agent is not ready or busy, not sent", kind.label());
+            self.sidebar.set_config_options(&self.config_options.borrow());
+            return;
+        }
+        opusdm_ipc::debug_log!(TAG, "agent: the owner picked {} {value:?}", kind.label());
+        if !self._send(AgentCommand::SetConfig { config_id, value: value.clone() }) {
+            self.sidebar.set_config_options(&self.config_options.borrow());
+            return;
+        }
+        *self.pending_pick.borrow_mut() = Some((kind, value));
+    }
+
+    /// The server's model and effort options now: shown, a waiting pick
+    /// saved once it is in use, and the restore of the saved choices goes on.
+    fn _on_config_options(&self, options: Vec<ConfigOption>) {
+        self.sidebar.set_config_options(&options);
+        let pick = self.pending_pick.borrow().clone();
+        if let Some((kind, value)) = pick {
+            if option_of(&options, kind).is_some_and(|o| o.current == value) {
+                self.pending_pick.borrow_mut().take();
+                // A failed save is logged by the config module; the choice stays for this run.
+                let _saved = self.shared.set_agent_choice(kind, &value);
+            }
+        }
+        *self.config_options.borrow_mut() = options;
+        self.restore.borrow_mut().options_arrived();
+        self._continue_restore();
+    }
+
+    /// Send the next saved choice the server offers and does not use yet,
+    /// once the session is Ready and idle (see [`Restore::next_change`]).
+    fn _continue_restore(&self) {
+        let enabled = self.flow.borrow().pickers_enabled();
+        let saved = self.shared.config().agent;
+        let change = self.restore.borrow_mut().next_change(enabled, &self.config_options.borrow(), |kind| saved.saved_choice(kind).map(String::from));
+        let Some((config_id, value)) = change else { return };
+        opusdm_ipc::debug_log!(TAG, "agent: applying the saved choice {config_id} = {value:?}");
+        if !self._send(AgentCommand::SetConfig { config_id, value }) { self.restore.borrow_mut().change_failed(); }
+    }
+
+    /// The dropdowns follow the session: usable only while it is Ready and idle.
+    fn _refresh_pickers(&self) {
+        self.sidebar.set_config_sensitive(self.flow.borrow().pickers_enabled());
+    }
+
+    /// Forget the options of the agent session (a new one starts, or it ended).
+    fn _clear_config(&self) {
+        self.config_options.borrow_mut().clear();
+        self.pending_pick.borrow_mut().take();
+        self.restore.borrow_mut().reset();
+        self.sidebar.set_config_options(&[]);
     }
 
     /// Replace the session with a new one (same window, new server).
@@ -539,6 +700,7 @@ impl Session {
         self.sidebar.end_agent_block();
         self.sidebar.clear_permissions();
         self.permissions.borrow_mut().clear();
+        self._refresh_pickers();
     }
 
     /// Handle one event of the client.
@@ -564,6 +726,7 @@ impl Session {
                 if reason != END_TURN { self.sidebar.append_note(&format!("Turn ended: {reason}")); }
                 if reason == END_TURN { self.prompt_context.borrow_mut().turn_ended_normally(); }
                 if first { self._schedule_turn_check(); }
+                self._continue_restore();
             }
             AgentEvent::Error(message) => {
                 opusdm_ipc::err_log!(TAG, "agent: {message}");
@@ -576,6 +739,17 @@ impl Session {
                 self.flow.borrow_mut().turn_ended(false);
                 self._end_turn_ui();
                 self.sidebar.show_error(&message);
+                self._continue_restore();
+            }
+            AgentEvent::ConfigOptions(options) => self._on_config_options(options),
+            AgentEvent::ConfigError(message) => {
+                // Not a session error: the session goes on; the options that
+                // follow put the dropdown back to the value in use. The
+                // client already logged it as an error.
+                opusdm_ipc::debug_log!(TAG, "agent: config change error shown: {message}");
+                self.pending_pick.borrow_mut().take();
+                self.restore.borrow_mut().change_failed();
+                self.sidebar.append_error(&message);
             }
             AgentEvent::Terminal(request) => self._on_terminal(request),
         }
@@ -584,9 +758,11 @@ impl Session {
     /// A status change: a new session or a disconnection ends what was
     /// running (the client sends no `TurnEnded` when the server dies).
     fn _on_status(&self, status: AgentStatus) {
+        self.flow.borrow_mut().set_status(status);
         match status {
             AgentStatus::Starting => {
                 self.flow.borrow_mut().new_session();
+                self._clear_config();
                 self._end_turn_ui();
                 self._forget_slots("a new agent session started");
             }
@@ -594,11 +770,13 @@ impl Session {
             AgentStatus::Disconnected => {
                 opusdm_ipc::debug_log!(TAG, "agent: disconnected");
                 self.flow.borrow_mut().turn_ended(false);
+                self._clear_config();
                 self._end_turn_ui();
                 self._forget_slots("the agent disconnected");
             }
         }
         self.sidebar.set_state(status_state(self.sidebar.state(), status));
+        self._refresh_pickers();
     }
 
     /// A permission request: answered at once after "Allow always for this
@@ -924,6 +1102,89 @@ mod tests {
         flow.prompt_sent();
         flow.restarting(true);
         assert!(!flow.turn_running(), "a restart ends the turn");
+    }
+
+    #[test]
+    fn the_pickers_work_only_while_the_session_is_ready_and_idle() {
+        let mut flow = Flow::default();
+        assert!(!flow.pickers_enabled(), "no status yet");
+        flow.set_status(AgentStatus::Starting);
+        assert!(!flow.pickers_enabled());
+        flow.set_status(AgentStatus::Ready);
+        assert!(flow.pickers_enabled());
+        flow.prompt_sent();
+        assert!(!flow.pickers_enabled(), "a turn runs");
+        flow.turn_ended(true);
+        assert!(flow.pickers_enabled());
+        flow.restarting(true);
+        assert!(!flow.pickers_enabled(), "a restart waits for the new session");
+        flow.set_status(AgentStatus::Ready);
+        flow.set_status(AgentStatus::Disconnected);
+        assert!(!flow.pickers_enabled());
+    }
+
+    /// Options as the mock's Claude shape: model `default`, effort `default`.
+    fn claude_options(model: &str, effort: Option<&str>) -> Vec<ConfigOption> {
+        use crate::agent::options::ConfigChoice;
+        let choices = |values: &[&str]| values.iter().map(|v| ConfigChoice { value: v.to_string(), name: v.to_string(), description: None, group: None }).collect();
+        let mut options = vec![ConfigOption { id: "model".into(), name: "Model".into(), kind: OptionKind::Model, current: model.into(), choices: choices(&["default", "opus", "haiku"]) }];
+        if let Some(effort) = effort {
+            options.push(ConfigOption { id: "effort".into(), name: "Effort".into(), kind: OptionKind::Effort, current: effort.into(), choices: choices(&["default", "low", "high"]) });
+        }
+        options
+    }
+
+    /// Saved choices `model` and `effort`.
+    fn saved(model: Option<&'static str>, effort: Option<&'static str>) -> impl Fn(OptionKind) -> Option<String> {
+        move |kind| match kind {
+            OptionKind::Model => model.map(String::from),
+            OptionKind::Effort => effort.map(String::from),
+        }
+    }
+
+    #[test]
+    fn the_restore_sets_the_model_first_then_the_effort_after_the_answer() {
+        let mut restore = Restore::default();
+        restore.reset();
+        let saved = saved(Some("opus"), Some("high"));
+        assert_eq!(restore.next_change(true, &[], &saved), None, "no options yet");
+        restore.options_arrived();
+        let options = claude_options("default", Some("default"));
+        assert_eq!(restore.next_change(true, &options, &saved), Some(("model".into(), "opus".into())));
+        assert_eq!(restore.next_change(true, &options, &saved), None, "waits for the answer");
+        restore.options_arrived();
+        let options = claude_options("opus", Some("default"));
+        assert_eq!(restore.next_change(true, &options, &saved), Some(("effort".into(), "high".into())));
+        restore.options_arrived();
+        assert_eq!(restore.next_change(true, &claude_options("opus", Some("high")), &saved), None, "done");
+    }
+
+    #[test]
+    fn the_restore_waits_for_an_idle_session_and_runs_once() {
+        let mut restore = Restore::default();
+        restore.reset();
+        restore.options_arrived();
+        let saved = saved(None, Some("low"));
+        let options = claude_options("default", Some("default"));
+        assert_eq!(restore.next_change(false, &options, &saved), None, "a turn runs");
+        assert_eq!(restore.next_change(true, &options, &saved), Some(("effort".into(), "low".into())));
+        restore.change_failed();
+        assert_eq!(restore.next_change(true, &options, &saved), None, "a failed change is not tried again");
+        restore.reset();
+        restore.options_arrived();
+        assert_eq!(restore.next_change(true, &options, &saved), Some(("effort".into(), "low".into())), "a new session tries again");
+    }
+
+    #[test]
+    fn the_restore_skips_what_is_not_offered_or_already_in_use() {
+        let mut restore = Restore::default();
+        restore.reset();
+        restore.options_arrived();
+        // A pi model saved, a Claude server; an effort option missing (haiku).
+        assert_eq!(restore.next_change(true, &claude_options("haiku", None), saved(Some("openai/gpt-5"), Some("high"))), None);
+        restore.reset();
+        restore.options_arrived();
+        assert_eq!(restore.next_change(true, &claude_options("opus", Some("high")), saved(Some("opus"), Some("high"))), None);
     }
 
     #[test]

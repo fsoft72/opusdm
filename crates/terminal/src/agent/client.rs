@@ -34,7 +34,7 @@ use agent_client_protocol::schema::v1::{
     CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities, InitializeRequest,
     KillTerminalRequest, KillTerminalResponse, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
     ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, StopReason, TerminalExitStatus, TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
+    SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TerminalExitStatus, TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
     ToolCallStatus, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
@@ -46,6 +46,7 @@ use futures::{select, AsyncRead, AsyncReadExt, FutureExt};
 
 use super::config::AgentConfig;
 use super::guard::system_prompt_append;
+use super::options::{map_config_options, ConfigOption};
 
 /// The commands a session reads: the GTK side's commands and the internal stop.
 type Inputs = futures::stream::Fuse<BoxStream<'static, AgentCommand>>;
@@ -69,6 +70,9 @@ const FAILED_STOP_REASON: &str = "Error";
 const DEFAULT_PERMISSION_TITLE: &str = "Agent action";
 /// Error event for a prompt sent while a turn runs.
 const BUSY_MESSAGE: &str = "The agent is still answering: wait for the turn to end or press Stop";
+/// Error event for a model or effort change asked while the server starts
+/// or a turn runs (the sidebar does not offer it then).
+const CONFIG_BUSY_MESSAGE: &str = "The model and the effort can be changed only while the agent is ready and idle";
 /// Name of the session thread.
 const THREAD_NAME: &str = "opusdm-agent";
 
@@ -146,6 +150,16 @@ pub enum AgentEvent {
     TurnEnded(String),
     /// Something failed; the message is for the user.
     Error(String),
+    /// The model and effort options the server offers now, with their
+    /// current values (see `agent::options`). Sent after `Ready` when the
+    /// `session/new` answer carries options, after every answer to
+    /// `SetConfig`, for every `config_option_update` of the server, and
+    /// again (unchanged) after a refused `SetConfig`, so the sidebar can show
+    /// the value really in use.
+    ConfigOptions(Vec<ConfigOption>),
+    /// A `SetConfig` failed or was refused; the session goes on. Followed by
+    /// `ConfigOptions` with the options unchanged.
+    ConfigError(String),
     /// A terminal request for the bridge.
     Terminal(TerminalRequest),
 }
@@ -159,6 +173,11 @@ pub enum AgentCommand {
     Cancel,
     /// Answer permission request `id`; `None` cancels it.
     Permission { id: u64, option_id: Option<String> },
+    /// Set the config option `config_id` (a value id of its select) with
+    /// `session/set_config_option`. Refused (`ConfigError`) while the server
+    /// starts or a turn runs; queued while an earlier `SetConfig` waits for
+    /// its answer.
+    SetConfig { config_id: String, value: String },
     /// End the session and kill the server.
     Shutdown,
 }
@@ -318,6 +337,7 @@ fn _spawn_session(
         stop: stop_tx,
         receiver_gone: AtomicBool::new(false),
         execute_calls: Mutex::new(ExecuteCalls::default()),
+        config_options: Mutex::new(Vec::new()),
     });
     if program.trim().is_empty() {
         env.fail("The agent server command is empty: choose a server or set the command in Preferences".to_string());
@@ -601,6 +621,9 @@ struct SessionEnv {
     receiver_gone: AtomicBool,
     /// The tool calls known to be `execute` calls (see [`ExecuteCalls`]).
     execute_calls: Mutex<ExecuteCalls>,
+    /// The model and effort options last sent to the GTK side, sent again
+    /// after a refused `SetConfig`.
+    config_options: Mutex<Vec<ConfigOption>>,
 }
 
 impl SessionEnv {
@@ -620,6 +643,21 @@ impl SessionEnv {
             if self.stop.try_send(()).is_err() { opusdm_ipc::err_log!(TAG, "agent: cannot signal the stop, the session is ending already"); }
         }
         false
+    }
+
+    /// Remembers `options` as the options in use and sends them.
+    fn emit_options(&self, options: Vec<ConfigOption>) {
+        *_lock(&self.config_options) = options.clone();
+        self.emit(AgentEvent::ConfigOptions(options));
+    }
+
+    /// Reports a failed or refused `SetConfig`: the error, then the options
+    /// in use, unchanged (so the sidebar shows the value really in use).
+    fn config_failed(&self, message: String) {
+        opusdm_ipc::err_log!(TAG, "agent: {message}");
+        self.emit(AgentEvent::ConfigError(message));
+        let options = _lock(&self.config_options).clone();
+        self.emit(AgentEvent::ConfigOptions(options));
     }
 
     /// Reports a failure that ends the session before it ran: logs it and
@@ -822,6 +860,7 @@ fn _map_update(update: SessionUpdate, calls: &mut ExecuteCalls) -> Option<AgentE
             let command = execute_command(kind, Some(&call.title), call.raw_input.as_ref());
             Some(AgentEvent::ToolCall { id: call.tool_call_id.to_string(), title: call.title, status: _status_name(call.status), command })
         }
+        SessionUpdate::ConfigOptionUpdate(update) => Some(AgentEvent::ConfigOptions(map_config_options(&update.config_options))),
         SessionUpdate::ToolCallUpdate(update) => {
             let fields = update.fields;
             let kind = calls.kind_for(&update.tool_call_id.to_string(), fields.kind, _is_ended(fields.status));
@@ -850,7 +889,9 @@ async fn _connect(
             {
                 let env = env.clone();
                 async move |notification: SessionNotification, _cx| {
-                    match _map_update(notification.update, &mut _lock(&env.execute_calls)) {
+                    let event = _map_update(notification.update, &mut _lock(&env.execute_calls));
+                    match event {
+                        Some(AgentEvent::ConfigOptions(options)) => env.emit_options(options),
                         Some(event) => {
                             env.emit(event);
                         }
@@ -1006,8 +1047,77 @@ fn _side_command(env: &SessionEnv, command: AgentCommand) -> bool {
             opusdm_ipc::err_log!(TAG, "agent: prompt during a turn refused");
             env.emit(AgentEvent::Error(BUSY_MESSAGE.to_string()));
         }
+        AgentCommand::SetConfig { config_id, value } => env.config_failed(format!("{CONFIG_BUSY_MESSAGE} ({config_id} {value:?} not set)")),
     }
     true
+}
+
+/// A command read while the session could not run it yet, run in order
+/// once the session is idle.
+enum Queued {
+    /// A prompt (from the handshake or while a `SetConfig` waited).
+    Prompt(String),
+    /// A config change asked while an earlier one waited for its answer.
+    SetConfig { config_id: String, value: String },
+}
+
+/// Sends `session/set_config_option` and reports its answer as
+/// `ConfigOptions` (or `ConfigError` and the unchanged options). The
+/// commands that arrive meanwhile are watched: prompts and config changes
+/// are queued, a Cancel drops the queued prompts (and ends their turn), the
+/// rest is handled as usual. Returns `false` when the session must end
+/// (`Shutdown`, closed commands); a closed connection is returned as the
+/// error, for the session end to report.
+async fn _set_config(
+    connection: &ConnectionTo<Agent>,
+    env: &SessionEnv,
+    session_id: &SessionId,
+    inputs: &mut Inputs,
+    queued: &mut VecDeque<Queued>,
+    config_id: String,
+    value: String,
+) -> Result<bool, AcpError> {
+    opusdm_ipc::debug_log!(TAG, "agent: setting {config_id} to {value:?}");
+    let request = SetSessionConfigOptionRequest::new(session_id.clone(), config_id.clone(), SessionConfigOptionValue::value_id(value.clone()));
+    let answer = connection.send_request(request).block_task().fuse();
+    futures::pin_mut!(answer);
+    let result = loop {
+        select! {
+            res = answer => break res,
+            command = inputs.next() => match command {
+                Some(AgentCommand::Prompt(text)) => queued.push_back(Queued::Prompt(text)),
+                Some(AgentCommand::SetConfig { config_id, value }) => queued.push_back(Queued::SetConfig { config_id, value }),
+                Some(AgentCommand::Cancel) => _cancel_queued_prompts(env, queued),
+                Some(command) => if !_side_command(env, command) { return Ok(false) },
+                None => return Ok(false),
+            },
+        }
+    };
+    match result {
+        Ok(response) => {
+            opusdm_ipc::debug_log!(TAG, "agent: {config_id} set to {value:?}");
+            env.emit_options(map_config_options(&response.config_options));
+        }
+        Err(err) if is_incoming_transport_closed(&err) => {
+            opusdm_ipc::debug_log!(TAG, "agent: the config change ended with the closed connection, the session end reports it");
+            return Err(err);
+        }
+        Err(err) => env.config_failed(format!("The agent did not set {config_id} to {value:?}: {err}")),
+    }
+    Ok(true)
+}
+
+/// A Cancel while no turn runs: drops the queued prompts and ends their turn
+/// (the sidebar counts a sent prompt as a running turn); logged when there
+/// is none.
+fn _cancel_queued_prompts(env: &SessionEnv, queued: &mut VecDeque<Queued>) {
+    let before = queued.len();
+    queued.retain(|q| !matches!(q, Queued::Prompt(_)));
+    if queued.len() == before {
+        opusdm_ipc::err_log!(TAG, "agent: cancel with no turn running ignored");
+        return;
+    }
+    env.emit(AgentEvent::TurnEnded(CANCELLED_STOP_REASON.to_string()));
 }
 
 /// The handshake and the turns of one connection.
@@ -1017,18 +1127,18 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
     let handshake = async {
         connection.send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities)).block_task().await?;
         let session = connection.send_request(_new_session_request(cwd, env.system_prompt_append)).block_task().await?;
-        Ok::<_, AcpError>(session.session_id)
+        Ok::<_, AcpError>((session.session_id, session.config_options))
     }
     .fuse();
     futures::pin_mut!(handshake);
     // Commands are watched during the handshake too, so Shutdown can stop a
     // server that never answers. No timeout: a first `npx` download is slow.
     let mut queued = VecDeque::new();
-    let session_id = loop {
+    let (session_id, config_options) = loop {
         select! {
             res = handshake => break res?,
             command = inputs.next() => match command {
-                Some(AgentCommand::Prompt(text)) => queued.push_back(text),
+                Some(AgentCommand::Prompt(text)) => queued.push_back(Queued::Prompt(text)),
                 Some(AgentCommand::Cancel) if !queued.is_empty() => {
                     queued.clear();
                     env.emit(AgentEvent::TurnEnded(CANCELLED_STOP_REASON.to_string()));
@@ -1039,17 +1149,29 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
         }
     };
     env.emit(AgentEvent::Status(AgentStatus::Ready));
+    match config_options {
+        Some(options) => env.emit_options(map_config_options(&options)),
+        None => opusdm_ipc::debug_log!(TAG, "agent: the server offers no config options"),
+    }
     loop {
-        let text = match queued.pop_front() {
-            Some(text) => text,
+        let next = match queued.pop_front() {
+            Some(next) => next,
             None => match inputs.next().await {
-                Some(AgentCommand::Prompt(text)) => text,
+                Some(AgentCommand::Prompt(text)) => Queued::Prompt(text),
+                Some(AgentCommand::SetConfig { config_id, value }) => Queued::SetConfig { config_id, value },
                 Some(command) => {
                     if !_side_command(env, command) { return Ok(()); }
                     continue;
                 }
                 None => return Ok(()),
             },
+        };
+        let text = match next {
+            Queued::Prompt(text) => text,
+            Queued::SetConfig { config_id, value } => {
+                if !_set_config(connection, env, &session_id, inputs, &mut queued, config_id, value).await? { return Ok(()); }
+                continue;
+            }
         };
         let turn = connection.send_request(PromptRequest::new(session_id.clone(), vec![ContentBlock::Text(TextContent::new(text))])).block_task().fuse();
         futures::pin_mut!(turn);

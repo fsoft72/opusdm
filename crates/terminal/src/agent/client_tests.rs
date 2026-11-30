@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::agent::config::AgentServer;
+use crate::agent::options::ConfigOption;
 use std::path::Path;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -616,4 +617,197 @@ fn pi_never_gives_bash_as_a_command_and_the_title_command_is_not_final() {
 fn a_read_tool_call_has_no_command() {
     let events = tool_events("read-file /etc/hostname");
     assert_eq!(events, vec![("srv-read-/etc/hostname".into(), "Read /etc/hostname".into(), "completed".into(), None)]);
+}
+
+/// Waits for the next `ConfigOptions` event, failing on an `Error` first.
+fn wait_options(handle: &AgentHandle) -> Vec<ConfigOption> {
+    wait_for(handle, "the config options", |event| match event {
+        AgentEvent::ConfigOptions(options) => Some(options),
+        AgentEvent::Error(message) => panic!("error before the options: {message}"),
+        _ => None,
+    })
+}
+
+/// `(id, current)` of every option, in order.
+fn currents(options: &[ConfigOption]) -> Vec<(String, String)> {
+    options.iter().map(|o| (o.id.clone(), o.current.clone())).collect()
+}
+
+/// A `SetConfig` command.
+fn set_config(config_id: &str, value: &str) -> AgentCommand {
+    AgentCommand::SetConfig { config_id: config_id.into(), value: value.into() }
+}
+
+#[test]
+fn the_options_of_session_new_reach_the_event_channel_after_ready() {
+    let rig = Rig::ready(&["--config", "claude"]);
+    let options = wait_options(&rig.handle);
+    assert_eq!(currents(&options), [("model".to_string(), "default".to_string()), ("effort".to_string(), "default".to_string())]);
+    assert_eq!(options[0].kind, crate::agent::options::OptionKind::Model);
+    assert_eq!(options[0].choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["default", "opus", "sonnet", "haiku"]);
+    assert_eq!(options[1].choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["default", "low", "medium", "high", "xhigh", "max"]);
+    assert_eq!(options[1].choices[4].name, "Xhigh");
+}
+
+#[test]
+fn the_claude_073_shape_gives_the_same_options() {
+    let rig = Rig::ready(&["--config", "claude-073"]);
+    let options = wait_options(&rig.handle);
+    assert_eq!(currents(&options), [("model".to_string(), "default".to_string()), ("effort".to_string(), "default".to_string())]);
+}
+
+#[test]
+fn set_config_answers_with_the_new_options() {
+    let rig = Rig::ready(&["--config", "claude"]);
+    wait_options(&rig.handle);
+    send(&rig.handle, set_config("effort", "high"));
+    assert_eq!(currents(&wait_options(&rig.handle))[1], ("effort".to_string(), "high".to_string()));
+    // A model without effort levels: the effort option goes away.
+    send(&rig.handle, set_config("model", "haiku"));
+    assert_eq!(currents(&wait_options(&rig.handle)), [("model".to_string(), "haiku".to_string())]);
+    send(&rig.handle, set_config("model", "opus"));
+    assert_eq!(currents(&wait_options(&rig.handle)), [("model".to_string(), "opus".to_string()), ("effort".to_string(), "default".to_string())]);
+    // The session still answers prompts.
+    send(&rig.handle, AgentCommand::Prompt("after".into()));
+    assert_eq!(wait_text(&rig.handle), "echo: after");
+}
+
+#[test]
+fn a_refused_value_is_an_error_and_the_options_stay() {
+    for shape in ["claude", "claude-073", "pi"] {
+        let rig = Rig::ready(&["--config", shape]);
+        let before = wait_options(&rig.handle);
+        send(&rig.handle, set_config("model", "no-such-model"));
+        let message = wait_for(&rig.handle, "the config error", |event| match event {
+            AgentEvent::ConfigError(message) => Some(message),
+            AgentEvent::ConfigOptions(options) => panic!("{shape}: options before the error: {options:?}"),
+            AgentEvent::Error(message) => panic!("{shape}: a config error must not be a session error: {message}"),
+            _ => None,
+        });
+        assert!(message.contains("no-such-model"), "{shape}: {message}");
+        assert_eq!(wait_options(&rig.handle), before, "{shape}");
+        send(&rig.handle, AgentCommand::Prompt("still there".into()));
+        assert_eq!(wait_text(&rig.handle), "echo: still there", "{shape}");
+    }
+}
+
+#[test]
+fn a_listed_value_the_server_refuses_is_an_error_too() {
+    let rig = Rig::ready(&["--config", "claude", "--refuse", "sonnet"]);
+    let before = wait_options(&rig.handle);
+    send(&rig.handle, set_config("model", "sonnet"));
+    let message = wait_for(&rig.handle, "the config error", |event| match event { AgentEvent::ConfigError(message) => Some(message), _ => None });
+    assert!(message.contains("refused on request"), "{message}");
+    assert_eq!(wait_options(&rig.handle), before);
+}
+
+#[test]
+fn a_config_option_update_replaces_the_options() {
+    let rig = Rig::ready(&["--config", "claude"]);
+    wait_options(&rig.handle);
+    send(&rig.handle, AgentCommand::Prompt("config-update sonnet".into()));
+    assert_eq!(currents(&wait_options(&rig.handle))[0], ("model".to_string(), "sonnet".to_string()));
+    assert_eq!(wait_text(&rig.handle), "config updated");
+    assert_eq!(wait_turn_end(&rig.handle), "EndTurn");
+}
+
+#[test]
+fn pi_sends_the_update_and_the_answer() {
+    let rig = Rig::ready(&["--config", "pi"]);
+    let options = wait_options(&rig.handle);
+    assert_eq!(currents(&options), [("model".to_string(), "anthropic/claude-sonnet-4-5".to_string()), ("thought_level".to_string(), "medium".to_string())]);
+    send(&rig.handle, set_config("thought_level", "high"));
+    // The config_option_update notification, then the answer: the same options.
+    let first = wait_options(&rig.handle);
+    let second = wait_options(&rig.handle);
+    assert_eq!(first, second);
+    assert_eq!(currents(&first)[1], ("thought_level".to_string(), "high".to_string()));
+}
+
+#[test]
+fn grouped_models_are_flattened() {
+    let rig = Rig::ready(&["--config", "grouped"]);
+    let options = wait_options(&rig.handle);
+    assert_eq!(options[0].choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["anthropic/opus", "anthropic/sonnet", "openai/gpt-5"]);
+    assert_eq!(options[0].choices[2].group.as_deref(), Some("OpenAI"));
+}
+
+#[test]
+fn set_config_during_a_turn_is_refused_and_the_turn_goes_on() {
+    let rig = Rig::ready(&["--config", "claude"]);
+    let before = wait_options(&rig.handle);
+    send(&rig.handle, AgentCommand::Prompt("slow".into()));
+    assert_eq!(wait_text(&rig.handle), "slow");
+    send(&rig.handle, set_config("effort", "max"));
+    let message = wait_for(&rig.handle, "the busy error", |event| match event { AgentEvent::ConfigError(message) => Some(message), _ => None });
+    assert!(message.contains("idle"), "{message}");
+    assert_eq!(wait_options(&rig.handle), before);
+    send(&rig.handle, AgentCommand::Cancel);
+    assert_eq!(wait_turn_end(&rig.handle), "Cancelled");
+}
+
+#[test]
+fn set_config_while_the_server_starts_is_refused() {
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = start(&mock_config(&["--config", "claude", "--start-delay-ms", "1500"]), cwd.path().to_path_buf());
+    send(&handle, set_config("effort", "max"));
+    let message = wait_for(&handle, "the busy error", |event| match event {
+        AgentEvent::ConfigError(message) => Some(message),
+        AgentEvent::Status(AgentStatus::Ready) => panic!("Ready before the refusal"),
+        _ => None,
+    });
+    assert!(message.contains("idle"), "{message}");
+    wait_ready(&handle);
+    assert_eq!(currents(&wait_options(&handle))[1], ("effort".to_string(), "default".to_string()));
+}
+
+#[test]
+fn a_prompt_and_a_second_change_sent_while_a_change_waits_are_queued() {
+    let rig = Rig::ready(&["--config", "claude", "--set-delay-ms", "800"]);
+    wait_options(&rig.handle);
+    send(&rig.handle, set_config("effort", "low"));
+    send(&rig.handle, set_config("effort", "high"));
+    send(&rig.handle, AgentCommand::Prompt("queued".into()));
+    assert_eq!(currents(&wait_options(&rig.handle))[1], ("effort".to_string(), "low".to_string()));
+    assert_eq!(currents(&wait_options(&rig.handle))[1], ("effort".to_string(), "high".to_string()));
+    assert_eq!(wait_text(&rig.handle), "echo: queued");
+    assert_eq!(wait_turn_end(&rig.handle), "EndTurn");
+}
+
+#[test]
+fn a_cancel_while_a_change_waits_drops_the_queued_prompt() {
+    let rig = Rig::ready(&["--config", "claude", "--set-delay-ms", "800"]);
+    wait_options(&rig.handle);
+    send(&rig.handle, set_config("effort", "low"));
+    send(&rig.handle, AgentCommand::Prompt("never".into()));
+    send(&rig.handle, AgentCommand::Cancel);
+    assert_eq!(wait_turn_end(&rig.handle), "Cancelled");
+    assert_eq!(currents(&wait_options(&rig.handle))[1], ("effort".to_string(), "low".to_string()));
+    if let Some(event) = try_next(&rig.handle, QUIET_WINDOW) { panic!("the dropped prompt ran: {event:?}"); }
+}
+
+#[test]
+fn a_server_without_options_sends_none() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("hi".into()));
+    wait_for(&rig.handle, "the end of the turn", |event| match event {
+        AgentEvent::ConfigOptions(options) => panic!("options from a server that offers none: {options:?}"),
+        AgentEvent::TurnEnded(_) => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn the_options_of_a_replaced_session_are_never_seen() {
+    let mut rig = Rig::ready(&["--config", "claude", "--set-delay-ms", "1500"]);
+    wait_options(&rig.handle);
+    send(&rig.handle, set_config("effort", "max"));
+    rig.handle.restart(&mock_config(&["--config", "pi"]), rig.cwd.path().to_path_buf());
+    wait_for(&rig.handle, "Starting", |event| match event {
+        AgentEvent::Status(AgentStatus::Starting) => Some(()),
+        other => panic!("the old session spoke after the restart: {other:?}"),
+    });
+    wait_ready(&rig.handle);
+    assert_eq!(currents(&wait_options(&rig.handle))[1], ("thought_level".to_string(), "medium".to_string()));
+    if let Some(event) = try_next(&rig.handle, QUIET_WINDOW) { panic!("unexpected event after the restart: {event:?}"); }
 }

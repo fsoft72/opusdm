@@ -65,6 +65,11 @@
 //!   `terminal-line` does, then, in the same turn, reads `<path>` as `read`
 //!   does (to see the file root follow a `cd` of the agent's own command).
 //! - `fail`: answers the prompt with an error (no text, no turn end).
+//! - `config-update <model>`: switches the model as if it changed outside
+//!   the client (a `/model` command, a refusal fallback) and sends a
+//!   `config_option_update` with every option, as claude-agent-acp does in
+//!   `updateConfigOption` (pi-acp sends a `current_mode_update` first), then
+//!   streams `config updated` (needs `--config`).
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! The behaviour is chosen from the prompt text after the context blocks
@@ -79,11 +84,36 @@
 //! before reading anything; `--linger` starts a `sleep` child (same process
 //! group) and keeps running after the client closed stdin, so only a kill
 //! ends it; other arguments are ignored (tests use them to tag the process).
+//!
+//! Config options (model and effort), off unless asked:
+//!
+//! - `--config claude|claude-073|pi|grouped` advertises `configOptions` in
+//!   `session/new` in the shape of claude-agent-acp 0.113.0 (`model`,
+//!   `effort`, Fast mode with category `speed`, `mode`), of 0.73.0 (`mode`
+//!   first, Fast mode with category `model_config`), of pi-acp 0.0.35
+//!   (`model` with `provider/id` values, `thought_level`), or with grouped
+//!   model choices (a shape no real server was seen to send). The model ids,
+//!   names and descriptions are examples: the real lists come from the
+//!   account. `--config-from <file>` reads the shape from the first word of
+//!   `<file>` at start (so a Restart can change it), else uses `--config`.
+//! - `session/set_config_option` answers with every option, as both servers
+//!   do; pi first sends `current_mode_update` and `config_option_update`. An
+//!   unknown option or value is refused with the server's error (code and
+//!   text); claude also rebuilds the effort option on a model switch (no
+//!   effort for `haiku`, as for a real model without effort levels).
+//! - `--refuse <value>` refuses to set `<value>` with an internal error, like
+//!   a failed model switch of Claude Code.
+//! - `--start-delay-ms <n>` answers `session/new` after `n` ms;
+//!   `--set-delay-ms <n>` answers each `session/set_config_option` after
+//!   `n` ms.
+//! - When `MOCK_ACP_CONFIG_LOG` names a file, every `session/set_config_option`
+//!   received is appended to it as `set <configId> <value>`.
 
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateTerminalRequest, InitializeRequest, InitializeResponse,
+    AgentCapabilities, CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, CreateTerminalRequest, CurrentModeUpdate, InitializeRequest, InitializeResponse,
     KillTerminalRequest, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
-    ReleaseTerminalRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
+    ReleaseTerminalRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
     TerminalOutputRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, ToolCallUpdateFields, WaitForTerminalExitRequest,
     WriteTextFileRequest,
 };
@@ -129,6 +159,246 @@ const PROMPT_LOG_VAR: &str = "MOCK_ACP_PROMPT_LOG";
 
 /// The `_meta` of `session/new`, as JSON text, for `show-meta`.
 static SESSION_META: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Environment variable naming the file the config changes are logged to.
+const CONFIG_LOG_VAR: &str = "MOCK_ACP_CONFIG_LOG";
+
+/// JSON-RPC code of invalid params.
+const INVALID_PARAMS: i32 = -32602;
+/// JSON-RPC code of an internal error.
+const INTERNAL_ERROR: i32 = -32603;
+
+/// The models of the Claude shapes: value, name, description, effort support.
+const CLAUDE_MODELS: [(&str, &str, &str, bool); 4] = [
+    ("default", "Default (recommended)", "Opus · Most capable for complex work", true),
+    ("opus", "Opus", "Opus · Most capable for complex work", true),
+    ("sonnet", "Sonnet", "Sonnet · Best for everyday tasks", true),
+    ("haiku", "Haiku", "Haiku · Fastest for quick answers", false),
+];
+/// The effort levels of a Claude model with effort support, lowest first.
+const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The permission modes of the Claude shapes (category `mode`, ignored by the client).
+const CLAUDE_MODES: [(&str, &str); 4] = [("default", "Default"), ("acceptEdits", "Accept Edits"), ("plan", "Plan Mode"), ("bypassPermissions", "Bypass Permissions")];
+/// The models of the pi shape: `provider/id` and `provider/name`.
+const PI_MODELS: [(&str, &str); 3] = [
+    ("anthropic/claude-sonnet-4-5", "anthropic/Claude Sonnet 4.5"),
+    ("anthropic/claude-opus-4-1", "anthropic/Claude Opus 4.1"),
+    ("openai/gpt-5", "openai/GPT-5"),
+];
+/// The thinking levels of the pi shape.
+const PI_LEVELS: [&str; 5] = ["off", "minimal", "low", "medium", "high"];
+/// A group of model choices: group id, group name, `(value, name)` choices.
+type ModelGroup = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+/// The grouped models of the `grouped` shape.
+const GROUPED_MODELS: [ModelGroup; 2] = [
+    ("anthropic", "Anthropic", &[("anthropic/opus", "Opus"), ("anthropic/sonnet", "Sonnet")]),
+    ("openai", "OpenAI", &[("openai/gpt-5", "GPT-5")]),
+];
+
+/// Which server's `configOptions` the mock imitates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shape {
+    /// claude-agent-acp 0.113.0.
+    Claude113,
+    /// claude-agent-acp 0.73.0.
+    Claude73,
+    /// pi-acp 0.0.35.
+    Pi,
+    /// Grouped model choices (not seen from a real server).
+    Grouped,
+}
+
+impl Shape {
+    /// The shape named `name`.
+    fn from_name(name: &str) -> Option<Shape> {
+        match name.trim() {
+            "claude" => Some(Shape::Claude113),
+            "claude-073" => Some(Shape::Claude73),
+            "pi" => Some(Shape::Pi),
+            "grouped" => Some(Shape::Grouped),
+            _ => None,
+        }
+    }
+
+    /// True for the two Claude shapes.
+    fn is_claude(self) -> bool {
+        matches!(self, Shape::Claude113 | Shape::Claude73)
+    }
+}
+
+/// The config state of the session.
+struct ConfigState {
+    shape: Shape,
+    model: String,
+    /// The effort (Claude) or thinking level (pi, grouped).
+    effort: String,
+    mode: String,
+    fast: String,
+}
+
+impl ConfigState {
+    /// The state a new session starts with.
+    fn new(shape: Shape) -> ConfigState {
+        let (model, effort) = match shape {
+            Shape::Claude113 | Shape::Claude73 => ("default", "default"),
+            Shape::Pi => (PI_MODELS[0].0, "medium"),
+            Shape::Grouped => ("anthropic/sonnet", "medium"),
+        };
+        ConfigState { shape, model: model.into(), effort: effort.into(), mode: "default".into(), fast: "off".into() }
+    }
+
+    /// True when the current Claude model has effort levels.
+    fn claude_model_has_effort(&self) -> bool {
+        CLAUDE_MODELS.iter().any(|(value, _, _, effort)| *value == self.model && *effort)
+    }
+
+    /// Every option, in the order and shape of the imitated server.
+    fn options(&self) -> Vec<SessionConfigOption> {
+        let select = |id: &str, name: &str, description: Option<&str>, category: SessionConfigOptionCategory, current: &str, choices: Vec<SessionConfigSelectOption>| {
+            SessionConfigOption::select(id.to_string(), name.to_string(), current.to_string(), choices).description(description.map(String::from)).category(category)
+        };
+        let plain = |values: &[(&str, &str)]| -> Vec<SessionConfigSelectOption> { values.iter().map(|(v, n)| SessionConfigSelectOption::new(v.to_string(), n.to_string())).collect() };
+        match self.shape {
+            Shape::Claude113 | Shape::Claude73 => {
+                let models = CLAUDE_MODELS.iter().map(|(v, n, d, _)| SessionConfigSelectOption::new(v.to_string(), n.to_string()).description(d.to_string())).collect();
+                let model = select("model", "Model", Some("AI model to use"), SessionConfigOptionCategory::Model, &self.model, models);
+                let mut efforts = vec![("default".to_string(), "Default".to_string())];
+                efforts.extend(CLAUDE_EFFORTS.iter().map(|level| (level.to_string(), effort_level_name(level))));
+                let efforts = efforts.into_iter().map(|(v, n)| SessionConfigSelectOption::new(v, n)).collect();
+                let effort = select("effort", "Effort", Some("Available effort levels for this model"), SessionConfigOptionCategory::ThoughtLevel, &self.effort, efforts);
+                let fast_category = if self.shape == Shape::Claude73 { SessionConfigOptionCategory::ModelConfig } else { SessionConfigOptionCategory::Other("speed".into()) };
+                let fast = select("fast", "Fast mode", Some("Faster responses on supported models"), fast_category, &self.fast, plain(&[("off", "Off"), ("on", "On")]));
+                let mode = select("mode", "Mode", Some("Session permission mode"), SessionConfigOptionCategory::Mode, &self.mode, plain(&CLAUDE_MODES));
+                let mut options = vec![model];
+                if self.claude_model_has_effort() { options.push(effort); }
+                options.push(fast);
+                // 0.113.0 orders model, effort, fast, mode; 0.73.0 puts the mode first.
+                if self.shape == Shape::Claude73 { options.insert(0, mode); } else { options.push(mode); }
+                options
+            }
+            Shape::Pi => {
+                let models = PI_MODELS.iter().map(|(v, n)| SessionConfigSelectOption::new(v.to_string(), n.to_string())).collect();
+                let levels = PI_LEVELS.iter().map(|level| SessionConfigSelectOption::new(level.to_string(), format!("Thinking: {level}"))).collect();
+                vec![
+                    select("model", "Model", Some("Select the model for this session"), SessionConfigOptionCategory::Model, &self.model, models),
+                    select("thought_level", "Thinking", Some("Set the reasoning effort for this session"), SessionConfigOptionCategory::ThoughtLevel, &self.effort, levels),
+                ]
+            }
+            Shape::Grouped => {
+                let groups: Vec<SessionConfigSelectGroup> = GROUPED_MODELS.iter().map(|(id, name, values)| SessionConfigSelectGroup::new(id.to_string(), name.to_string(), plain(values))).collect();
+                let model = SessionConfigOption::select("model", "Model", self.model.clone(), groups).category(SessionConfigOptionCategory::Model);
+                let levels = PI_LEVELS.iter().map(|level| SessionConfigSelectOption::new(level.to_string(), level.to_string())).collect();
+                vec![model, select("effort", "Effort", None, SessionConfigOptionCategory::ThoughtLevel, &self.effort, levels)]
+            }
+        }
+    }
+
+    /// The values `config_id` offers now, `None` for an unknown option.
+    fn offered(&self, config_id: &str) -> Option<Vec<String>> {
+        let options = self.options();
+        let option = options.iter().find(|o| o.id.to_string() == config_id)?;
+        let agent_client_protocol::schema::v1::SessionConfigKind::Select(select) = &option.kind else { return Some(Vec::new()) };
+        Some(match &select.options {
+            agent_client_protocol::schema::v1::SessionConfigSelectOptions::Ungrouped(values) => values.iter().map(|v| v.value.to_string()).collect(),
+            agent_client_protocol::schema::v1::SessionConfigSelectOptions::Grouped(groups) => groups.iter().flat_map(|g| g.options.iter().map(|v| v.value.to_string())).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Switches the model; for Claude the effort is kept only when it is
+    /// pinned (not `default`) and the new model has effort levels.
+    fn switch_model(&mut self, model: &str) {
+        self.model = model.to_string();
+        if self.shape.is_claude() && (!self.claude_model_has_effort() || !CLAUDE_EFFORTS.contains(&self.effort.as_str())) { self.effort = "default".into(); }
+    }
+
+    /// Applies `value` to `config_id`, or the error the imitated server gives.
+    fn set(&mut self, config_id: &str, value: &str) -> std::result::Result<(), agent_client_protocol::Error> {
+        let shape = self.shape;
+        // 0.73.0 throws plain errors, which reach the client as internal errors.
+        let refuse = |message: String| agent_client_protocol::Error::new(if shape == Shape::Claude73 { INTERNAL_ERROR } else { INVALID_PARAMS }, message);
+        let Some(offered) = self.offered(config_id) else { return Err(refuse(format!("Unknown config option: {config_id}"))) };
+        if !offered.iter().any(|v| v == value) {
+            return Err(match (shape, config_id) {
+                (Shape::Claude113, "model") => refuse(format!("Invalid value for config option model: {value}. Model '{value}' not found")),
+                (Shape::Pi, "model") => refuse(format!("Unknown modelId: {value}")),
+                (Shape::Pi, _) => agent_client_protocol::Error::new(INTERNAL_ERROR, format!("Invalid thinking level: {value}")),
+                _ => refuse(format!("Invalid value for config option {config_id}: {value}")),
+            });
+        }
+        match config_id {
+            "model" => self.switch_model(value),
+            "effort" | "thought_level" => self.effort = value.to_string(),
+            "mode" => self.mode = value.to_string(),
+            "fast" => self.fast = value.to_string(),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The name claude-agent-acp gives an effort level (`effortLevelName`).
+fn effort_level_name(level: &str) -> String {
+    level.split(['_', '-']).map(|part| {
+        let mut chars = part.chars();
+        chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// The config state of the session, when `--config` (or `--config-from`) asked for one.
+static CONFIG: std::sync::Mutex<Option<ConfigState>> = std::sync::Mutex::new(None);
+
+/// The value `--refuse` names, if any.
+static REFUSED_VALUE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The value following the argument `name`, if any.
+fn arg_value(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|arg| arg == name).and_then(|index| args.get(index + 1).cloned())
+}
+
+/// The shape asked by `--config-from <file>` (first word of the file), else by `--config`.
+fn configured_shape() -> Option<Shape> {
+    if let Some(path) = arg_value("--config-from") {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return text.split_whitespace().next().and_then(Shape::from_name),
+            Err(err) => eprintln!("mock agent: cannot read {path}: {err}"),
+        }
+    }
+    arg_value("--config").and_then(|name| Shape::from_name(&name))
+}
+
+/// Appends `line` to the file of `CONFIG_LOG_VAR`, if set.
+fn log_config(line: &str) {
+    let Some(path) = std::env::var_os(CONFIG_LOG_VAR) else { return };
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()));
+    if let Err(err) = written { eprintln!("mock agent: cannot log the config change: {err}"); }
+}
+
+/// The options of the session now (empty without `--config`).
+fn current_options() -> Vec<SessionConfigOption> {
+    CONFIG.lock().map(|config| config.as_ref().map(ConfigState::options).unwrap_or_default()).unwrap_or_default()
+}
+
+/// Sends the notifications a config change of the imitated server sends:
+/// pi a `current_mode_update` (its thinking level) and a
+/// `config_option_update`; Claude a `config_option_update` only when
+/// `external` (a change the client did not ask for).
+fn notify_config(connection: &ConnectionTo<Client>, session_id: &SessionId, external: bool) -> Result<()> {
+    let (shape, effort) = match CONFIG.lock() {
+        Ok(config) => match config.as_ref() {
+            Some(config) => (config.shape, config.effort.clone()),
+            None => return Ok(()),
+        },
+        Err(_) => return Ok(()),
+    };
+    if shape == Shape::Pi {
+        connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(effort))))?;
+    } else if !external {
+        return Ok(());
+    }
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(current_options()))))
+}
 
 /// Counter of the tool calls of `run`, for unique ids.
 static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -537,6 +807,22 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             kill_at(&connection, &session_id, ms, rest[1.min(rest.len())..].join(" ")).await?
         }
         "fail" => return Err(agent_client_protocol::Error::internal_error().data("mock agent: failing the prompt on request")),
+        "config-update" => {
+            let model = rest.first().cloned().unwrap_or_default();
+            let switched = match CONFIG.lock() {
+                Ok(mut config) => match config.as_mut() {
+                    Some(config) => {
+                        config.switch_model(&model);
+                        true
+                    }
+                    None => false,
+                },
+                Err(_) => false,
+            };
+            if !switched { return say(&connection, &session_id, "no config options (start the mock with --config)").map(|()| StopReason::EndTurn); }
+            notify_config(&connection, &session_id, true)?;
+            say(&connection, &session_id, "config updated")?;
+        }
         "echo-prompt" => say(&connection, &session_id, &format!("prompt{{{{{{{full}}}}}}}"))?,
         "show-meta" => {
             let meta = SESSION_META.lock().map(|meta| meta.clone()).unwrap_or_else(|_| Some("poisoned".to_string()));
@@ -575,6 +861,20 @@ fn main() -> Result<()> {
         let child = std::process::Command::new("sleep").arg(LINGER_SECONDS.to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn();
         if let Err(err) = child { eprintln!("mock agent: cannot start the sleep child: {err}"); }
     }
+    if let Some(shape) = configured_shape() {
+        match CONFIG.lock() {
+            Ok(mut config) => *config = Some(ConfigState::new(shape)),
+            Err(_) => eprintln!("mock agent: cannot set the config shape"),
+        }
+    }
+    if let Some(value) = arg_value("--refuse") {
+        match REFUSED_VALUE.lock() {
+            Ok(mut refused) => *refused = Some(value),
+            Err(_) => eprintln!("mock agent: cannot set the refused value"),
+        }
+    }
+    let start_delay_ms: u64 = arg_value("--start-delay-ms").and_then(|ms| ms.parse().ok()).unwrap_or(0);
+    let set_delay_ms: u64 = arg_value("--set-delay-ms").and_then(|ms| ms.parse().ok()).unwrap_or(0);
     let (cancel_tx, cancel_rx) = async_channel::unbounded::<()>();
     let result = futures::executor::block_on(
         Agent
@@ -587,13 +887,46 @@ fn main() -> Result<()> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: NewSessionRequest, responder, _cx| {
+                async move |req: NewSessionRequest, responder, cx| {
                     let meta = req.meta.as_ref().map(|meta| serde_json::Value::Object(meta.clone()).to_string());
                     match SESSION_META.lock() {
                         Ok(mut slot) => *slot = meta,
                         Err(_) => eprintln!("mock agent: cannot record the session meta"),
                     }
-                    responder.respond(NewSessionResponse::new("mock-session"))
+                    let has_config = CONFIG.lock().map(|config| config.is_some()).unwrap_or(false);
+                    let response = if has_config { NewSessionResponse::new("mock-session").config_options(current_options()) } else { NewSessionResponse::new("mock-session") };
+                    if start_delay_ms == 0 { return responder.respond(response); }
+                    cx.spawn(async move {
+                        pause(start_delay_ms).await;
+                        responder.respond(response)
+                    })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: SetSessionConfigOptionRequest, responder, cx| {
+                    let config_id = req.config_id.to_string();
+                    let value = req.value.as_value_id().map(|v| v.to_string()).unwrap_or_default();
+                    log_config(&format!("set {config_id} {value}"));
+                    let session_id = req.session_id.clone();
+                    let connection = cx.clone();
+                    cx.spawn(async move {
+                        if set_delay_ms > 0 { pause(set_delay_ms).await; }
+                        let refused = REFUSED_VALUE.lock().map(|refused| refused.as_deref() == Some(value.as_str())).unwrap_or(false);
+                        if refused {
+                            return responder.respond_with_error(agent_client_protocol::Error::new(INTERNAL_ERROR, format!("mock agent: switching to {value} refused on request")));
+                        }
+                        let result = match CONFIG.lock() {
+                            Ok(mut config) => match config.as_mut() {
+                                Some(config) => config.set(&config_id, &value),
+                                None => Err(agent_client_protocol::Error::new(INVALID_PARAMS, format!("Unknown config option: {config_id}"))),
+                            },
+                            Err(_) => Err(agent_client_protocol::Error::internal_error().data("mock agent: poisoned config")),
+                        };
+                        if let Err(err) = result { return responder.respond_with_error(err); }
+                        notify_config(&connection, &session_id, false)?;
+                        responder.respond(SetSessionConfigOptionResponse::new(current_options()))
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
