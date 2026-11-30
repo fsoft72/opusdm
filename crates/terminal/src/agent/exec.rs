@@ -137,6 +137,12 @@ impl InputTracker {
         }
     }
 
+    /// The line was cleared without a `commit` (Ctrl+C fed to the child by
+    /// `Bridge::interrupt`): nothing is left on it.
+    pub fn clear(&mut self) {
+        self.dirty = false;
+    }
+
     /// True when the input line may hold text typed by the owner.
     pub fn dirty(&self) -> bool {
         self.dirty
@@ -467,7 +473,11 @@ impl Bridge {
     /// shell never looked busy (see `RunWatch`).
     pub fn interrupt(&self, term: &vte4::Terminal) {
         match state(term) {
-            Some(state) => state.interrupted.set(true),
+            Some(state) => {
+                state.interrupted.set(true);
+                // `feed_child` emits no `commit`: tell the tracker the line is clean.
+                state.input.borrow_mut().clear();
+            }
             None => opusdm_ipc::err_log!(TAG, "agent: interrupt of a terminal with no agent state, Ctrl+C sent anyway"),
         }
         term.feed_child(b"\x03");
@@ -905,6 +915,17 @@ mod tests {
     fn the_abandoned_note_ends_the_output() {
         assert_eq!(_with_note("", "n"), "n");
         assert_eq!(_with_note("^C", "n"), "^C\nn");
+    }
+
+    #[test]
+    fn clear_makes_a_dirty_line_clean() {
+        let mut t = InputTracker::default();
+        t.on_commit("ls");
+        assert!(t.dirty());
+        t.clear();
+        assert!(!t.dirty());
+        t.on_commit("a");
+        assert!(t.dirty(), "typing after the clear is tracked again");
     }
 
     #[test]
