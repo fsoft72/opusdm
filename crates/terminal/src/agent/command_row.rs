@@ -32,6 +32,12 @@ const COPIED_LABEL: &str = "copied";
 /// Label of the show button.
 const SHOW_LABEL: &str = "show";
 
+/// Tooltip (and accessible description) of the copy button.
+const COPY_TOOLTIP: &str = "Copy the command";
+
+/// Tooltip (and accessible description) of the show button.
+const SHOW_TOOLTIP: &str = "Show the whole command";
+
 /// How long the copy button says "copied".
 const COPIED_FOR: Duration = Duration::from_secs(1);
 
@@ -104,9 +110,10 @@ impl CommandActions {
     }
 }
 
-/// A small flat button.
-fn _small_button(label: &str) -> gtk::Button {
+/// A small flat button with `tooltip`.
+fn _small_button(label: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
+    button.set_tooltip_text(Some(tooltip));
     button.add_css_class("flat");
     button.add_css_class("agent-command-button");
     button.set_valign(gtk::Align::Center);
@@ -117,7 +124,7 @@ fn _small_button(label: &str) -> gtk::Button {
 /// The "copy" button: puts the exact command in the clipboard and says
 /// "copied" for a second. Its pending timer is cancelled when it is destroyed.
 fn _copy_button(command: &Rc<RefCell<String>>) -> gtk::Button {
-    let button = _small_button(COPY_LABEL);
+    let button = _small_button(COPY_LABEL, COPY_TOOLTIP);
     let timer: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
     let command = Rc::clone(command);
     let pending = Rc::clone(&timer);
@@ -146,7 +153,7 @@ fn _copy_button(command: &Rc<RefCell<String>>) -> gtk::Button {
 /// The "show" button: opens a popover with the whole command. The popover is
 /// made on the first click and unparented when the button is destroyed.
 fn _show_button(command: &Rc<RefCell<String>>) -> gtk::Button {
-    let button = _small_button(SHOW_LABEL);
+    let button = _small_button(SHOW_LABEL, SHOW_TOOLTIP);
     let popover: Rc<RefCell<Option<gtk::Popover>>> = Rc::new(RefCell::new(None));
     let command = Rc::clone(command);
     let slot = Rc::clone(&popover);
