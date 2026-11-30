@@ -35,9 +35,9 @@
 //!   end of the server and window close.
 //! - The session owns the `PromptContext` of its agent session (plain data,
 //!   no handle, no callback): created with the session for the configured
-//!   server, reset by Restart (for the server configured then) and by a Stop
-//!   while the server starts (the client then drops the queued prompts, so
-//!   the rule is sent again). It goes away with the session.
+//!   server, replaced by Restart (for the server configured then), reset
+//!   (same server) by a Stop while the server starts (the client then drops
+//!   the queued prompts). It goes away with the session.
 //!
 //! # What the agent is told
 //!
@@ -454,7 +454,7 @@ impl Session {
                     // The client drops the prompts queued during the
                     // handshake: the next prompt must carry the context again.
                     opusdm_ipc::debug_log!(TAG, "agent: Stop while the server starts, the rule and the directory are sent again");
-                    self.prompt_context.borrow_mut().reset(self.shared.config().agent.server);
+                    self.prompt_context.borrow_mut().reset();
                 }
                 self._send(AgentCommand::Cancel);
             }
@@ -478,7 +478,7 @@ impl Session {
         self._forget_slots("the agent was restarted");
         self.sidebar.append_note("Restarting the agent");
         opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
-        self.prompt_context.borrow_mut().reset(config.server);
+        *self.prompt_context.borrow_mut() = PromptContext::new(config.server);
         handle.restart(&config, cwd);
     }
 

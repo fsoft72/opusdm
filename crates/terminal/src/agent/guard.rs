@@ -55,6 +55,9 @@ pub fn system_prompt_append(server: AgentServer) -> Option<&'static str> {
 /// sent in a prompt, and which directory the last context line named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptContext {
+    /// The server of this session (the one it was started with, not the
+    /// one chosen in Preferences since).
+    server: AgentServer,
     /// The rule goes in the next prompt (servers without a system prompt field).
     rule_pending: bool,
     /// The directory named by the last context line: `None` before the first
@@ -65,13 +68,13 @@ pub struct PromptContext {
 impl PromptContext {
     /// The context of a new session with `server`.
     pub fn new(server: AgentServer) -> Self {
-        PromptContext { rule_pending: system_prompt_append(server).is_none(), last_dir: None }
+        PromptContext { server, rule_pending: system_prompt_append(server).is_none(), last_dir: None }
     }
 
-    /// Starts over for a new session with `server` (Restart): the rule and
-    /// the directory are sent again with the next prompt.
-    pub fn reset(&mut self, server: AgentServer) {
-        *self = PromptContext::new(server);
+    /// Starts over for the same server: the rule and the directory are sent
+    /// again with the next prompt.
+    pub fn reset(&mut self) {
+        *self = PromptContext::new(self.server);
     }
 
     /// The text sent to the agent for the owner's `text`, typed while the
@@ -105,11 +108,17 @@ fn _noted_dir(dir: Option<&Path>) -> Option<PathBuf> {
         opusdm_ipc::err_log!(TAG, "agent: the active shell directory {} is not UTF-8, the agent is told it is unknown", dir.display());
         return None;
     };
-    if name.chars().any(|c| c.is_control() || is_unsafe_char(c)) {
-        opusdm_ipc::err_log!(TAG, "agent: the active shell directory {name:?} holds a control character, the agent is told it is unknown");
+    if name.chars().any(|c| c.is_control() || is_unsafe_char(c) || _is_line_separator(c)) {
+        opusdm_ipc::err_log!(TAG, "agent: the active shell directory {name:?} holds a control character or a line separator, the agent is told it is unknown");
         return None;
     }
     Some(dir.to_path_buf())
+}
+
+/// True for the Unicode line and paragraph separators (U+2028, U+2029),
+/// which some readers take as a line break.
+fn _is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 #[cfg(test)]
@@ -162,13 +171,26 @@ mod tests {
         let dir = Some(Path::new("/srv/work"));
         ctx.build("first", dir);
         assert_eq!(ctx.build("again", dir), "again");
-        ctx.reset(AgentServer::Custom);
+        ctx.reset();
         assert_eq!(ctx.build("after restart", dir), format!("{}{}after restart", rule_block(), dir_note("/srv/work")));
-        // A restart with another server follows that server.
-        ctx.reset(AgentServer::ClaudeCode);
+        // A restart with another server builds the context of that server.
+        let mut ctx = PromptContext::new(AgentServer::ClaudeCode);
         assert_eq!(ctx.build("claude now", dir), format!("{}claude now", dir_note("/srv/work")));
-        ctx.reset(AgentServer::Pi);
+        let mut ctx = PromptContext::new(AgentServer::Pi);
         assert!(ctx.build("pi now", dir).starts_with(&rule_block()));
+    }
+
+    #[test]
+    fn reset_keeps_the_sessions_server() {
+        let dir = Some(Path::new("/w"));
+        let mut pi = PromptContext::new(AgentServer::Pi);
+        pi.build("first", dir);
+        pi.reset();
+        assert!(pi.build("again", dir).starts_with(&rule_block()), "a pi session gets the rule again");
+        let mut claude = PromptContext::new(AgentServer::ClaudeCode);
+        claude.build("first", dir);
+        claude.reset();
+        assert_eq!(claude.build("again", dir), format!("{}again", dir_note("/w")), "a Claude session never gets the rule in a prompt");
     }
 
     #[test]
@@ -210,6 +232,9 @@ mod tests {
         assert_eq!(ctx.build("b", Some(Path::new("/tmp/tab\there"))), "b");
         assert_eq!(ctx.build("c", Some(Path::new("/tmp/esc\x1b[2J"))), "c");
         assert_eq!(ctx.build("d", Some(Path::new("/tmp/bidi\u{202e}txt"))), "d");
+        assert_eq!(ctx.build("d2", Some(Path::new("/tmp/line\u{2028}sep"))), "d2");
+        assert_eq!(ctx.build("d3", Some(Path::new("/tmp/para\u{2029}sep"))), "d3");
+        assert_eq!(ctx.build("d4", Some(Path::new("/tmp/nel\u{85}x"))), "d4");
         assert_eq!(ctx.build("e", Some(Path::new("/tmp/ok dir"))), format!("{}e", dir_note("/tmp/ok dir")));
         use std::os::unix::ffi::OsStrExt;
         let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff"));
