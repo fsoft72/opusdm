@@ -47,8 +47,18 @@ use vte4::prelude::*;
 /// CSS class of the sidebar root box (left border, see `TERMINAL_CSS`).
 pub const SIDEBAR_CLASS: &str = "agent-sidebar";
 
-/// Width the sidebar asks for, in pixels.
+/// Width the sidebar asks for in a window of twice that width or more, in
+/// pixels.
 const SIDEBAR_WIDTH: i32 = 380;
+
+/// Narrowest the sidebar gets: in a window narrower than twice
+/// `SIDEBAR_WIDTH` it takes half the window, but never less than this.
+const SIDEBAR_MIN_WIDTH: i32 = 200;
+
+/// Most rows the conversation keeps; past it the oldest rows that are not
+/// in use (a pending permission row, the waiting note, the text block being
+/// written) are removed, so a long session does not grow without end.
+pub const MAX_ROWS: usize = 500;
 
 /// Key of the sidebar in the GObject data of its window. Only
 /// `Rc<Sidebar>` is ever stored under it.
@@ -56,6 +66,12 @@ const SIDEBAR_KEY: &str = "opusdm-agent-sidebar";
 
 /// Reply of the stub owner until the sidebar talks to an agent.
 const NOT_CONNECTED_REPLY: &str = "Agent not connected yet (Task 8b)";
+
+/// Hint under the input while no turn runs.
+const HINT_IDLE: &str = "Enter sends, Shift+Enter new line";
+
+/// Hint under the input while a turn runs (Enter does not send then).
+const HINT_BUSY: &str = "The agent is answering: Stop interrupts it";
 
 /// Text of the "waiting for the prompt" note.
 const WAITING_TEXT: &str = "Waiting for the prompt of the terminal (finish or clear the line you are typing)";
@@ -117,17 +133,66 @@ impl SidebarState {
 /// One button of a permission row: `key` goes back in
 /// [`SidebarOutput::Permission`], `label` is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermissionChoice {
+pub struct PermissionButton {
     pub key: String,
     pub label: String,
+}
+
+/// The kind of a streamed text block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// The agent's answer.
+    Answer,
+    /// The agent's reasoning (shown dimmed).
+    Thought,
+}
+
+impl BlockKind {
+    /// CSS class of a block of this kind.
+    fn css_class(self) -> &'static str {
+        match self {
+            Self::Answer => "agent-text",
+            Self::Thought => "agent-thought",
+        }
+    }
+}
+
+/// Text chunks waiting to be written into the conversation. Chunks of a
+/// streamed answer arrive one by one; they are collected here and written
+/// once per main loop iteration, so a long answer costs one append per
+/// iteration instead of one redraw of the whole text per chunk.
+#[derive(Debug, Default)]
+struct Coalescer {
+    /// Pending text by block kind, in arrival order; neighbours of the same
+    /// kind are merged.
+    pending: Vec<(BlockKind, String)>,
+}
+
+impl Coalescer {
+    /// Add `chunk`. True when the coalescer was empty, so the caller must
+    /// schedule a flush.
+    fn push(&mut self, kind: BlockKind, chunk: &str) -> bool {
+        let was_empty = self.pending.is_empty();
+        match self.pending.last_mut() {
+            Some((last, text)) if *last == kind => text.push_str(chunk),
+            _ => self.pending.push((kind, chunk.to_string())),
+        }
+        was_empty
+    }
+
+    /// Take every pending segment, oldest first.
+    fn take(&mut self) -> Vec<(BlockKind, String)> {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 /// What a key press in the input does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputKey {
-    /// Send the message (Enter without Shift).
+    /// Send the message (Enter without Shift, no input method composing).
     Send,
-    /// Let the text view handle it (Shift+Enter inserts a newline).
+    /// Let the text view handle it (Shift+Enter inserts a newline, Enter
+    /// while composing confirms the composition).
     Default,
 }
 
@@ -147,8 +212,16 @@ struct ToolRow {
     status: String,
 }
 
+/// The streamed text block at the end of the conversation.
+struct TextBlock {
+    kind: BlockKind,
+    view: gtk::TextView,
+}
+
 /// The sidebar of one terminal window.
 pub struct Sidebar {
+    /// This sidebar, for the callbacks it schedules itself.
+    this: Weak<Sidebar>,
     shared: Rc<Shared>,
     /// The window owning this sidebar (weak: the window owns us).
     window: glib::WeakRef<gtk::ApplicationWindow>,
@@ -161,10 +234,17 @@ pub struct Sidebar {
     conversation: gtk::Box,
     scroller: gtk::ScrolledWindow,
     input: gtk::TextView,
+    /// True while an input method composes text in the input (preedit).
+    composing: Rc<Cell<bool>>,
+    /// True while a turn runs: Enter does not send then.
+    turn_running: Cell<bool>,
+    hint: gtk::Label,
     stop: gtk::Button,
     restart: gtk::Button,
-    /// The agent text block that `append_agent_text` extends, and its text.
-    agent_block: RefCell<Option<(gtk::Label, String)>>,
+    /// The text block that streamed chunks extend.
+    block: RefCell<Option<TextBlock>>,
+    /// Chunks not yet written into `block`.
+    pending: RefCell<Coalescer>,
     tool_calls: RefCell<HashMap<String, ToolRow>>,
     permissions: RefCell<HashMap<u64, gtk::Box>>,
     waiting: RefCell<Option<gtk::Label>>,
@@ -225,9 +305,11 @@ impl Sidebar {
         input_scroller.set_child(Some(&input));
 
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let hint = gtk::Label::new(Some("Enter sends, Shift+Enter new line"));
+        let hint = gtk::Label::new(Some(HINT_IDLE));
         hint.set_xalign(0.0);
         hint.set_hexpand(true);
+        // Ellipsized, so the hint does not set the narrowest sidebar width.
+        hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
         hint.add_css_class("dim-label");
         let stop = gtk::Button::with_label("Stop");
         stop.set_sensitive(false);
@@ -241,7 +323,8 @@ impl Sidebar {
         root.append(&footer);
 
         let (output_tx, output_rx) = async_channel::unbounded();
-        let sidebar = Rc::new(Sidebar {
+        let sidebar = Rc::new_cyclic(|this| Sidebar {
+            this: this.clone(),
             shared: shared.clone(),
             window: window.downgrade(),
             slot,
@@ -251,9 +334,13 @@ impl Sidebar {
             conversation,
             scroller,
             input,
+            composing: Rc::new(Cell::new(false)),
+            turn_running: Cell::new(false),
+            hint,
             stop,
             restart,
-            agent_block: RefCell::new(None),
+            block: RefCell::new(None),
+            pending: RefCell::new(Coalescer::default()),
             tool_calls: RefCell::new(HashMap::new()),
             permissions: RefCell::new(HashMap::new()),
             waiting: RefCell::new(None),
@@ -290,8 +377,13 @@ impl Sidebar {
         if self.is_open() { self.close() } else { self.open() }
     }
 
-    /// Show the sidebar and focus the input.
+    /// Show the sidebar and focus the input. The width is chosen from the
+    /// window width at each opening (see `_sidebar_width`).
     pub fn open(&self) {
+        match self.window.upgrade() {
+            Some(window) => self.root.set_width_request(_sidebar_width(window.width())),
+            None => opusdm_ipc::err_log!(TAG, "agent sidebar: opened while its window is gone, width unchanged"),
+        }
         self.slot.set_reveal_child(true);
         if self.input.grab_focus() { return; }
         // The revealer may map its child only on the next frame.
@@ -304,15 +396,36 @@ impl Sidebar {
         });
     }
 
-    /// Hide the sidebar and give the focus back to the target terminal.
+    /// Hide the sidebar and give the focus back to the target terminal (the
+    /// first terminal of the current tab when that one refuses it).
     pub fn close(&self) {
         match self.target_terminal() {
             Some(term) => {
-                term.grab_focus();
+                if !term.grab_focus() {
+                    opusdm_ipc::err_log!(TAG, "agent sidebar: the target terminal refused the focus, trying the current tab");
+                    self._focus_current_tab();
+                }
             }
             None => opusdm_ipc::err_log!(TAG, "agent sidebar: closed, but the window has no terminal to give the focus to"),
         }
         self.slot.set_reveal_child(false);
+    }
+
+    /// Give the focus to the first terminal of the current tab; log when
+    /// there is none or it refuses.
+    fn _focus_current_tab(&self) {
+        let Some(window) = self.window.upgrade() else {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: the window is gone, no terminal to focus");
+            return;
+        };
+        let term = window::notebook_of(window.upcast_ref())
+            .and_then(|nb| nb.nth_page(nb.current_page()))
+            .and_then(|page| layout::terminals_in(&page).into_iter().next());
+        match term {
+            Some(term) if term.grab_focus() => {}
+            Some(_) => opusdm_ipc::err_log!(TAG, "agent sidebar: the terminal of the current tab refused the focus too"),
+            None => opusdm_ipc::err_log!(TAG, "agent sidebar: the current tab has no terminal to focus"),
+        }
     }
 
     /// The terminal of this window the agent works on: the one used last
@@ -338,13 +451,17 @@ impl Sidebar {
     }
 
     /// Show `state` (and the server name) in the status line. Starting and
-    /// Ready hide the Restart button.
+    /// Ready hide the Restart button, Error and Disconnected show it.
     pub fn set_state(&self, state: SidebarState) {
         self.state.set(state);
         let text = format!("{}: {}", _server_name(&self.shared.config().agent), state.text());
         self.status.set_text(&text);
         self.status.set_tooltip_text(Some(&text));
-        if matches!(state, SidebarState::Starting | SidebarState::Ready) { self.restart.set_visible(false); }
+        match state {
+            SidebarState::Starting | SidebarState::Ready => self.restart.set_visible(false),
+            SidebarState::Error | SidebarState::Disconnected => self.restart.set_visible(true),
+            SidebarState::NotConnected => {}
+        }
     }
 
     /// The state shown in the status line.
@@ -352,9 +469,17 @@ impl Sidebar {
         self.state.get()
     }
 
-    /// Make the Stop button sensitive while a turn runs.
+    /// While a turn runs the Stop button is sensitive and Enter does not
+    /// send (the text stays in the input; the hint says why).
     pub fn set_turn_running(&self, running: bool) {
+        self.turn_running.set(running);
         self.stop.set_sensitive(running);
+        self.hint.set_text(if running { HINT_BUSY } else { HINT_IDLE });
+    }
+
+    /// True while a turn runs (see `set_turn_running`).
+    pub fn turn_running(&self) -> bool {
+        self.turn_running.get()
     }
 
     /// Add a message of the user to the conversation.
@@ -364,21 +489,57 @@ impl Sidebar {
     }
 
     /// Add `chunk` to the agent text block at the end of the conversation,
-    /// or start a new block when the last row is something else.
+    /// or start a new block when the last row is something else. Written
+    /// on the next main loop iteration, together with the other chunks
+    /// that arrived meanwhile.
     pub fn append_agent_text(&self, chunk: &str) {
-        if let Some((label, text)) = self.agent_block.borrow_mut().as_mut() {
-            text.push_str(chunk);
-            label.set_text(text);
-            return;
-        }
-        let label = _message_label(chunk, "agent-text");
-        self._push_row(&label);
-        *self.agent_block.borrow_mut() = Some((label, chunk.to_string()));
+        self._queue_text(BlockKind::Answer, chunk);
     }
 
-    /// End the current agent text block: the next chunk starts a new one.
+    /// Add `chunk` of the agent's reasoning, like `append_agent_text`, in a
+    /// dimmed block of its own.
+    pub fn append_thought_text(&self, chunk: &str) {
+        self._queue_text(BlockKind::Thought, chunk);
+    }
+
+    /// End the current text block: the next chunk starts a new one.
     pub fn end_agent_block(&self) {
-        self.agent_block.borrow_mut().take();
+        self._flush_text();
+        self.block.borrow_mut().take();
+    }
+
+    /// Add a short note to the conversation (an automatic answer, a
+    /// command that waits, ...).
+    pub fn append_note(&self, text: &str) {
+        let label = _message_label(text, "agent-note");
+        self._push_row(&label);
+    }
+
+    /// Queue `chunk` and schedule a flush when none is pending.
+    fn _queue_text(&self, kind: BlockKind, chunk: &str) {
+        if chunk.is_empty() { return; }
+        if !self.pending.borrow_mut().push(kind, chunk) { return; }
+        let this = self.this.clone();
+        glib::idle_add_local_once(move || match this.upgrade() {
+            Some(sidebar) => sidebar._flush_text(),
+            None => opusdm_ipc::err_log!(TAG, "agent sidebar: gone before its streamed text was written, text dropped"),
+        });
+    }
+
+    /// Write the pending chunks into the text blocks, in order.
+    fn _flush_text(&self) {
+        let segments = self.pending.borrow_mut().take();
+        for (kind, text) in segments {
+            let current = self.block.borrow().as_ref().filter(|b| b.kind == kind).map(|b| b.view.buffer());
+            match current {
+                Some(buffer) => buffer.insert(&mut buffer.end_iter(), &text),
+                None => {
+                    let view = _text_block(&text, kind);
+                    self._push_row(&view);
+                    *self.block.borrow_mut() = Some(TextBlock { kind, view });
+                }
+            }
+        }
     }
 
     /// Add tool call `id` or update it; an empty `title` or `status` keeps
@@ -423,7 +584,7 @@ impl Sidebar {
     /// Add a permission row for request `id` with one button per choice.
     /// A pressed button disables the row and sends
     /// [`SidebarOutput::Permission`]; the owner removes the row.
-    pub fn add_permission(&self, id: u64, title: &str, choices: &[PermissionChoice]) {
+    pub fn add_permission(&self, id: u64, title: &str, choices: &[PermissionButton]) {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
         row.add_css_class("agent-permission");
         row.append(&_message_label(title, "agent-permission-title"));
@@ -457,6 +618,15 @@ impl Sidebar {
         self.conversation.remove(&row);
     }
 
+    /// Remove every permission row (the requests ended with the turn or
+    /// the session).
+    pub fn clear_permissions(&self) {
+        let rows: Vec<gtk::Box> = self.permissions.borrow_mut().drain().map(|(_, row)| row).collect();
+        for row in rows {
+            self.conversation.remove(&row);
+        }
+    }
+
     /// Show or remove the "waiting for the prompt" note.
     pub fn set_waiting(&self, waiting: bool) {
         let current = self.waiting.borrow_mut().take();
@@ -474,15 +644,58 @@ impl Sidebar {
         *self.waiting.borrow_mut() = Some(label);
     }
 
-    /// Append `widget` to the conversation; it ends the agent text block.
+    /// Append `widget` to the conversation after the pending text; it ends
+    /// the text block. Then trim the conversation to `MAX_ROWS`.
     fn _push_row(&self, widget: &impl IsA<gtk::Widget>) {
         self.end_agent_block();
         self.conversation.append(widget);
+        self._trim_rows();
     }
 
-    /// Send the text of the input, if it holds a message: show it, clear the
-    /// input and hand it to the owner.
+    /// Remove the oldest rows beyond `MAX_ROWS`, keeping the rows still in
+    /// use (pending permission rows, the waiting note, the text block).
+    fn _trim_rows(&self) {
+        let mut rows = Vec::new();
+        let mut child = self.conversation.first_child();
+        while let Some(w) = child {
+            child = w.next_sibling();
+            rows.push(w);
+        }
+        if rows.len() <= MAX_ROWS { return; }
+        let protected: Vec<bool> = rows.iter().map(|w| self._row_in_use(w)).collect();
+        for index in _rows_to_drop(&protected, MAX_ROWS) {
+            let row = &rows[index];
+            self.tool_calls.borrow_mut().retain(|_, tool| tool.expander.upcast_ref::<gtk::Widget>() != row);
+            self.conversation.remove(row);
+        }
+    }
+
+    /// True when `row` must not be trimmed.
+    fn _row_in_use(&self, row: &gtk::Widget) -> bool {
+        let permission = self.permissions.borrow().values().any(|p| p.upcast_ref::<gtk::Widget>() == row);
+        let waiting = self.waiting.borrow().as_ref().is_some_and(|w| w.upcast_ref::<gtk::Widget>() == row);
+        let block = self.block.borrow().as_ref().is_some_and(|b| b.view.upcast_ref::<gtk::Widget>() == row);
+        permission || waiting || block
+    }
+
+    /// Number of rows in the conversation (for checks and tests by hand).
+    pub fn row_count(&self) -> usize {
+        let mut count = 0;
+        let mut child = self.conversation.first_child();
+        while let Some(w) = child {
+            count += 1;
+            child = w.next_sibling();
+        }
+        count
+    }
+
+    /// Send the text of the input, if it holds a message and no turn runs:
+    /// show it, clear the input and hand it to the owner.
     fn _send_input(&self) {
+        if self.turn_running.get() {
+            opusdm_ipc::debug_log!(TAG, "agent sidebar: Enter while a turn runs, the input is kept");
+            return;
+        }
         let buffer = self.input.buffer();
         let (start, end) = buffer.bounds();
         let Some(message) = _sanitize_message(&buffer.text(&start, &end, false)) else { return };
@@ -522,10 +735,13 @@ impl Sidebar {
         });
     }
 
-    /// Enter sends, Shift+Enter inserts a newline, the terminal clipboard
-    /// hotkeys work on the input. Capture phase, so the text view does not
-    /// insert the newline of a plain Enter first.
+    /// Enter sends, Shift+Enter inserts a newline, Enter while an input
+    /// method composes is left to it, the terminal clipboard hotkeys work on
+    /// the input. Capture phase, so the text view does not insert the
+    /// newline of a plain Enter first.
     fn _connect_input(self: &Rc<Self>) {
+        let composing = self.composing.clone();
+        self.input.connect_preedit_changed(move |_, preedit| composing.set(!preedit.is_empty()));
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak: Weak<Sidebar> = Rc::downgrade(self);
@@ -534,7 +750,7 @@ impl Sidebar {
                 opusdm_ipc::err_log!(TAG, "agent sidebar: key in the input of a sidebar that is gone");
                 return glib::Propagation::Proceed;
             };
-            if _input_key(key, mods) == InputKey::Send {
+            if _input_key(key, mods, sidebar.composing.get()) == InputKey::Send {
                 sidebar._send_input();
                 return glib::Propagation::Stop;
             }
@@ -675,6 +891,34 @@ fn _message_label(text: &str, class: &str) -> gtk::Label {
     label
 }
 
+/// A read-only, wrapping text view for a streamed text block.
+fn _text_block(text: &str, kind: BlockKind) -> gtk::TextView {
+    let view = gtk::TextView::new();
+    view.set_editable(false);
+    view.set_cursor_visible(false);
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.add_css_class(kind.css_class());
+    view.buffer().set_text(text);
+    view
+}
+
+/// Width of the sidebar in a window `window_width` pixels wide: half the
+/// window, between `SIDEBAR_MIN_WIDTH` and `SIDEBAR_WIDTH`, so opening it
+/// never makes a narrow window grow. `SIDEBAR_WIDTH` when the width is not
+/// known yet (0).
+fn _sidebar_width(window_width: i32) -> i32 {
+    if window_width <= 0 { return SIDEBAR_WIDTH; }
+    (window_width / 2).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH)
+}
+
+/// Indexes of the rows to remove so that at most `cap` rows stay: the
+/// oldest ones whose `protected` flag is false. Fewer when too many rows
+/// are protected.
+fn _rows_to_drop(protected: &[bool], cap: usize) -> Vec<usize> {
+    let excess = protected.len().saturating_sub(cap);
+    protected.iter().enumerate().filter(|(_, &p)| !p).map(|(i, _)| i).take(excess).collect()
+}
+
 /// Label of a tool call row.
 fn _tool_label(title: &str, status: &str) -> String {
     let title = if title.is_empty() { "Tool call" } else { title };
@@ -695,8 +939,10 @@ fn _server_name(config: &AgentConfig) -> String {
 }
 
 /// What a key press in the input does: Enter (main or keypad) without
-/// Shift sends, everything else is left to the text view.
-fn _input_key(key: gdk::Key, mods: gdk::ModifierType) -> InputKey {
+/// Shift sends, unless an input method is `composing` (its Enter confirms
+/// the composition); everything else is left to the text view.
+fn _input_key(key: gdk::Key, mods: gdk::ModifierType, composing: bool) -> InputKey {
+    if composing { return InputKey::Default; }
     let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter);
     if enter && !mods.contains(gdk::ModifierType::SHIFT_MASK) { return InputKey::Send; }
     InputKey::Default
@@ -740,11 +986,56 @@ mod tests {
     #[test]
     fn enter_sends_and_shift_enter_does_not() {
         let none = gdk::ModifierType::empty();
-        assert_eq!(_input_key(gdk::Key::Return, none), InputKey::Send);
-        assert_eq!(_input_key(gdk::Key::KP_Enter, none), InputKey::Send);
-        assert_eq!(_input_key(gdk::Key::Return, gdk::ModifierType::SHIFT_MASK), InputKey::Default);
-        assert_eq!(_input_key(gdk::Key::KP_Enter, gdk::ModifierType::SHIFT_MASK), InputKey::Default);
-        assert_eq!(_input_key(gdk::Key::a, none), InputKey::Default);
+        assert_eq!(_input_key(gdk::Key::Return, none, false), InputKey::Send);
+        assert_eq!(_input_key(gdk::Key::KP_Enter, none, false), InputKey::Send);
+        assert_eq!(_input_key(gdk::Key::Return, gdk::ModifierType::SHIFT_MASK, false), InputKey::Default);
+        assert_eq!(_input_key(gdk::Key::KP_Enter, gdk::ModifierType::SHIFT_MASK, false), InputKey::Default);
+        assert_eq!(_input_key(gdk::Key::a, none, false), InputKey::Default);
+    }
+
+    #[test]
+    fn enter_while_an_input_method_composes_does_not_send() {
+        let none = gdk::ModifierType::empty();
+        assert_eq!(_input_key(gdk::Key::Return, none, true), InputKey::Default);
+        assert_eq!(_input_key(gdk::Key::KP_Enter, none, true), InputKey::Default);
+    }
+
+    #[test]
+    fn chunks_of_one_kind_are_merged_and_a_flush_is_asked_once() {
+        let mut c = Coalescer::default();
+        assert!(c.push(BlockKind::Answer, "Hel"));
+        assert!(!c.push(BlockKind::Answer, "lo"));
+        assert!(!c.push(BlockKind::Thought, "hmm"));
+        assert!(!c.push(BlockKind::Answer, "!"));
+        assert_eq!(c.take(), vec![(BlockKind::Answer, "Hello".to_string()), (BlockKind::Thought, "hmm".to_string()), (BlockKind::Answer, "!".to_string())]);
+        assert!(c.take().is_empty());
+        assert!(c.push(BlockKind::Answer, "again"), "an emptied coalescer asks for a new flush");
+    }
+
+    #[test]
+    fn many_chunks_become_one_segment() {
+        let mut c = Coalescer::default();
+        let flushes = (0..1000).filter(|i| c.push(BlockKind::Answer, &format!("w{i} "))).count();
+        assert_eq!(flushes, 1);
+        assert_eq!(c.take().len(), 1);
+    }
+
+    #[test]
+    fn the_oldest_unprotected_rows_are_dropped_over_the_cap() {
+        assert_eq!(_rows_to_drop(&[false; 3], 5), Vec::<usize>::new());
+        assert_eq!(_rows_to_drop(&[false; 7], 5), vec![0, 1]);
+        assert_eq!(_rows_to_drop(&[true, false, true, false, false, false, false], 5), vec![1, 3]);
+        assert_eq!(_rows_to_drop(&[true, true, true], 1), Vec::<usize>::new());
+        assert_eq!(_rows_to_drop(&vec![false; MAX_ROWS + 1], MAX_ROWS), vec![0]);
+    }
+
+    #[test]
+    fn the_sidebar_takes_half_a_narrow_window() {
+        assert_eq!(_sidebar_width(0), SIDEBAR_WIDTH);
+        assert_eq!(_sidebar_width(1200), SIDEBAR_WIDTH);
+        assert_eq!(_sidebar_width(760), SIDEBAR_WIDTH);
+        assert_eq!(_sidebar_width(600), 300);
+        assert_eq!(_sidebar_width(300), SIDEBAR_MIN_WIDTH);
     }
 
     #[test]
