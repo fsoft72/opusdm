@@ -907,15 +907,14 @@ fn _rows_to_drop(protected: &[bool], cap: usize) -> Vec<usize> {
     protected.iter().enumerate().filter(|(_, &p)| !p).map(|(i, _)| i).take(excess).collect()
 }
 
-/// `text` made safe for GTK: NUL (which GTK cannot take: a debug build
-/// panics, a release build cuts the text) and every other C0 control but
-/// tab and newline, DEL and the C1 controls become U+FFFD. Every text the
-/// agent sends goes through it before reaching a widget.
+/// `text` made safe for GTK: every character of
+/// [`crate::agent::text::is_unsafe_char`] becomes U+FFFD: NUL (which GTK
+/// cannot take: a debug build panics, a release build cuts the text) and
+/// every other C0 control but tab and newline, DEL, the C1 controls and the
+/// bidirectional overrides (they would reorder what the owner reads). Every
+/// text the agent sends goes through it before reaching a widget.
 pub fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
-    let unsafe_char = |c: char| {
-        let code = c as u32;
-        (code < 0x20 && c != '\t' && c != '\n') || code == 0x7f || (0x80..=0x9f).contains(&code)
-    };
+    let unsafe_char = crate::agent::text::is_unsafe_char;
     if !text.chars().any(unsafe_char) { return std::borrow::Cow::Borrowed(text); }
     std::borrow::Cow::Owned(text.chars().map(|c| if unsafe_char(c) { char::REPLACEMENT_CHARACTER } else { c }).collect())
 }
@@ -1002,6 +1001,12 @@ mod tests {
         assert_eq!(display_text("\x1b[31mred\r"), "\u{fffd}[31mred\u{fffd}");
         assert_eq!(display_text("x\x7fy\u{85}z\u{9f}"), "x\u{fffd}y\u{fffd}z\u{fffd}");
         assert_eq!(display_text("\u{a0}"), "\u{a0}");
+    }
+
+    #[test]
+    fn bidi_overrides_are_replaced_on_screen() {
+        assert_eq!(display_text("$ echo \u{202e}cba\u{202c} \u{2066}x\u{2069}"), "$ echo \u{fffd}cba\u{fffd} \u{fffd}x\u{fffd}");
+        assert_eq!(display_text("tab\tkept"), "tab\tkept");
     }
 
     #[test]

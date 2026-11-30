@@ -9,4 +9,5 @@ pub mod screen;
 pub mod session;
 pub mod sidebar;
 pub mod slots;
+pub mod text;
 pub mod wrap;

@@ -34,6 +34,7 @@
 use crate::agent::done::{socket_path, DoneListener};
 use crate::agent::screen::{extract_output, Captured, StartMark, OUTPUT_LINE_CAP};
 use crate::agent::wrap::{helper_marker, wrap_command, ShellKind};
+use crate::agent::text;
 use futures::channel::oneshot;
 use gtk4 as gtk;
 use gtk::glib;
@@ -72,8 +73,11 @@ pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
 /// Polls in a row with the prompt free again, after the command was seen
 /// running, before a run with no exit code counts as abandoned (see
-/// `RunWatch`). Three polls: 600 ms, well after the helper's message
-/// of a command that ended normally.
+/// `RunWatch`). Three polls of `POLL` (200 ms): the third free poll comes
+/// 400 ms after the first one, so the shortest wait is about 400 ms from
+/// the first poll that saw the prompt free (up to 600 ms from the moment it
+/// became free), well after the helper's message of a command that ended
+/// normally.
 const ABANDON_POLLS: u32 = 3;
 
 /// Exit code given to an abandoned run: what `$?` is after Ctrl+C in bash.
@@ -499,7 +503,7 @@ impl Bridge {
     pub async fn run(&self, term: &vte4::Terminal, command: &str, report: &dyn Fn(RunPhase)) -> Result<RunResult, String> {
         let result = self._run(term, command, report).await;
         if let Err(e) = &result {
-            opusdm_ipc::err_log!(TAG, "agent: command {command:?} not run to the end: {e}");
+            opusdm_ipc::err_log!(TAG, "agent: command ({}) not run to the end: {e}", text::log_excerpt(command));
         }
         result
     }
@@ -542,7 +546,7 @@ impl Bridge {
         };
         let mut result = _read_result(term, &mark, &marker, typed.lines().count(), exit_code, seen);
         if let Some(note) = note {
-            opusdm_ipc::err_log!(TAG, "agent: command {command:?} ended with no exit code ({end:?}), {ABANDONED_EXIT_CODE} assumed");
+            opusdm_ipc::err_log!(TAG, "agent: command ({}) ended with no exit code ({end:?}), {ABANDONED_EXIT_CODE} assumed", text::log_excerpt(command));
             result.output = _with_note(&result.output, note);
         }
         Ok(result)
@@ -568,25 +572,24 @@ fn _spawn_dispatch(rx: async_channel::Receiver<(u64, i32)>, waiters: Rc<Waiters>
 
 /// Refuse a command that cannot be typed safely into the owner's shell:
 /// empty or only blanks (`{ \n}` is a syntax error), longer than
-/// `MAX_COMMAND_BYTES`, or holding a NUL, a C0 control other than tab and
-/// newline (`\r` would end the line early, Ctrl+C would discard it, ESC
-/// starts terminal sequences such as the bracketed-paste end), DEL or a C1
-/// control (U+0080 to U+009F). Used by `Bridge::run` itself and early by
-/// the agent session, so the agent gets the error at once.
+/// `MAX_COMMAND_BYTES`, or holding a character of
+/// [`text::is_unsafe_char`]: a NUL, a C0 control other than tab and newline
+/// (`\r` would end the line early, Ctrl+C would discard it, ESC starts
+/// terminal sequences such as the bracketed-paste end), DEL, a C1 control
+/// (U+0080 to U+009F) or a bidirectional override (the "$ cmd" row would
+/// look different from what is typed). Used by `Bridge::run` itself and
+/// early by the agent session, so the agent gets the error at once.
 pub fn check_command(command: &str) -> Result<(), String> {
     if command.trim().is_empty() { return Err("empty command".into()); }
     if command.len() > MAX_COMMAND_BYTES {
         return Err(format!("the command is {} bytes long, more than the {MAX_COMMAND_BYTES} allowed", command.len()));
     }
-    let bad = command.char_indices().find(|&(_, c)| _forbidden_in_command(c));
+    let bad = command.char_indices().find(|&(_, c)| text::is_unsafe_char(c));
     let Some((at, c)) = bad else { return Ok(()) };
+    if text::is_bidi_control(c) {
+        return Err(format!("the command holds the bidirectional override U+{:04X} at byte {at}; it could make the shown command differ from the typed one", c as u32));
+    }
     Err(format!("the command holds the control character U+{:04X} at byte {at}; control characters other than tab and newline are refused", c as u32))
-}
-
-/// True for the characters `check_command` refuses.
-fn _forbidden_in_command(c: char) -> bool {
-    let code = c as u32;
-    (code < 0x20 && c != '\t' && c != '\n') || code == 0x7f || (0x80..=0x9f).contains(&code)
 }
 
 /// `Err` when `term` can no longer run the command: closed or its shell gone.
@@ -1028,6 +1031,15 @@ mod tests {
             let err = check_command(bad).unwrap_err();
             assert!(err.contains("control character"), "{bad:?}: {err}");
         }
+    }
+
+    #[test]
+    fn bidi_overrides_are_refused() {
+        for bad in ["echo safe \u{202e}fr- mr", "ls \u{202a}x", "ls \u{202d}x", "ls \u{2066}x\u{2069}", "ls \u{2068}x"] {
+            let err = check_command(bad).unwrap_err();
+            assert!(err.contains("bidirectional"), "{bad:?}: {err}");
+        }
+        assert_eq!(check_command("echo \u{200f}"), Ok(()), "a plain direction mark is not an override");
     }
 
     #[test]
