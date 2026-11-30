@@ -147,13 +147,20 @@ impl Rig {
 }
 
 impl Drop for Rig {
-    /// Stops the server and makes sure it does not survive the test.
+    /// Stops the server and makes sure it does not survive the test. While
+    /// the test is already panicking a survivor is only reported: a second
+    /// panic in Drop would abort the whole test binary.
     fn drop(&mut self) {
         let pid = self.handle.server_pid();
         let _ = self.handle.commands.try_send(AgentCommand::Shutdown);
-        if let Some(pid) = pid {
-            assert!(eventually(KILL_TIMEOUT, || is_gone(pid) && group_members(pid).is_empty()), "the mock server {pid} survived the test");
+        let Some(pid) = pid else { return };
+        let gone = eventually(KILL_TIMEOUT, || is_gone(pid) && group_members(pid).is_empty());
+        if gone { return; }
+        if std::thread::panicking() {
+            eprintln!("the mock server {pid} survived a failing test");
+            return;
         }
+        panic!("the mock server {pid} survived the test");
     }
 }
 

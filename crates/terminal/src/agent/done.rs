@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -49,6 +49,9 @@ pub struct DoneListener {
     rx: async_channel::Receiver<(u64, i32)>,
     /// Asks the accept thread to end.
     stop: Arc<AtomicBool>,
+    /// Connections accepted so far (lets the tests know a client was taken).
+    #[cfg_attr(not(test), allow(dead_code))]
+    accepted: Arc<AtomicUsize>,
     /// The accept thread, joined on drop.
     thread: Option<JoinHandle<()>>,
 }
@@ -70,17 +73,19 @@ impl DoneListener {
         }
         let (tx, rx) = async_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
         let thread = {
             let stop = stop.clone();
+            let accepted = accepted.clone();
             std::thread::Builder::new()
                 .name("opusdm-agent-done".into())
-                .spawn(move || _accept_loop(listener, tx, stop))
+                .spawn(move || _accept_loop(listener, tx, stop, accepted))
                 .map_err(|e| {
                     let _ = std::fs::remove_file(path);
                     format!("cannot start the done listener thread: {e}")
                 })?
         };
-        Ok(Self { path: path.to_path_buf(), inode, rx, stop, thread: Some(thread) })
+        Ok(Self { path: path.to_path_buf(), inode, rx, stop, accepted, thread: Some(thread) })
     }
 
     /// A receiver of the `(id, code)` pairs sent by the helper.
@@ -131,8 +136,9 @@ fn _wait_readable(listener: &UnixListener) {
     unsafe { libc::poll(&mut fds, 1, POLL_MS) };
 }
 
-/// Accept connections until asked to stop or the channel is closed.
-fn _accept_loop(listener: UnixListener, tx: async_channel::Sender<(u64, i32)>, stop: Arc<AtomicBool>) {
+/// Accept connections until asked to stop or the channel is closed;
+/// `accepted` counts the connections taken.
+fn _accept_loop(listener: UnixListener, tx: async_channel::Sender<(u64, i32)>, stop: Arc<AtomicBool>, accepted: Arc<AtomicUsize>) {
     loop {
         if stop.load(Ordering::SeqCst) { return; }
         let stream = match listener.accept() {
@@ -147,6 +153,7 @@ fn _accept_loop(listener: UnixListener, tx: async_channel::Sender<(u64, i32)>, s
                 continue;
             }
         };
+        accepted.fetch_add(1, Ordering::SeqCst);
         let Some(pair) = _read_line(stream) else { continue };
         if tx.send_blocking(pair).is_err() {
             opusdm_ipc::err_log!(TAG, "done listener: the receiver is gone, ending");
@@ -346,6 +353,12 @@ mod tests {
         let listener = DoneListener::bind(&path).unwrap();
         let mut slow = UnixStream::connect(&path).unwrap();
         slow.write_all(b"1").unwrap();
+        // Drop only once the thread took the slow client, or the test proves nothing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while listener.accepted.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the slow client was never accepted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let start = Instant::now();
         drop(listener);
         assert!(start.elapsed() < Duration::from_secs(4));
