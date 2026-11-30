@@ -1007,7 +1007,7 @@ split panes in the style of Terminator.
     code.
   - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
     bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
-    You can select their text with the mouse and copy it with the right-click menu. A long code
+    You can select their text with the mouse and copy it with Ctrl+C or the right-click menu. A long code
     line or a wide table scrolls sideways inside its answer instead of widening the sidebar.
     A very long answer (over 256 KiB) is no longer redrawn while it streams: the text shown so
     far stays, and the whole answer appears when it ends.

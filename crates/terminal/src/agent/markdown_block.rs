@@ -197,11 +197,6 @@ impl MarkdownBlock {
         view.set_cursor_visible(false);
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_accepts_tab(false);
-        // A click must not move the focus here: the conversation viewport
-        // scrolls to a newly focused child, and a block taller than the
-        // view made the conversation jump. Selecting with the mouse and
-        // the context menu (Copy) work without the focus.
-        view.set_focus_on_click(false);
         view.add_css_class(MARKDOWN_CLASS);
         create_markdown_tags(&view.buffer(), _current_dark());
         let root = gtk::ScrolledWindow::new();

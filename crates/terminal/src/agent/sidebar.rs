@@ -353,6 +353,14 @@ impl Sidebar {
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_vexpand(true);
         scroller.set_child(Some(&conversation));
+        // The scroller wraps the box in a viewport that scrolls to a newly
+        // focused child: a click into an answer taller than the view (it
+        // takes the focus, so Ctrl+C copies its selection) made the
+        // conversation jump.
+        match scroller.child().and_downcast::<gtk::Viewport>() {
+            Some(viewport) => viewport.set_scroll_to_focus(false),
+            None => opusdm_ipc::err_log!(TAG, "agent sidebar: the conversation has no viewport, a click into a long answer may scroll it"),
+        }
 
         let input = gtk::TextView::new();
         input.set_wrap_mode(gtk::WrapMode::WordChar);
