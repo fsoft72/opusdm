@@ -1,0 +1,423 @@
+//! Tests of the ACP client against the mock server
+//! (`crates/terminal/examples/mock_acp_agent.rs`).
+
+use super::*;
+use crate::agent::config::AgentServer;
+use std::path::Path;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+/// Longest wait for one event; a bug fails the test instead of hanging it.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a test watches for events that must not come.
+const QUIET_WINDOW: Duration = Duration::from_millis(1500);
+/// How long a killed server may take to disappear.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Builds the mock binary once when it is missing or older than its source
+/// (`cargo test -p opusdm-terminal` builds examples itself, a filtered
+/// `--bin` run does not).
+static BUILD: Once = Once::new();
+
+/// Target profile directory of the running test binary (`target/debug`).
+fn _profile_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("test binary path");
+    exe.parent().and_then(Path::parent).expect("target profile dir").to_path_buf()
+}
+
+/// True when `binary` exists and is newer than `source`.
+fn _is_fresh(binary: &Path, source: &Path) -> bool {
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    matches!((modified(binary), modified(source)), (Some(bin), Some(src)) if bin >= src)
+}
+
+/// Path of the mock agent binary, built on demand.
+fn mock_path() -> PathBuf {
+    let binary = _profile_dir().join("examples").join("mock_acp_agent");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mock_acp_agent.rs");
+    BUILD.call_once(|| {
+        if _is_fresh(&binary, &source) { return; }
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.args(["build", "--example", "mock_acp_agent", "-p", "opusdm-terminal"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+        let profile = _profile_dir().file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+        if profile != "debug" { build.args(["--profile", &profile]); }
+        let status = build.status().expect("cannot run cargo to build the mock agent");
+        assert!(status.success(), "building the mock agent failed");
+    });
+    assert!(binary.exists(), "mock agent missing at {}", binary.display());
+    binary
+}
+
+/// A `Custom` config running the mock with `args`.
+fn mock_config(args: &[&str]) -> AgentConfig {
+    AgentConfig { server: AgentServer::Custom, command: mock_path().to_string_lossy().to_string(), arguments: args.iter().map(|arg| arg.to_string()).collect() }
+}
+
+/// Waits up to `timeout` for the next event.
+fn try_next(handle: &AgentHandle, timeout: Duration) -> Option<AgentEvent> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match handle.events.try_recv() {
+            Ok(event) => return Some(event),
+            Err(async_channel::TryRecvError::Closed) => return None,
+            Err(async_channel::TryRecvError::Empty) => {}
+        }
+        if Instant::now() >= deadline { return None; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Reads events until `pick` returns a value; panics after the timeout.
+fn wait_for<T>(handle: &AgentHandle, what: &str, mut pick: impl FnMut(AgentEvent) -> Option<T>) -> T {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = try_next(handle, left).unwrap_or_else(|| panic!("timed out waiting for {what}"));
+        if let Some(found) = pick(event) { return found; }
+    }
+}
+
+/// Waits for `Status(Ready)`, failing on an error first.
+fn wait_ready(handle: &AgentHandle) {
+    wait_for(handle, "Ready", |event| match event {
+        AgentEvent::Status(AgentStatus::Ready) => Some(()),
+        AgentEvent::Error(message) => panic!("error before Ready: {message}"),
+        _ => None,
+    });
+}
+
+/// Waits for the next text chunk.
+fn wait_text(handle: &AgentHandle) -> String {
+    wait_for(handle, "a text chunk", |event| match event { AgentEvent::Text(text) => Some(text), _ => None })
+}
+
+/// Waits for the end of the turn and returns its stop reason.
+fn wait_turn_end(handle: &AgentHandle) -> String {
+    wait_for(handle, "the end of the turn", |event| match event { AgentEvent::TurnEnded(reason) => Some(reason), _ => None })
+}
+
+/// Sends a command, failing the test if the thread is gone.
+fn send(handle: &AgentHandle, command: AgentCommand) {
+    handle.commands.try_send(command).expect("the client thread is gone");
+}
+
+/// True when no process has `pid` any more (not even a zombie).
+fn is_gone(pid: u32) -> bool {
+    !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Pids of the live (not zombie) processes of process group `pgid`.
+fn group_members(pgid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries
+        .filter_map(|entry| {
+            let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // Fields after the command name: state ppid pgrp ...
+            let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            (fields.first() != Some(&"Z") && fields.get(2)?.parse::<u32>().ok()? == pgid).then_some(pid)
+        })
+        .collect()
+}
+
+/// Polls `check` until it holds or `timeout` passes.
+fn eventually(timeout: Duration, check: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check() { return true; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check()
+}
+
+/// A started session that is shut down and checked dead at the end.
+struct Rig {
+    handle: AgentHandle,
+    cwd: tempfile::TempDir,
+}
+
+impl Rig {
+    /// Starts the mock with `args` in a fresh temporary cwd and waits for Ready.
+    fn ready(args: &[&str]) -> Self {
+        let cwd = tempfile::tempdir().unwrap();
+        let handle = start(&mock_config(args), cwd.path().to_path_buf());
+        wait_ready(&handle);
+        Rig { handle, cwd }
+    }
+}
+
+impl Drop for Rig {
+    /// Stops the server and makes sure it does not survive the test.
+    fn drop(&mut self) {
+        let pid = self.handle.server_pid();
+        let _ = self.handle.commands.try_send(AgentCommand::Shutdown);
+        if let Some(pid) = pid {
+            assert!(eventually(KILL_TIMEOUT, || is_gone(pid) && group_members(pid).is_empty()), "the mock server {pid} survived the test");
+        }
+    }
+}
+
+#[test]
+fn a_prompt_gets_a_streamed_answer() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("hello there".into()));
+    assert_eq!(wait_text(&rig.handle), "echo: hello there");
+    assert_eq!(wait_turn_end(&rig.handle), "EndTurn");
+}
+
+#[test]
+fn a_second_prompt_works_after_the_first() {
+    let rig = Rig::ready(&[]);
+    for word in ["one", "two"] {
+        send(&rig.handle, AgentCommand::Prompt(word.into()));
+        assert_eq!(wait_text(&rig.handle), format!("echo: {word}"));
+        assert_eq!(wait_turn_end(&rig.handle), "EndTurn");
+    }
+}
+
+#[test]
+fn a_terminal_request_reaches_the_event_channel_and_the_reply_is_returned() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("terminal echo it's here".into()));
+    let reply = wait_for(&rig.handle, "terminal create", |event| match event {
+        AgentEvent::Terminal(TerminalRequest::Create { command, cwd, reply }) => {
+            assert_eq!(command, r"echo 'it'\''s' here");
+            assert_eq!(cwd, None);
+            Some(reply)
+        }
+        _ => None,
+    });
+    reply.try_send(Ok(7)).unwrap();
+    let reply = wait_for(&rig.handle, "wait for exit", |event| match event {
+        AgentEvent::Terminal(TerminalRequest::WaitForExit { terminal_id, reply }) => Some((terminal_id, reply)),
+        _ => None,
+    });
+    assert_eq!(reply.0, 7);
+    reply.1.try_send(Ok(4)).unwrap();
+    let reply = wait_for(&rig.handle, "output", |event| match event {
+        AgentEvent::Terminal(TerminalRequest::Output { terminal_id, reply }) => Some((terminal_id, reply)),
+        _ => None,
+    });
+    assert_eq!(reply.0, 7);
+    reply.1.try_send(Ok(TerminalOutput { output: "it's here".into(), truncated: false, exit_code: Some(4) })).unwrap();
+    let released = wait_for(&rig.handle, "release", |event| match event {
+        AgentEvent::Terminal(TerminalRequest::Release { terminal_id }) => Some(terminal_id),
+        _ => None,
+    });
+    assert_eq!(released, 7);
+    assert_eq!(wait_text(&rig.handle), "exit 4: it's here");
+    assert_eq!(wait_turn_end(&rig.handle), "EndTurn");
+}
+
+#[test]
+fn a_failed_terminal_create_is_an_error_for_the_agent() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("terminal-line ls -l | wc -l".into()));
+    let reply = wait_for(&rig.handle, "terminal create", |event| match event {
+        AgentEvent::Terminal(TerminalRequest::Create { command, reply, .. }) => {
+            assert_eq!(command, "ls -l | wc -l");
+            Some(reply)
+        }
+        _ => None,
+    });
+    reply.try_send(Err("no terminal in this window".into())).unwrap();
+    let text = wait_text(&rig.handle);
+    assert!(text.starts_with("refused:") && text.contains("no terminal in this window"), "{text}");
+    assert_eq!(wait_turn_end(&rig.handle), "EndTurn");
+}
+
+/// Runs the `permission` prompt, answers with `option_id` and returns the
+/// last tool status and the stop reason.
+fn permission_turn(option_id: Option<&str>) -> (String, String) {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("permission".into()));
+    let (id, title, options) = wait_for(&rig.handle, "the permission request", |event| match event {
+        AgentEvent::Permission { id, title, options } => Some((id, title, options)),
+        _ => None,
+    });
+    assert_eq!(title, "Run tool");
+    assert_eq!(options, vec![("allow".to_string(), "Allow".to_string()), ("reject".to_string(), "Reject".to_string())]);
+    send(&rig.handle, AgentCommand::Permission { id, option_id: option_id.map(String::from) });
+    let mut status = String::new();
+    loop {
+        match try_next(&rig.handle, EVENT_TIMEOUT).expect("timed out in the permission turn") {
+            AgentEvent::ToolCall { id, status: new, .. } => {
+                assert_eq!(id, "tool-1");
+                status = new;
+            }
+            AgentEvent::TurnEnded(reason) => return (status, reason),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_denied_permission_cancels_the_tool() {
+    assert_eq!(permission_turn(None), ("failed".to_string(), "Cancelled".to_string()));
+    assert_eq!(permission_turn(Some("reject")), ("failed".to_string(), "EndTurn".to_string()));
+}
+
+#[test]
+fn an_allowed_permission_completes_the_tool() {
+    assert_eq!(permission_turn(Some("allow")), ("completed".to_string(), "EndTurn".to_string()));
+}
+
+#[test]
+fn cancel_ends_a_running_turn() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("slow".into()));
+    assert_eq!(wait_text(&rig.handle), "slow");
+    send(&rig.handle, AgentCommand::Cancel);
+    assert_eq!(wait_turn_end(&rig.handle), "Cancelled");
+}
+
+#[test]
+fn shutdown_kills_the_server_process() {
+    // `--linger` ignores the closed stdin and has a `sleep` child: only a
+    // group kill ends both.
+    let rig = Rig::ready(&["--linger"]);
+    let pid = rig.handle.server_pid().expect("the server pid is known once Ready");
+    assert!(eventually(KILL_TIMEOUT, || group_members(pid).len() >= 2), "the mock and its child should run: {:?}", group_members(pid));
+    send(&rig.handle, AgentCommand::Shutdown);
+    wait_for(&rig.handle, "Disconnected", |event| match event {
+        AgentEvent::Status(AgentStatus::Disconnected) => Some(()),
+        AgentEvent::Error(message) => panic!("a shutdown is not an error: {message}"),
+        _ => None,
+    });
+    assert!(eventually(KILL_TIMEOUT, || is_gone(pid)), "the server {pid} survived Shutdown");
+    assert!(eventually(KILL_TIMEOUT, || group_members(pid).is_empty()), "the server's group survived: {:?}", group_members(pid));
+}
+
+#[test]
+fn dropping_the_handle_kills_the_server_process() {
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = start(&mock_config(&["--linger"]), cwd.path().to_path_buf());
+    wait_ready(&handle);
+    let pid = handle.server_pid().expect("the server pid is known once Ready");
+    assert!(eventually(KILL_TIMEOUT, || group_members(pid).len() >= 2), "the mock and its child should run");
+    drop(handle);
+    assert!(eventually(KILL_TIMEOUT, || is_gone(pid)), "the server {pid} survived the handle");
+    assert!(eventually(KILL_TIMEOUT, || group_members(pid).is_empty()), "the server's group survived: {:?}", group_members(pid));
+}
+
+/// Waits for an error and then `Disconnected`; returns the error message.
+fn wait_error_then_disconnected(handle: &AgentHandle) -> String {
+    let message = wait_for(handle, "an error", |event| match event {
+        AgentEvent::Error(message) => Some(message),
+        AgentEvent::Status(AgentStatus::Ready) => panic!("Ready before the error"),
+        _ => None,
+    });
+    wait_for(handle, "Disconnected", |event| match event { AgentEvent::Status(AgentStatus::Disconnected) => Some(()), _ => None });
+    message
+}
+
+#[test]
+fn a_server_that_cannot_start_reports_an_error_event() {
+    let config = AgentConfig { server: AgentServer::Custom, command: "/nonexistent".into(), arguments: Vec::new() };
+    let handle = start(&config, std::env::temp_dir());
+    let message = wait_error_then_disconnected(&handle);
+    assert!(message.contains("/nonexistent"), "{message}");
+    assert_eq!(handle.server_pid(), None);
+}
+
+#[test]
+fn a_server_that_fails_the_handshake_shows_its_stderr() {
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = start(&mock_config(&["--exit-at-start"]), cwd.path().to_path_buf());
+    let message = wait_error_then_disconnected(&handle);
+    assert!(message.contains("refusing to start"), "{message}");
+}
+
+#[test]
+fn a_server_that_dies_shows_its_stderr() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("exit".into()));
+    let message = wait_error_then_disconnected(&rig.handle);
+    assert!(message.contains("dying on request"), "{message}");
+}
+
+#[test]
+fn an_empty_custom_command_is_rejected_without_spawning() {
+    for command in ["", "   "] {
+        let config = AgentConfig { server: AgentServer::Custom, command: command.into(), arguments: vec!["x".into()] };
+        let handle = start(&config, std::env::temp_dir());
+        let message = wait_error_then_disconnected(&handle);
+        assert!(message.contains("command"), "{message}");
+        assert_eq!(handle.server_pid(), None);
+        assert!(handle.commands.is_closed(), "no thread may be waiting for commands");
+    }
+}
+
+#[test]
+fn a_path_outside_the_cwd_is_refused_for_fs_requests() {
+    let rig = Rig::ready(&[]);
+    let inside = rig.cwd.path().join("note.txt");
+    std::fs::write(&inside, "inside text").unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let escape = rig.cwd.path().join("../escape.txt");
+    for prompt in [format!("read {}", outside.path().display()), format!("read {}", escape.display()), format!("write {}", escape.display())] {
+        send(&rig.handle, AgentCommand::Prompt(prompt.clone()));
+        let text = wait_text(&rig.handle);
+        assert!(text.starts_with("refused:") && text.contains("outside"), "{prompt}: {text}");
+        wait_turn_end(&rig.handle);
+    }
+    assert!(!escape.exists());
+    send(&rig.handle, AgentCommand::Prompt(format!("read {}", inside.display())));
+    assert_eq!(wait_text(&rig.handle), "read: inside text");
+    wait_turn_end(&rig.handle);
+    let written = rig.cwd.path().join("new.txt");
+    send(&rig.handle, AgentCommand::Prompt(format!("write {}", written.display())));
+    assert_eq!(wait_text(&rig.handle), "written");
+    wait_turn_end(&rig.handle);
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "written by mock");
+}
+
+#[test]
+fn a_replaced_session_stays_silent() {
+    let mut rig = Rig::ready(&["--tag-old"]);
+    let old_pid = rig.handle.server_pid().unwrap();
+    send(&rig.handle, AgentCommand::Prompt("slow".into()));
+    assert_eq!(wait_text(&rig.handle), "slow");
+    rig.handle.restart(&mock_config(&["--tag-new"]), rig.cwd.path().to_path_buf());
+    wait_for(&rig.handle, "Starting", |event| match event {
+        AgentEvent::Status(AgentStatus::Starting) => Some(()),
+        other => panic!("the old session spoke after the restart: {other:?}"),
+    });
+    // The only event between the new Starting and Ready is nothing at all.
+    wait_for(&rig.handle, "Ready", |event| match event {
+        AgentEvent::Status(AgentStatus::Ready) => Some(()),
+        other => panic!("unexpected event before the new Ready: {other:?}"),
+    });
+    assert!(eventually(KILL_TIMEOUT, || is_gone(old_pid)), "the replaced server {old_pid} survived");
+    assert_ne!(rig.handle.server_pid(), Some(old_pid));
+    if let Some(event) = try_next(&rig.handle, QUIET_WINDOW) { panic!("unexpected event after the restart: {event:?}"); }
+    send(&rig.handle, AgentCommand::Prompt("after".into()));
+    assert_eq!(wait_text(&rig.handle), "echo: after");
+}
+
+#[test]
+fn the_terminal_command_quotes_the_arguments() {
+    assert_eq!(_terminal_command("ls -l | wc -l", &[]), "ls -l | wc -l");
+    assert_eq!(_terminal_command("echo", &["it's".into(), "a b".into(), "plain".into()]), r"echo 'it'\''s' 'a b' plain");
+    assert_eq!(_terminal_command("my prog", &["x".into()]), "'my prog' x");
+}
+
+#[test]
+fn a_permission_for_an_unknown_id_is_logged_not_fatal() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Permission { id: 999, option_id: None });
+    send(&rig.handle, AgentCommand::Prompt("still alive".into()));
+    assert_eq!(wait_text(&rig.handle), "echo: still alive");
+}
+
+#[test]
+fn a_prompt_during_a_turn_is_an_error_event() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("slow".into()));
+    assert_eq!(wait_text(&rig.handle), "slow");
+    send(&rig.handle, AgentCommand::Prompt("too early".into()));
+    let message = wait_for(&rig.handle, "the busy error", |event| match event { AgentEvent::Error(message) => Some(message), _ => None });
+    assert!(message.contains("turn"), "{message}");
+    send(&rig.handle, AgentCommand::Cancel);
+    assert_eq!(wait_turn_end(&rig.handle), "Cancelled");
+}

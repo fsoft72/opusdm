@@ -1,0 +1,191 @@
+//! Mock ACP agent used by the tests of `agent::client`. It serves ACP over
+//! stdio, answers `initialize` and `session/new`, and on every prompt streams
+//! a text chunk and runs a scripted behaviour chosen by the prompt text:
+//!
+//! - `permission`: reports tool call `tool-1`, asks for permission, then marks
+//!   the tool completed (allowed) or failed (rejected or cancelled); a
+//!   cancelled request ends the turn with the `Cancelled` stop reason.
+//! - `terminal <command> [args...]`: creates a terminal (words after the
+//!   command go in `args`), waits for its exit, reads its output, releases it
+//!   and streams `exit <code>: <output>`.
+//! - `terminal-line <shell line>`: the same with the whole line as `command`.
+//! - `read <path>` / `write <path>`: asks the client to read or write the file
+//!   and streams `read: <content>`, `written` or `refused: <error>`.
+//! - `slow`: streams `slow` and waits for `session/cancel`, then ends the turn
+//!   with `Cancelled`.
+//! - `exit`: writes a line on stderr and exits with code 3.
+//! - anything else: streams `echo: <text>` and ends the turn.
+//!
+//! Arguments: `--exit-at-start` writes a line on stderr and exits with code 2
+//! before reading anything; `--linger` starts a `sleep` child (same process
+//! group) and keeps running after the client closed stdin, so only a kill
+//! ends it; other arguments are ignored (tests use them to tag the process).
+
+use agent_client_protocol::schema::v1::{
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateTerminalRequest, InitializeRequest, InitializeResponse,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
+    ReleaseTerminalRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
+    TerminalOutputRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, WaitForTerminalExitRequest,
+    WriteTextFileRequest,
+};
+use agent_client_protocol::{Agent, ConnectionTo, Client, Result, Stdio};
+
+/// Exit code of `--exit-at-start`.
+const START_FAILURE_CODE: i32 = 2;
+/// Exit code of the `exit` prompt.
+const DIE_CODE: i32 = 3;
+/// How long a `--linger` mock and its child stay alive without a kill.
+const LINGER_SECONDS: u64 = 300;
+/// Id of the tool call of the `permission` prompt.
+const TOOL_ID: &str = "tool-1";
+
+/// Returns the text of the first text block of a prompt.
+fn prompt_text(req: &PromptRequest) -> String {
+    req.prompt.iter().find_map(|block| match block {
+        ContentBlock::Text(text) => Some(text.text.clone()),
+        _ => None,
+    }).unwrap_or_default()
+}
+
+/// Streams one agent text chunk.
+fn say(connection: &ConnectionTo<Client>, session_id: &SessionId, text: &str) -> Result<()> {
+    let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::AgentMessageChunk(chunk)))
+}
+
+/// Reports a status change of the tool call of the `permission` prompt.
+fn tool_status(connection: &ConnectionTo<Client>, session_id: &SessionId, status: ToolCallStatus) -> Result<()> {
+    let update = ToolCallUpdate::new(TOOL_ID, ToolCallUpdateFields::new().status(status));
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCallUpdate(update)))
+}
+
+/// The `permission` behaviour. Returns the stop reason of the turn.
+async fn ask_permission(connection: &ConnectionTo<Client>, session_id: &SessionId) -> Result<StopReason> {
+    let call = ToolCall::new(TOOL_ID, "Run tool").status(ToolCallStatus::Pending);
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
+    let options = vec![
+        PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+        PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+    ];
+    let fields = ToolCallUpdateFields::new().title("Run tool".to_string());
+    let request = RequestPermissionRequest::new(session_id.clone(), ToolCallUpdate::new(TOOL_ID, fields), options);
+    let answer = connection.send_request(request).block_task().await?;
+    let allowed = matches!(&answer.outcome, RequestPermissionOutcome::Selected(selected) if selected.option_id.to_string() == "allow");
+    if allowed {
+        tool_status(connection, session_id, ToolCallStatus::Completed)?;
+        say(connection, session_id, "allowed")?;
+        return Ok(StopReason::EndTurn);
+    }
+    tool_status(connection, session_id, ToolCallStatus::Failed)?;
+    say(connection, session_id, "denied")?;
+    if matches!(answer.outcome, RequestPermissionOutcome::Cancelled) { return Ok(StopReason::Cancelled); }
+    Ok(StopReason::EndTurn)
+}
+
+/// The `terminal` behaviour: create, wait, read, release, report.
+async fn run_terminal(connection: &ConnectionTo<Client>, session_id: &SessionId, command: String, args: Vec<String>) -> Result<()> {
+    let created = connection.send_request(CreateTerminalRequest::new(session_id.clone(), command).args(args)).block_task().await;
+    let created = match created {
+        Ok(created) => created,
+        Err(err) => return say(connection, session_id, &format!("refused: {err}")),
+    };
+    let id = created.terminal_id;
+    let exit = connection.send_request(WaitForTerminalExitRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    let output = connection.send_request(TerminalOutputRequest::new(session_id.clone(), id.clone())).block_task().await?;
+    connection.send_request(ReleaseTerminalRequest::new(session_id.clone(), id)).block_task().await?;
+    let code = exit.exit_status.exit_code.map_or_else(|| "none".to_string(), |code| code.to_string());
+    say(connection, session_id, &format!("exit {code}: {}", output.output))
+}
+
+/// The `read` behaviour.
+async fn read_file(connection: &ConnectionTo<Client>, session_id: &SessionId, path: &str) -> Result<()> {
+    match connection.send_request(ReadTextFileRequest::new(session_id.clone(), path)).block_task().await {
+        Ok(read) => say(connection, session_id, &format!("read: {}", read.content)),
+        Err(err) => say(connection, session_id, &format!("refused: {err}")),
+    }
+}
+
+/// The `write` behaviour.
+async fn write_file(connection: &ConnectionTo<Client>, session_id: &SessionId, path: &str) -> Result<()> {
+    match connection.send_request(WriteTextFileRequest::new(session_id.clone(), path, "written by mock")).block_task().await {
+        Ok(_) => say(connection, session_id, "written"),
+        Err(err) => say(connection, session_id, &format!("refused: {err}")),
+    }
+}
+
+/// Runs one prompt and returns its stop reason.
+async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancels: async_channel::Receiver<()>) -> Result<StopReason> {
+    let session_id = req.session_id.clone();
+    let text = prompt_text(&req);
+    let mut words = text.split_whitespace();
+    let verb = words.next().unwrap_or_default();
+    let rest: Vec<String> = words.map(String::from).collect();
+    match verb {
+        "permission" => return ask_permission(&connection, &session_id).await,
+        "terminal" if !rest.is_empty() => run_terminal(&connection, &session_id, rest[0].clone(), rest[1..].to_vec()).await?,
+        "terminal-line" => run_terminal(&connection, &session_id, rest.join(" "), Vec::new()).await?,
+        "read" => read_file(&connection, &session_id, &rest.join(" ")).await?,
+        "write" => write_file(&connection, &session_id, &rest.join(" ")).await?,
+        "slow" => {
+            say(&connection, &session_id, "slow")?;
+            if cancels.recv().await.is_err() { eprintln!("mock agent: the cancel channel closed"); }
+            return Ok(StopReason::Cancelled);
+        }
+        "exit" => {
+            eprintln!("mock agent: dying on request");
+            std::process::exit(DIE_CODE);
+        }
+        _ => say(&connection, &session_id, &format!("echo: {text}"))?,
+    }
+    Ok(StopReason::EndTurn)
+}
+
+/// Serves the mock agent over stdio until the client disconnects.
+fn main() -> Result<()> {
+    if std::env::args().any(|arg| arg == "--exit-at-start") {
+        eprintln!("mock agent: refusing to start");
+        std::process::exit(START_FAILURE_CODE);
+    }
+    let linger = std::env::args().any(|arg| arg == "--linger");
+    if linger {
+        let child = std::process::Command::new("sleep").arg(LINGER_SECONDS.to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn();
+        if let Err(err) = child { eprintln!("mock agent: cannot start the sleep child: {err}"); }
+    }
+    let (cancel_tx, cancel_rx) = async_channel::unbounded::<()>();
+    let result = futures::executor::block_on(
+        Agent
+            .builder()
+            .name("mock-acp-agent")
+            .on_receive_request(
+                async move |init: InitializeRequest, responder, _cx| {
+                    responder.respond(InitializeResponse::new(init.protocol_version).agent_capabilities(AgentCapabilities::new()))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| responder.respond(NewSessionResponse::new("mock-session")),
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_cancel: CancelNotification, _cx| {
+                    if cancel_tx.try_send(()).is_err() { eprintln!("mock agent: cannot record a cancel"); }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |req: PromptRequest, responder, cx| {
+                    let connection = cx.clone();
+                    let cancels = cancel_rx.clone();
+                    cx.spawn(async move {
+                        let stop = run_prompt(connection, req, cancels).await?;
+                        responder.respond(PromptResponse::new(stop))
+                    })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_to(Stdio::new()),
+    );
+    if linger { std::thread::sleep(std::time::Duration::from_secs(LINGER_SECONDS)); }
+    result
+}
