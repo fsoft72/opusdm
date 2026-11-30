@@ -66,6 +66,18 @@ const SETTLE_MAX: Duration = Duration::from_secs(2);
 /// lost and the result is the truncated tail.
 const READ_ROW_CAP: i64 = 50_000;
 
+/// Polls in a row with the prompt free again, after the command was seen
+/// running, before a run with no exit code counts as abandoned (see
+/// `AbandonWatch`). Three polls: 600 ms, well after the helper's message
+/// of a command that ended normally.
+const ABANDON_POLLS: u32 = 3;
+
+/// Exit code given to an abandoned run: what `$?` is after Ctrl+C in bash.
+pub const ABANDONED_EXIT_CODE: i32 = 130;
+
+/// Line added to the output of an abandoned run.
+pub const ABANDONED_NOTE: &str = "[the shell gave the prompt back without an exit code: the command was interrupted (Ctrl+C) or abandoned; 130 assumed]";
+
 /// Rows after the expected end of the echo where the helper marker may still
 /// be found (a shell may break the echo in a different place).
 const ECHO_SLACK: usize = 2;
@@ -213,6 +225,33 @@ fn _pty_canonical(term: &vte4::Terminal) -> Option<bool> {
         return None;
     };
     _is_canonical(pty.fd().as_raw_fd()).inspect_err(|e| opusdm_ipc::err_log!(TAG, "agent: {e}")).ok()
+}
+
+/// Watches for a run whose line the shell abandoned: after Ctrl+C bash
+/// drops the rest of the typed list, so the helper trailer never runs and
+/// no exit code comes. The run counts as abandoned once the prompt was
+/// seen busy (the command ran) and then free on `ABANDON_POLLS` polls in a
+/// row. Not caught: a line abandoned before any poll saw it busy (a syntax
+/// error is reported by the shell at once); such a run still waits for the
+/// caller's kill or timeout.
+#[derive(Debug, Default)]
+struct AbandonWatch {
+    seen_busy: bool,
+    streak: u32,
+}
+
+impl AbandonWatch {
+    /// Account for one poll; true once the run counts as abandoned.
+    fn observe(&mut self, free: bool) -> bool {
+        if !free {
+            self.seen_busy = true;
+            self.streak = 0;
+            return false;
+        }
+        if !self.seen_busy { return false; }
+        self.streak += 1;
+        self.streak >= ABANDON_POLLS
+    }
 }
 
 /// The prompt is free when the shell owns the terminal, the owner left
@@ -424,7 +463,12 @@ impl Bridge {
         let (exit_code, seen) = _wait_done(term, rx, &mark).await?;
         _settle(term).await;
         let marker = helper_marker(id);
-        Ok(_read_result(term, &mark, &marker, typed.lines().count(), exit_code, seen))
+        let mut result = _read_result(term, &mark, &marker, typed.lines().count(), exit_code.unwrap_or(ABANDONED_EXIT_CODE), seen);
+        if exit_code.is_none() {
+            opusdm_ipc::err_log!(TAG, "agent: command {command:?} gave the prompt back without an exit code (interrupted or abandoned), {ABANDONED_EXIT_CODE} assumed");
+            result.output = _with_note(&result.output, ABANDONED_NOTE);
+        }
+        Ok(result)
     }
 }
 
@@ -508,22 +552,30 @@ fn _read_text(term: &vte4::Terminal, start_row: i64, start_col: i64, end_row: i6
 }
 
 /// Wait for the exit code of the run, checking every `POLL` that the
-/// terminal is still there, whether it was resized and whether the
-/// alternate screen is in use.
-async fn _wait_done(term: &vte4::Terminal, mut rx: oneshot::Receiver<i32>, mark: &Mark) -> Result<(i32, Seen), String> {
+/// terminal is still there, whether it was resized, whether the alternate
+/// screen is in use and whether the shell abandoned the line (`None`: no
+/// exit code will come, see `AbandonWatch`).
+async fn _wait_done(term: &vte4::Terminal, mut rx: oneshot::Receiver<i32>, mark: &Mark) -> Result<(Option<i32>, Seen), String> {
     let mut seen = Seen::default();
+    let mut abandon = AbandonWatch::default();
     loop {
         match futures::future::select(&mut rx, glib::timeout_future(POLL)).await {
-            futures::future::Either::Left((Ok(code), _)) => return Ok((code, seen)),
+            futures::future::Either::Left((Ok(code), _)) => return Ok((Some(code), seen)),
             futures::future::Either::Left((Err(_), _)) => return Err("the exit code channel was dropped".into()),
             futures::future::Either::Right(_) => {
                 _check_alive(term).map_err(|e| format!("{e} while the command ran"))?;
                 _look(term, mark, &mut seen);
+                if abandon.observe(is_at_prompt(term)) { return Ok((None, seen)); }
             }
         }
     }
 }
 
+/// `output` with `note` on a line of its own at the end.
+fn _with_note(output: &str, note: &str) -> String {
+    if output.is_empty() { return note.to_string(); }
+    format!("{output}\n{note}")
+}
 
 /// Update `seen` from the screen of `term` now. After a resize the row
 /// numbers changed, so the alternate screen check is no longer done.
@@ -717,6 +769,26 @@ mod tests {
         assert!(!watch.observe(false));
         assert!(!watch.observe(true));
         assert!(watch.observe(true));
+    }
+
+    #[test]
+    fn a_run_is_abandoned_only_after_it_was_seen_busy_then_free_for_three_polls() {
+        let mut watch = AbandonWatch::default();
+        // Free before the command was seen running: the shell has not read it yet.
+        for _ in 0..10 { assert!(!watch.observe(true)); }
+        assert!(!watch.observe(false));
+        assert!(!watch.observe(true));
+        assert!(!watch.observe(true));
+        assert!(!watch.observe(false), "busy again resets the streak");
+        assert!(!watch.observe(true));
+        assert!(!watch.observe(true));
+        assert!(watch.observe(true));
+    }
+
+    #[test]
+    fn the_abandoned_note_ends_the_output() {
+        assert_eq!(_with_note("", "n"), "n");
+        assert_eq!(_with_note("^C", "n"), "^C\nn");
     }
 
     #[test]
