@@ -4516,11 +4516,9 @@ dependencies = [
  "opusdm-media",
  "opusdm-media-ui",
  "opusdm-ui",
- "pulldown-cmark",
  "quick-xml",
  "resvg",
  "tempfile",
- "unicode-width",
  "zip",
 ]
 
