@@ -42,7 +42,7 @@ use super::config::AgentConfig;
 
 /// The commands a session reads: the GTK side's commands and the internal stop.
 type Inputs = futures::stream::Fuse<BoxStream<'static, AgentCommand>>;
-use super::paths::{resolve_in_cwd, slice_lines};
+use super::paths::{resolve_in_cwd, slice_lines, write_in_cwd};
 use crate::quote::shell_quote;
 
 /// Log tag of the terminal process.
@@ -544,11 +544,7 @@ impl SessionEnv {
     /// Serves `fs/write_text_file` inside the session directory, creating
     /// the missing parent directories.
     fn write_file(&self, req: &WriteTextFileRequest) -> Result<(), String> {
-        let path = resolve_in_cwd(&self.cwd, &req.path)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-        }
-        std::fs::write(&path, &req.content).map_err(|err| format!("cannot write {}: {err}", path.display()))
+        write_in_cwd(&self.cwd, &req.path, &req.content).map(|_| ())
     }
 
     /// Sends a terminal request built by `make` to the GTK side and returns

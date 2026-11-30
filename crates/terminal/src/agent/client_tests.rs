@@ -362,6 +362,14 @@ fn a_path_outside_the_cwd_is_refused_for_fs_requests() {
         wait_turn_end(&rig.handle);
     }
     assert!(!escape.exists());
+    // A dangling link planted in the cwd must not carry a write outside.
+    let pwned = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(pwned.path().join("pwned.txt"), rig.cwd.path().join("evil")).unwrap();
+    send(&rig.handle, AgentCommand::Prompt(format!("write {}", rig.cwd.path().join("evil").display())));
+    let text = wait_text(&rig.handle);
+    assert!(text.starts_with("refused:") && text.contains("dangling"), "{text}");
+    wait_turn_end(&rig.handle);
+    assert!(!pwned.path().join("pwned.txt").exists());
     send(&rig.handle, AgentCommand::Prompt(format!("read {}", inside.display())));
     assert_eq!(wait_text(&rig.handle), "read: inside text");
     wait_turn_end(&rig.handle);
