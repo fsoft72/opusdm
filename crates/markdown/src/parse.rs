@@ -1,8 +1,8 @@
 //! Markdown to styled text runs. No GTK here: the view turns the runs into a
 //! text buffer, so the parser can be tested alone.
 
-use crate::highlight::{pieces, syntax_for_token};
-use crate::highlight::syntect::parsing::SyntaxReference;
+use opusdm_highlight::{pieces, syntax_for_token};
+use opusdm_highlight::syntect::parsing::SyntaxReference;
 use unicode_width::UnicodeWidthStr;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 

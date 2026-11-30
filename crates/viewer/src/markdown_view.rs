@@ -4,7 +4,7 @@
 use crate::font_scale::DOC_TEXT_CLASS;
 use crate::epub::Book;
 use crate::loader::{decode_within, load_within};
-use crate::markdown::{indent_tag, parse};
+use opusdm_markdown::{indent_tag, parse};
 use crate::text_doc::{create_match_tags, create_syntax_tags, set_doc_dark, TextDoc, TextSearch};
 use gtk4 as gtk;
 use gtk::gdk;

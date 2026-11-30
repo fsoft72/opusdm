@@ -451,7 +451,7 @@ pub(crate) mod tests {
     fn the_markdown_view_parses_the_book_as_meant() {
         let dir = tempfile::tempdir().unwrap();
         let book = open(&sample_epub(dir.path())).unwrap();
-        let runs = crate::markdown::parse(&book.markdown);
+        let runs = opusdm_markdown::parse(&book.markdown);
         let has = |text: &str, tag: &str| runs.iter().filter(|r| r.tags.iter().any(|t| t == tag)).map(|r| r.text.as_str()).collect::<String>().contains(text);
         let all: String = runs.iter().map(|r| r.text.as_str()).collect();
         assert!(has("The & Book", "h1"));

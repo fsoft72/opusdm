@@ -4212,6 +4212,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opusdm-markdown"
+version = "0.20.1"
+dependencies = [
+ "opusdm-highlight",
+ "pulldown-cmark",
+ "quick-xml",
+ "unicode-width",
+]
+
+[[package]]
 name = "opusdm-media"
 version = "0.20.1"
 dependencies = [
@@ -4500,6 +4510,7 @@ dependencies = [
  "opusdm-highlight",
  "opusdm-iconview",
  "opusdm-ipc",
+ "opusdm-markdown",
  "opusdm-media",
  "opusdm-media-ui",
  "opusdm-ui",
