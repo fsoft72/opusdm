@@ -91,22 +91,24 @@ pub fn link_is_openable(target: &str) -> bool {
     let scheme = &target[..=colon];
     if !OPENABLE_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)) { return false; }
     if !scheme.eq_ignore_ascii_case("mailto:") { return true; }
-    let Some((_, query)) = target.split_once('?') else { return true };
-    !_mailto_query_attaches(query)
+    !_mailto_attaches(&target[colon + 1..])
 }
 
-/// True when a `mailto:` `query` asks for an attachment: `attach` in any
-/// case after up to `MAILTO_DECODE_PASSES` percent-decodings, or a query
-/// still encoded after them.
-fn _mailto_query_attaches(query: &str) -> bool {
-    let mut bytes = query.as_bytes().to_vec();
+/// True when the part after `mailto:` asks for an attachment. The whole
+/// part is percent-decoded first (up to `MAILTO_DECODE_PASSES` passes, so an
+/// encoded `?` is seen as the separator a mail client may see), then the
+/// text after the first `?` is searched for `attach` in any case (the
+/// address part is not). A part still encoded after the passes is refused.
+fn _mailto_attaches(rest: &str) -> bool {
+    let mut bytes = rest.as_bytes().to_vec();
     for _ in 0..MAILTO_DECODE_PASSES {
         let decoded = _percent_decode(&bytes);
         if decoded == bytes { break; }
         bytes = decoded;
     }
     if _percent_decode(&bytes) != bytes { return true; }
-    bytes.to_ascii_lowercase().windows(b"attach".len()).any(|w| w == b"attach")
+    let Some(at) = bytes.iter().position(|&b| b == b'?') else { return false };
+    bytes[at..].to_ascii_lowercase().windows(b"attach".len()).any(|w| w == b"attach")
 }
 
 /// `bytes` with every `%XX` (two hex digits) replaced by its byte; other
@@ -497,12 +499,14 @@ mod tests {
 
     #[test]
     fn a_mailto_link_that_asks_for_an_attachment_is_refused() {
-        for target in ["mailto:a@b.c", "mailto:a@b.c?subject=Hello", "MAILTO:a@b.c?subject=x&body=hi", "mailto:a@b.c?cc=d@e.f"] {
+        for target in ["mailto:a@b.c", "mailto:a@b.c?subject=Hello", "MAILTO:a@b.c?subject=x&body=hi", "mailto:a@b.c?cc=d@e.f", "mailto:attach@x.com", "mailto:attach@x.com?subject=hi"] {
             assert!(link_is_openable(target), "{target:?}");
         }
         for target in [
             "mailto:a@b.c?attach=/etc/passwd", "mailto:a@b.c?ATTACH=/x", "mailto:a@b.c?subject=x&attachment=/x", "mailto:a@b.c?%61ttach=/x",
             "mailto:a@b.c?%41TTACH=/x", "mailto:a@b.c?subject=x&at%74ach=/x", "mailto:a@b.c?%2561ttach=/x", "MailTo:a@b.c?Attach=~/.ssh/id_rsa",
+            "mailto:a@b.c%3Fattach=/etc/passwd", "mailto:a@b.c%3fattach=/etc/passwd", "mailto:a@b.c%253Fattach=/etc/passwd",
+            "mailto:a@b.c?body=attachment", "mailto:a@b.c%3Fsubject=x%26attach=/x",
         ] {
             assert!(!link_is_openable(target), "{target:?}");
         }
