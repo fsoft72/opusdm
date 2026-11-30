@@ -60,7 +60,7 @@ pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[St
     if notebook_of(window.upcast_ref()).is_none() || agent_slot(window.upcast_ref()).is_none() {
         opusdm_ipc::err_log!("opusdm-terminal", "window layout self-check failed: notebook or agent slot not found right after build");
     }
-    debug_assert!(notebook_of(window.upcast_ref()).is_some());
+    debug_assert!(notebook_of(window.upcast_ref()).is_some() && agent_slot(window.upcast_ref()).is_some());
     attach_hotkeys(&window, shared);
     new_tab(shared, &notebook, cwd, command);
     window.present();
@@ -81,10 +81,16 @@ fn build_root(notebook: &gtk::Notebook) -> gtk::Box {
     root
 }
 
-/// The notebook of `window`, wherever the layout puts it.
+/// The notebook of `window`: the first child of the root box that is a
+/// `gtk::Notebook`, wherever the layout puts it among the other children.
 pub fn notebook_of(window: &gtk::Window) -> Option<gtk::Notebook> {
     let root = window.child().and_downcast::<gtk::Box>()?;
-    root.first_child().and_downcast::<gtk::Notebook>()
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if let Ok(notebook) = w.clone().downcast::<gtk::Notebook>() { return Some(notebook); }
+        child = w.next_sibling();
+    }
+    None
 }
 
 /// The revealer that holds the agent sidebar (closed and empty until the
@@ -172,11 +178,27 @@ fn attach_hotkeys(window: &gtk::ApplicationWindow, shared: &Rc<Shared>) {
         let Some(window) = window_weak.upgrade() else { return glib::Propagation::Proceed };
         let Some(event) = controller.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok()) else { return glib::Propagation::Proceed };
         let Some(action) = matching_action(&shared, &event) else { return glib::Propagation::Proceed };
+        if !hotkey_handled_here(action, focus_in_agent_slot(&window)) { return glib::Propagation::Proceed; }
         let Some(term) = current_terminal(&shared, &window) else { return glib::Propagation::Proceed };
         run_action(&shared, action, &term);
         glib::Propagation::Stop
     });
     window.add_controller(keys);
+}
+
+/// True when the window-level hotkey controller runs `action` itself. While
+/// the focus is inside the agent sidebar only the sidebar toggle is taken;
+/// every other key (Ctrl+Shift+C / V / W, ...) goes on to the focused
+/// sidebar widget instead of hitting a terminal.
+fn hotkey_handled_here(action: Action, focus_in_sidebar: bool) -> bool {
+    !focus_in_sidebar || action == Action::ToggleAgent
+}
+
+/// True when the keyboard focus of `window` is inside the agent slot.
+fn focus_in_agent_slot(window: &gtk::ApplicationWindow) -> bool {
+    let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else { return false };
+    let Some(slot) = agent_slot(window.upcast_ref()) else { return false };
+    focus.is_ancestor(&slot)
 }
 
 /// The action whose hotkey `event` is, if any. A hotkey on `+`, `-`, `*`,
@@ -309,6 +331,20 @@ fn write_contents(term: &vte4::Terminal, file: &gio::File) -> Result<(), glib::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hotkey_runs_when_the_focus_is_not_in_the_sidebar() {
+        for action in Action::ALL {
+            assert!(hotkey_handled_here(action, false), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_toggle_runs_when_the_focus_is_in_the_sidebar() {
+        for action in Action::ALL {
+            assert_eq!(hotkey_handled_here(action, true), action == Action::ToggleAgent, "{action:?}");
+        }
+    }
 
     #[test]
     fn the_zoom_keys_have_a_keypad_twin() {
