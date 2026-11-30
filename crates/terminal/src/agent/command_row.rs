@@ -39,6 +39,9 @@ const COPY_TOOLTIP: &str = "Copy the command";
 /// Tooltip of the copy button of a command that holds control characters.
 const COPY_REFUSED_TOOLTIP: &str = "The command contains control characters and cannot be copied";
 
+/// Tooltip of the copy button while the server is still writing the command.
+const COPY_WRITING_TOOLTIP: &str = "The command is still being written";
+
 /// Tooltip (and accessible description) of the show button.
 const SHOW_TOOLTIP: &str = "Show the whole command";
 
@@ -90,6 +93,33 @@ pub fn copy_allowed(command: &str) -> bool {
     !command.chars().any(is_unsafe_char)
 }
 
+/// Whether the copy button may copy, and if not why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyState {
+    /// The command may be copied byte for byte.
+    Allowed,
+    /// The command holds control characters ([`copy_allowed`] is false).
+    Unsafe,
+    /// The server may still be streaming the command (see [`is_writing`]).
+    Writing,
+}
+
+/// True while the command of a server's own tool call may be incomplete: the
+/// call is `pending` or `in_progress` and no finished `raw_input` command has
+/// been seen (a title can hold a half-streamed command). A call that ended,
+/// or that gave its `raw_input` command, is final.
+pub fn is_writing(status: &str, raw_input_seen: bool) -> bool {
+    !raw_input_seen && matches!(status, "pending" | "in_progress")
+}
+
+/// The state of the copy button for `command`: [`CopyState::Writing`] first
+/// (a half-written command is never copied), then [`CopyState::Unsafe`].
+pub fn copy_state(command: &str, writing: bool) -> CopyState {
+    if writing { return CopyState::Writing; }
+    if !copy_allowed(command) { return CopyState::Unsafe; }
+    CopyState::Allowed
+}
+
 /// The size (width, height) in pixels of the popover that shows `text`:
 /// grown with the longest line and the number of lines, clamped to
 /// 520x320 (and never below a small minimum), so a long text scrolls.
@@ -107,16 +137,19 @@ pub struct CommandActions {
     command: Rc<RefCell<String>>,
     /// The copy button, insensitive while the command cannot be copied.
     copy: gtk::Button,
+    /// True while the server may still be writing the command.
+    writing: Rc<Cell<bool>>,
 }
 
 impl CommandActions {
     /// Create the two buttons for `command` and append them to `header`.
     pub fn new(header: &gtk::Box, command: &str) -> Self {
         let command = Rc::new(RefCell::new(command.to_string()));
-        let copy = _copy_button(&command);
+        let writing = Rc::new(Cell::new(false));
+        let copy = _copy_button(&command, &writing);
         header.append(&copy);
         header.append(&_show_button(&command));
-        let actions = Self { command, copy };
+        let actions = Self { command, copy, writing };
         actions._refresh_copy();
         actions
     }
@@ -128,12 +161,23 @@ impl CommandActions {
         self._refresh_copy();
     }
 
+    /// Say whether the server may still be writing the command (see
+    /// [`is_writing`]); the copy button follows.
+    pub fn set_writing(&self, writing: bool) {
+        self.writing.set(writing);
+        self._refresh_copy();
+    }
+
     /// Make the copy button sensitive (with its normal tooltip) or not (with
-    /// the refusal tooltip) according to [`copy_allowed`].
+    /// the matching refusal tooltip) according to [`copy_state`].
     fn _refresh_copy(&self) {
-        let allowed = copy_allowed(&self.command.borrow());
-        self.copy.set_sensitive(allowed);
-        self.copy.set_tooltip_text(Some(if allowed { COPY_TOOLTIP } else { COPY_REFUSED_TOOLTIP }));
+        let state = copy_state(&self.command.borrow(), self.writing.get());
+        self.copy.set_sensitive(state == CopyState::Allowed);
+        self.copy.set_tooltip_text(Some(match state {
+            CopyState::Allowed => COPY_TOOLTIP,
+            CopyState::Unsafe => COPY_REFUSED_TOOLTIP,
+            CopyState::Writing => COPY_WRITING_TOOLTIP,
+        }));
     }
 }
 
@@ -150,14 +194,15 @@ fn _small_button(label: &str, tooltip: &str) -> gtk::Button {
 
 /// The "copy" button: puts the exact command in the clipboard and says
 /// "copied" for a second. Its pending timer is cancelled when it is destroyed.
-fn _copy_button(command: &Rc<RefCell<String>>) -> gtk::Button {
+fn _copy_button(command: &Rc<RefCell<String>>, writing: &Rc<Cell<bool>>) -> gtk::Button {
     let button = _small_button(COPY_LABEL, COPY_TOOLTIP);
     let timer: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
     let command = Rc::clone(command);
+    let writing = Rc::clone(writing);
     let pending = Rc::clone(&timer);
     button.connect_clicked(move |button| {
-        if !copy_allowed(&command.borrow()) {
-            opusdm_ipc::err_log!(TAG, "agent sidebar: copy refused, the command holds control characters");
+        if copy_state(&command.borrow(), writing.get()) != CopyState::Allowed {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: copy refused, the command holds control characters or is still being written");
             return;
         }
         button.display().clipboard().set_text(&command.borrow());
@@ -284,6 +329,24 @@ mod tests {
         for bad in ["echo \u{7}x", "a\rb", "\u{1b}[2J", "a\0b", "a\u{7f}", "a\u{85}", "a\u{202e}b", "ok\nbut\u{8}"] {
             assert!(!copy_allowed(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_command_is_written_until_its_raw_input_or_its_end() {
+        assert!(is_writing("pending", false));
+        assert!(is_writing("in_progress", false));
+        assert!(!is_writing("pending", true));
+        assert!(!is_writing("completed", false));
+        assert!(!is_writing("failed", false));
+        assert!(!is_writing("", false));
+    }
+
+    #[test]
+    fn copy_waits_for_the_command_then_checks_it() {
+        assert_eq!(copy_state("ls", false), CopyState::Allowed);
+        assert_eq!(copy_state("ls", true), CopyState::Writing);
+        assert_eq!(copy_state("a\u{7}", false), CopyState::Unsafe);
+        assert_eq!(copy_state("a\u{7}", true), CopyState::Writing);
     }
 
     #[test]

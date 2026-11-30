@@ -567,7 +567,7 @@ fn the_file_root_follows_the_active_directory() {
 }
 
 /// The tool call events of one turn: (id, title, status, command), in order.
-fn tool_events(prompt: &str) -> Vec<(String, String, String, Option<String>)> {
+fn tool_events(prompt: &str) -> Vec<(String, String, String, Option<ServerCommand>)> {
     let rig = Rig::ready(&[]);
     send(&rig.handle, AgentCommand::Prompt(prompt.into()));
     let mut events = Vec::new();
@@ -580,19 +580,36 @@ fn tool_events(prompt: &str) -> Vec<(String, String, String, Option<String>)> {
     }
 }
 
-#[test]
-fn a_claude_shaped_execute_call_carries_its_command_once() {
-    let events = tool_events("claude-bash ls -la /tmp");
-    assert_eq!(events.len(), 2, "{events:?}");
-    assert_eq!(events[0], ("srv-bash-1".into(), "ls -la /tmp".into(), "pending".into(), Some("ls -la /tmp".into())));
-    assert_eq!(events[1], ("srv-bash-1".into(), String::new(), "completed".into(), None));
+/// A command of the kind the client reports: its text and where it came from.
+fn found(text: &str, from_raw_input: bool) -> Option<ServerCommand> {
+    Some(ServerCommand { text: text.into(), from_raw_input })
 }
 
 #[test]
-fn a_pi_shaped_execute_call_takes_the_command_from_cmd() {
-    let events = tool_events("pi-bash git status");
-    assert_eq!(events[0], ("srv-bash-1".into(), "bash".into(), "pending".into(), Some("git status".into())));
+fn claude_0_113_gives_the_command_on_the_update_that_has_no_kind() {
+    let events = tool_events("claude-bash ls -la /tmp");
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0], ("srv-bash-1".into(), "Terminal".into(), "pending".into(), None));
+    assert_eq!(events[1], ("srv-bash-1".into(), "ls -la /tmp".into(), String::new(), found("ls -la /tmp", true)));
+    assert_eq!(events[2], ("srv-bash-1".into(), String::new(), "completed".into(), None));
+}
+
+#[test]
+fn claude_0_73_gives_the_command_on_the_first_call() {
+    let events = tool_events("claude-bash-v73 ls -la /tmp");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0], ("srv-bash-1".into(), "ls -la /tmp".into(), "pending".into(), found("ls -la /tmp", true)));
     assert_eq!(events[1].3, None);
+}
+
+#[test]
+fn pi_never_gives_bash_as_a_command_and_the_title_command_is_not_final() {
+    let events = tool_events("pi-bash git status now");
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[0], ("srv-bash-1".into(), "bash".into(), "pending".into(), None));
+    assert_eq!(events[1].3, found("git sta", false));
+    assert_eq!(events[2], ("srv-bash-1".into(), "git status now".into(), "in_progress".into(), found("git status now", false)));
+    assert_eq!(events[3], ("srv-bash-1".into(), String::new(), "completed".into(), None));
 }
 
 #[test]

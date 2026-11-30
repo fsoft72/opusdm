@@ -1023,16 +1023,23 @@ split panes in the style of Terminator.
   - **Commands the agent runs by itself:** real servers (Claude Code and pi through their ACP
     adapters) usually do not ask this terminal to run commands: they run their shell commands in
     their own hidden process and only announce them in the sidebar as ordinary tool rows. The rows
-    of those commands get the same monospace font and the same **copy** and **show** buttons. These
-    commands run in the agent's own process, NOT in your terminal: you do not see them typed at
-    your prompt, and your shell's `cd`, variables and aliases are not involved. Only an agent that
-    asks this terminal to run a command (the ACP `terminal/create` request) runs it in the active
-    shell, as described above. The server's own commands are not checked by this terminal, so
-    **copy** is disabled (tooltip "The command contains control characters and cannot be copied")
-    for a command with control characters (an escape sequence, a carriage return, a bell and the
-    like; tab and newline are fine), and **show** displays such a command with each of those
-    characters replaced by a visible replacement mark. Other tool rows (reading, editing,
-    searching) are unchanged.
+    of those commands get the same monospace font and the same **copy** and **show** buttons as
+    soon as the command is known (the first row of Claude Code says only "Terminal", and pi's says
+    only "bash", until the real command arrives; the buttons then appear on that same row, once).
+    While the server may still be writing the command (pi sends it in the title, piece by piece),
+    **copy** stays disabled with the tooltip "The command is still being written"; it works when
+    the command is final (the call completed, or the server sent the command as the call's
+    input). These commands run in the agent's own process, NOT in your terminal: you do not see
+    them typed at your prompt, and your shell's `cd`, variables and aliases are not involved. Only
+    an agent that asks this terminal to run a command (the ACP `terminal/create` request) runs it
+    in the active shell, as described above. The server's own commands are not checked by this
+    terminal, so **copy** is also disabled (tooltip "The command contains control characters and
+    cannot be copied") for a command with control characters (an escape sequence, a carriage
+    return, a bell and the like; tab and newline are fine), and **show** displays such a command
+    with each of those characters replaced by a visible replacement mark. Other tool rows
+    (reading, editing, searching) are unchanged. This was NOT run with the real servers: it was
+    written from the wire format of claude-agent-acp 0.113.0 and 0.73.0 and pi-acp 0.0.34 (read
+    from their installed sources) and tested only with a mock server that sends those shapes.
   - **Permission questions:** the title of a permission question is shown as the server
     sent it (not monospace).
   - **Working directory:** the agent is told to work only in the directory of the active

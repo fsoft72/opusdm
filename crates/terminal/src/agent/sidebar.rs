@@ -32,7 +32,8 @@
 //! when the sidebar is attached.
 
 use crate::actions::Action;
-use crate::agent::command_row::{command_heading, CommandActions, COMMAND_CLASS};
+use crate::agent::client::ServerCommand;
+use crate::agent::command_row::{command_heading, is_writing, CommandActions, COMMAND_CLASS};
 use crate::agent::config::{AgentConfig, AgentServer, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_MIN_WIDTH};
 use crate::agent::markdown_block::MarkdownBlock;
 use crate::layout;
@@ -235,6 +236,9 @@ struct ToolRow {
     status: String,
     /// The buttons of a command row (`None` for any other tool call).
     command: Option<CommandActions>,
+    /// True once the server gave the command in the `raw_input` of the call
+    /// (a finished command, unlike a title that may still be streaming).
+    raw_command_seen: bool,
 }
 
 /// The streamed text block at the end of the conversation.
@@ -797,6 +801,7 @@ impl Sidebar {
             if !title.is_empty() && row.command.is_none() { row.title = title.to_string(); }
             if !status.is_empty() { row.status = status.to_string(); }
             _set_heading(&row.heading, &_tool_label(&row.title, &row.status));
+            if let Some(actions) = &row.command { actions.set_writing(is_writing(&row.status, row.raw_command_seen)); }
             return;
         }
         let heading = gtk::Label::new(None);
@@ -818,7 +823,7 @@ impl Sidebar {
         detail.set_selectable(true);
         expander.set_child(Some(&detail));
         self._push_row(&expander);
-        let row = ToolRow { expander, heading, header, detail, title: title.to_string(), status: status.to_string(), command: None };
+        let row = ToolRow { expander, heading, header, detail, title: title.to_string(), status: status.to_string(), command: None, raw_command_seen: false };
         self.tool_calls.borrow_mut().insert(id.to_string(), row);
     }
 
@@ -846,6 +851,19 @@ impl Sidebar {
             Some(actions) => actions.set_command(command),
             None => row.command = Some(CommandActions::new(&row.header, command)),
         }
+    }
+
+    /// Mark tool call `id` as a command the server runs in its own process
+    /// (see [`Sidebar::set_tool_command`]). The copy button stays insensitive
+    /// while the command may still be streaming: the call is pending or in
+    /// progress and no `raw_input` command has been seen (see `is_writing`).
+    /// Logged when the tool call is unknown.
+    pub fn set_server_command(&self, id: &str, command: &ServerCommand) {
+        self.set_tool_command(id, &command.text);
+        let mut rows = self.tool_calls.borrow_mut();
+        let Some(row) = rows.get_mut(id) else { return };
+        row.raw_command_seen |= command.from_raw_input;
+        if let Some(actions) = &row.command { actions.set_writing(is_writing(&row.status, row.raw_command_seen)); }
     }
 
     /// Set the text shown when tool call `id` is expanded (its command or

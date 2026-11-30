@@ -139,7 +139,7 @@ pub enum AgentEvent {
     /// update did not change them. Status: pending, in_progress, completed, failed.
     /// `command` is the shell command of an `execute` tool call that the
     /// agent runs in its own process (see [`execute_command`]).
-    ToolCall { id: String, title: String, status: String, command: Option<String> },
+    ToolCall { id: String, title: String, status: String, command: Option<ServerCommand> },
     /// The agent asks permission; answer with [`AgentCommand::Permission`].
     Permission { id: u64, title: String, options: Vec<PermissionChoice> },
     /// The turn ended with this stop reason (`EndTurn`, `Cancelled`, `Error`, ...).
@@ -317,6 +317,7 @@ fn _spawn_session(
         process: process.clone(),
         stop: stop_tx,
         receiver_gone: AtomicBool::new(false),
+        execute_calls: Mutex::new(ExecuteCalls::default()),
     });
     if program.trim().is_empty() {
         env.fail("The agent server command is empty: choose a server or set the command in Preferences".to_string());
@@ -598,6 +599,8 @@ struct SessionEnv {
     stop: async_channel::Sender<()>,
     /// Set once the loss of the events receiver was logged.
     receiver_gone: AtomicBool,
+    /// The tool calls known to be `execute` calls (see [`ExecuteCalls`]).
+    execute_calls: Mutex<ExecuteCalls>,
 }
 
 impl SessionEnv {
@@ -716,9 +719,69 @@ fn _status_name(status: ToolCallStatus) -> String {
     .to_string()
 }
 
-/// The generic title some servers give to their shell tool calls: it says
-/// nothing about the command, so it is never taken for one.
-const GENERIC_TITLE: &str = "Terminal";
+/// The generic titles servers give to their shell tool calls before the
+/// command is known ("Terminal" for claude-agent-acp, the tool name "bash"
+/// for pi-acp): they say nothing about the command, so they are never taken
+/// for one. Compared case-insensitively, after trimming.
+const GENERIC_TITLES: [&str; 2] = ["terminal", "bash"];
+
+/// Most execute tool calls remembered by [`ExecuteCalls`] at once.
+const MAX_EXECUTE_CALLS: usize = 256;
+
+/// The tool calls of the session known to be `execute` calls. Newer
+/// claude-agent-acp (0.113.0) sends `kind` only on the first `tool_call` and
+/// drops it from the updates that follow, so an update without a kind takes
+/// the kind remembered for its id. An id is forgotten when its call ends
+/// (completed or failed); when more than `MAX_EXECUTE_CALLS` are open the
+/// whole set is cleared (a call that never ends cannot grow it without
+/// bound; the worst effect is a row without buttons).
+#[derive(Default)]
+pub struct ExecuteCalls {
+    ids: std::collections::HashSet<String>,
+}
+
+impl ExecuteCalls {
+    /// The kind to use for an update of call `id`: `kind` when the update
+    /// carries one (and then remembered or forgotten as it says), else
+    /// `Execute` when `id` is a known execute call. `ended` forgets `id`
+    /// after this update.
+    pub fn kind_for(&mut self, id: &str, kind: Option<ToolKind>, ended: bool) -> Option<ToolKind> {
+        let resolved = match kind {
+            Some(kind) => Some(kind),
+            None if self.ids.contains(id) => Some(ToolKind::Execute),
+            None => None,
+        };
+        if resolved == Some(ToolKind::Execute) && !ended {
+            if self.ids.len() >= MAX_EXECUTE_CALLS && !self.ids.contains(id) { self.ids.clear(); }
+            self.ids.insert(id.to_string());
+        } else {
+            self.ids.remove(id);
+        }
+        resolved
+    }
+
+    /// How many calls are remembered.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+/// A command found in an execute tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerCommand {
+    /// The command text, whole and unchecked (untrusted).
+    pub text: String,
+    /// True when it came from the `raw_input` of the call (the server's
+    /// finished arguments); false when it is the title, which a server may
+    /// still be streaming.
+    pub from_raw_input: bool,
+}
+
+/// True for the status names of a call that ended.
+fn _is_ended(status: Option<ToolCallStatus>) -> bool {
+    matches!(status, Some(ToolCallStatus::Completed | ToolCallStatus::Failed))
+}
 
 /// The string under `key` of the JSON object `value`, when it is a string.
 fn _string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -742,24 +805,27 @@ fn _direct_command(value: &serde_json::Value) -> Option<&str> {
 /// else the command found in `raw_input` (see [`_raw_command`]), else the
 /// `title` when it is not empty and not the generic "Terminal". The text is
 /// returned whole and unchecked: the caller must treat it as untrusted.
-pub fn execute_command(kind: Option<ToolKind>, title: Option<&str>, raw_input: Option<&serde_json::Value>) -> Option<String> {
+pub fn execute_command(kind: Option<ToolKind>, title: Option<&str>, raw_input: Option<&serde_json::Value>) -> Option<ServerCommand> {
     if kind != Some(ToolKind::Execute) { return None; }
-    if let Some(command) = raw_input.and_then(_raw_command) { return Some(command.to_string()); }
-    title.filter(|t| !t.trim().is_empty() && *t != GENERIC_TITLE).map(String::from)
+    if let Some(command) = raw_input.and_then(_raw_command) { return Some(ServerCommand { text: command.to_string(), from_raw_input: true }); }
+    let title = title.filter(|t| !t.trim().is_empty() && !GENERIC_TITLES.iter().any(|g| t.trim().eq_ignore_ascii_case(g)))?;
+    Some(ServerCommand { text: title.to_string(), from_raw_input: false })
 }
 
 /// Maps a session update to an event; updates the sidebar does not show give `None`.
-fn _map_update(update: SessionUpdate) -> Option<AgentEvent> {
+fn _map_update(update: SessionUpdate, calls: &mut ExecuteCalls) -> Option<AgentEvent> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Text),
         SessionUpdate::AgentThoughtChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Thought),
         SessionUpdate::ToolCall(call) => {
-            let command = execute_command(Some(call.kind), Some(&call.title), call.raw_input.as_ref());
+            let kind = calls.kind_for(&call.tool_call_id.to_string(), Some(call.kind), _is_ended(Some(call.status)));
+            let command = execute_command(kind, Some(&call.title), call.raw_input.as_ref());
             Some(AgentEvent::ToolCall { id: call.tool_call_id.to_string(), title: call.title, status: _status_name(call.status), command })
         }
         SessionUpdate::ToolCallUpdate(update) => {
             let fields = update.fields;
-            let command = execute_command(fields.kind, fields.title.as_deref(), fields.raw_input.as_ref());
+            let kind = calls.kind_for(&update.tool_call_id.to_string(), fields.kind, _is_ended(fields.status));
+            let command = execute_command(kind, fields.title.as_deref(), fields.raw_input.as_ref());
             Some(AgentEvent::ToolCall {
                 id: update.tool_call_id.to_string(),
                 title: fields.title.unwrap_or_default(),
@@ -784,7 +850,7 @@ async fn _connect(
             {
                 let env = env.clone();
                 async move |notification: SessionNotification, _cx| {
-                    match _map_update(notification.update) {
+                    match _map_update(notification.update, &mut _lock(&env.execute_calls)) {
                         Some(event) => {
                             env.emit(event);
                         }
@@ -1030,60 +1096,109 @@ mod execute_command_tests {
 
     const EXEC: Option<ToolKind> = Some(ToolKind::Execute);
 
+    /// The command text only.
+    fn cmd(kind: Option<ToolKind>, title: Option<&str>, raw: Option<&serde_json::Value>) -> Option<String> {
+        execute_command(kind, title, raw).map(|c| c.text)
+    }
+
+    /// The command text only.
+    fn text(command: Option<ServerCommand>) -> Option<String> {
+        command.map(|c| c.text)
+    }
+
     #[test]
     fn claude_shape_takes_raw_input_command() {
-        assert_eq!(execute_command(EXEC, Some("ls -la"), Some(&json!({"command": "ls -la", "description": "list"}))), Some("ls -la".into()));
+        assert_eq!(cmd(EXEC, Some("ls -la"), Some(&json!({"command": "ls -la", "description": "list"}))), Some("ls -la".into()));
     }
 
     #[test]
     fn pi_shape_takes_cmd_over_the_generic_title() {
-        assert_eq!(execute_command(EXEC, Some("bash"), Some(&json!({"cmd": "git status"}))), Some("git status".into()));
+        assert_eq!(cmd(EXEC, Some("bash"), Some(&json!({"cmd": "git status"}))), Some("git status".into()));
     }
 
     #[test]
     fn nested_args_or_input_command_is_found() {
-        assert_eq!(execute_command(EXEC, Some("bash"), Some(&json!({"args": {"command": "a"}}))), Some("a".into()));
-        assert_eq!(execute_command(EXEC, Some("bash"), Some(&json!({"input": {"cmd": "b"}}))), Some("b".into()));
+        assert_eq!(cmd(EXEC, Some("bash"), Some(&json!({"args": {"command": "a"}}))), Some("a".into()));
+        assert_eq!(cmd(EXEC, Some("bash"), Some(&json!({"input": {"cmd": "b"}}))), Some("b".into()));
     }
 
     #[test]
     fn the_title_is_the_fallback() {
-        assert_eq!(execute_command(EXEC, Some("make test"), None), Some("make test".into()));
-        assert_eq!(execute_command(EXEC, Some("make test"), Some(&json!({"other": 1}))), Some("make test".into()));
+        assert_eq!(cmd(EXEC, Some("make test"), None), Some("make test".into()));
+        assert_eq!(cmd(EXEC, Some("make test"), Some(&json!({"other": 1}))), Some("make test".into()));
     }
 
     #[test]
     fn the_generic_or_empty_title_is_ignored() {
-        assert_eq!(execute_command(EXEC, Some("Terminal"), None), None);
-        assert_eq!(execute_command(EXEC, Some(""), None), None);
-        assert_eq!(execute_command(EXEC, None, None), None);
-        assert_eq!(execute_command(EXEC, Some("Terminal"), Some(&json!({"command": "ls"}))), Some("ls".into()));
+        assert_eq!(cmd(EXEC, Some("Terminal"), None), None);
+        assert_eq!(cmd(EXEC, Some(""), None), None);
+        assert_eq!(cmd(EXEC, None, None), None);
+        assert_eq!(cmd(EXEC, Some("Terminal"), Some(&json!({"command": "ls"}))), Some("ls".into()));
+    }
+
+    #[test]
+    fn pi_bash_title_is_generic_any_case() {
+        for title in ["bash", "Bash", " BASH ", "terminal", "TERMINAL"] {
+            assert_eq!(execute_command(EXEC, Some(title), None), None, "{title}");
+        }
+        assert_eq!(text(execute_command(EXEC, Some("bash -c ls"), None)), Some("bash -c ls".into()));
+    }
+
+    #[test]
+    fn the_source_tells_a_finished_command_from_a_title() {
+        let raw = execute_command(EXEC, Some("x"), Some(&json!({"command": "ls"}))).unwrap();
+        let title = execute_command(EXEC, Some("ls"), None).unwrap();
+        assert!(raw.from_raw_input);
+        assert!(!title.from_raw_input);
+    }
+
+    #[test]
+    fn an_update_without_a_kind_keeps_the_execute_kind_of_its_call() {
+        let mut calls = ExecuteCalls::default();
+        assert_eq!(calls.kind_for("a", Some(ToolKind::Execute), false), Some(ToolKind::Execute));
+        assert_eq!(calls.kind_for("a", None, false), Some(ToolKind::Execute));
+        assert_eq!(calls.kind_for("b", None, false), None);
+        assert_eq!(calls.kind_for("c", Some(ToolKind::Read), false), Some(ToolKind::Read));
+        assert_eq!(calls.kind_for("c", None, false), None);
+        // The end of the call forgets it.
+        assert_eq!(calls.kind_for("a", None, true), Some(ToolKind::Execute));
+        assert_eq!(calls.kind_for("a", None, false), None);
+        assert_eq!(calls.len(), 0);
+    }
+
+    #[test]
+    fn the_remembered_calls_are_bounded() {
+        let mut calls = ExecuteCalls::default();
+        for n in 0..(MAX_EXECUTE_CALLS * 3) {
+            calls.kind_for(&n.to_string(), Some(ToolKind::Execute), false);
+            assert!(calls.len() <= MAX_EXECUTE_CALLS);
+        }
     }
 
     #[test]
     fn a_kind_other_than_execute_gives_none() {
         for kind in [None, Some(ToolKind::Read), Some(ToolKind::Edit), Some(ToolKind::Search), Some(ToolKind::Other)] {
-            assert_eq!(execute_command(kind, Some("ls"), Some(&json!({"command": "ls"}))), None, "{kind:?}");
+            assert_eq!(cmd(kind, Some("ls"), Some(&json!({"command": "ls"}))), None, "{kind:?}");
         }
     }
 
     #[test]
     fn a_non_string_or_empty_command_is_ignored() {
-        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": 5}))), None);
-        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": ["ls"]}))), None);
-        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": ""}))), None);
-        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": "  ", "cmd": "ls"}))), Some("ls".into()));
-        assert_eq!(execute_command(EXEC, None, Some(&json!("ls"))), None);
+        assert_eq!(cmd(EXEC, None, Some(&json!({"command": 5}))), None);
+        assert_eq!(cmd(EXEC, None, Some(&json!({"command": ["ls"]}))), None);
+        assert_eq!(cmd(EXEC, None, Some(&json!({"command": ""}))), None);
+        assert_eq!(cmd(EXEC, None, Some(&json!({"command": "  ", "cmd": "ls"}))), Some("ls".into()));
+        assert_eq!(cmd(EXEC, None, Some(&json!("ls"))), None);
     }
 
     #[test]
     fn a_very_long_command_is_kept_whole() {
         let long = "x".repeat(100_000);
-        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": long}))), Some(long));
+        assert_eq!(cmd(EXEC, None, Some(&json!({"command": long}))), Some(long));
     }
 
     #[test]
     fn control_characters_are_returned_as_they_are() {
-        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": "echo \u{7}x"}))), Some("echo \u{7}x".into()));
+        assert_eq!(cmd(EXEC, None, Some(&json!({"command": "echo \u{7}x"}))), Some("echo \u{7}x".into()));
     }
 }

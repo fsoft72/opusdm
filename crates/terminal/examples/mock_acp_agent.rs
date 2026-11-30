@@ -12,12 +12,14 @@
 //! - `terminal-line <shell line>`: the same with the whole line as `command`.
 //! - `terminal-file <path>`: the same with the whole content of the file as
 //!   `command` (newlines, tabs, quotes, any size; for the command rows).
-//! - `claude-bash <shell line>` / `claude-bash-file <path>`: like claude-agent-acp
-//!   running its own bash: an `execute` tool call whose title is the command and
-//!   whose `rawInput` is `{"command": ...}` (pending), then an update to
-//!   completed. Nothing runs: the real servers use their own hidden process.
-//! - `pi-bash <shell line>` / `pi-bash-file <path>`: like pi-acp: an `execute`
-//!   tool call titled `bash` with `rawInput` `{"cmd": ...}`, then completed.
+//! - `claude-bash <shell line>` / `claude-bash-file <path>` / `claude-bash-slow`
+//!   (3 s between steps): the shell tool call as claude-agent-acp 0.113.0 sends
+//!   it (`Terminal`, execute, empty rawInput; then an update with the command
+//!   as title and rawInput and NO kind; then completed). `claude-bash-v73` is
+//!   the 0.73.0 shape (one call with kind, title and rawInput).
+//! - `pi-bash <shell line>` / `pi-bash-file <path>` / `pi-bash-slow`: as pi-acp
+//!   0.0.34 sends it (no rawInput; title `bash`, a half-streamed title, the full
+//!   title, completed). Nothing runs: the real servers use their own process.
 //! - `read-file <path>`: a `read` tool call (not a command) titled `Read <path>`.
 //! - `read <path>` / `write <path>`: asks the client to read or write the file
 //!   and streams `read: <content>`, `written` or `refused: <error>`.
@@ -386,16 +388,59 @@ async fn run_terminal(connection: &ConnectionTo<Client>, session_id: &SessionId,
     say(connection, session_id, &format!("exit {code}: {}", output.output))
 }
 
-/// The `claude-bash` and `pi-bash` behaviours: an execute tool call with the
-/// shape of the real server (`title`, `raw_input`), then completed.
-fn server_bash(connection: &ConnectionTo<Client>, session_id: &SessionId, title: &str, raw_input: serde_json::Value) -> Result<()> {
+/// Pause between the steps of the `-slow` shell behaviours, in milliseconds.
+const SLOW_PAUSE_MS: u64 = 3000;
+
+/// The wire shapes of the shell tool calls of the real servers.
+#[derive(Clone, Copy)]
+enum BashShape {
+    /// claude-agent-acp 0.113.0: `tool_call` {title "Terminal", kind execute,
+    /// rawInput {}}, then an update {title = command, rawInput {command}} WITHOUT
+    /// a kind (its field tracker drops unchanged fields), then completed.
+    Claude113,
+    /// claude-agent-acp 0.73.0: one `tool_call` with kind, title = command and
+    /// rawInput {command}, then completed.
+    Claude73,
+    /// pi-acp 0.0.34: no rawInput ever; `tool_call` titled "bash", an update
+    /// with a half-streamed title, an update with the full title (kind execute
+    /// on each), then completed.
+    Pi,
+}
+
+/// Sends one `tool_call_update` of the shell call `id`.
+fn bash_update(connection: &ConnectionTo<Client>, session_id: &SessionId, id: &str, fields: ToolCallUpdateFields) -> Result<()> {
+    let update = ToolCallUpdate::new(id.to_string(), fields);
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCallUpdate(update)))
+}
+
+/// The `claude-bash` and `pi-bash` behaviours: a shell tool call with the
+/// wire shape of the real server (see [`BashShape`]), `pause_ms` between the
+/// steps. Nothing runs: the real servers use their own hidden process.
+async fn server_bash(connection: &ConnectionTo<Client>, session_id: &SessionId, shape: BashShape, command: &str, pause_ms: u64) -> Result<()> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let id = format!("srv-bash-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let id = id.as_str();
-    let call = ToolCall::new(id.to_string(), title.to_string()).kind(ToolKind::Execute).status(ToolCallStatus::Pending).raw_input(raw_input);
-    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
-    let update = ToolCallUpdate::new(id.to_string(), ToolCallUpdateFields::new().status(ToolCallStatus::Completed));
-    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCallUpdate(update)))
+    let first = match shape {
+        BashShape::Claude113 => ToolCall::new(id.clone(), "Terminal").kind(ToolKind::Execute).status(ToolCallStatus::Pending).raw_input(serde_json::json!({})),
+        BashShape::Claude73 => ToolCall::new(id.clone(), command.to_string()).kind(ToolKind::Execute).status(ToolCallStatus::Pending).raw_input(serde_json::json!({ "command": command })),
+        BashShape::Pi => ToolCall::new(id.clone(), "bash").kind(ToolKind::Execute).status(ToolCallStatus::Pending),
+    };
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(first)))?;
+    pause(pause_ms).await;
+    match shape {
+        BashShape::Claude113 => {
+            let fields = ToolCallUpdateFields::new().title(command.to_string()).raw_input(serde_json::json!({ "command": command }));
+            bash_update(connection, session_id, &id, fields)?;
+        }
+        BashShape::Claude73 => {}
+        BashShape::Pi => {
+            let half: String = command.chars().take(command.chars().count() / 2).collect();
+            bash_update(connection, session_id, &id, ToolCallUpdateFields::new().title(half).kind(ToolKind::Execute).status(ToolCallStatus::Pending))?;
+            pause(pause_ms).await;
+            bash_update(connection, session_id, &id, ToolCallUpdateFields::new().title(command.to_string()).kind(ToolKind::Execute).status(ToolCallStatus::InProgress))?;
+        }
+    }
+    pause(pause_ms).await;
+    bash_update(connection, session_id, &id, ToolCallUpdateFields::new().status(ToolCallStatus::Completed))
 }
 
 /// The command of a `*-bash` prompt: the line, or the content of the file for
@@ -439,11 +484,11 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             Ok(command) => run_terminal(&connection, &session_id, command, Vec::new()).await?,
             Err(err) => say(&connection, &session_id, &format!("cannot read the command file: {err}"))?,
         },
-        "claude-bash" | "claude-bash-file" | "pi-bash" | "pi-bash-file" => {
-            let claude = verb.starts_with("claude");
+        "claude-bash" | "claude-bash-file" | "claude-bash-v73" | "pi-bash" | "pi-bash-file" | "pi-bash-slow" | "claude-bash-slow" => {
+            let shape = if verb.starts_with("pi") { BashShape::Pi } else if verb.ends_with("-v73") { BashShape::Claude73 } else { BashShape::Claude113 };
+            let pause = if verb.ends_with("-slow") { SLOW_PAUSE_MS } else { 0 };
             match bash_command(verb.ends_with("-file"), &rest) {
-                Ok(command) if claude => server_bash(&connection, &session_id, &command, serde_json::json!({ "command": command }))?,
-                Ok(command) => server_bash(&connection, &session_id, "bash", serde_json::json!({ "cmd": command }))?,
+                Ok(command) => server_bash(&connection, &session_id, shape, &command, pause).await?,
                 Err(err) => say(&connection, &session_id, &err)?,
             }
         }

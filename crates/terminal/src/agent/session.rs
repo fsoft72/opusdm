@@ -554,7 +554,7 @@ impl Session {
             AgentEvent::Thought(text) => self.sidebar.append_thought_text(&text),
             AgentEvent::ToolCall { id, title, status, command } => {
                 self.sidebar.set_tool_call(&id, &title, &status);
-                if let Some(command) = command { self.sidebar.set_tool_command(&id, &command); }
+                if let Some(command) = command { self.sidebar.set_server_command(&id, &command); }
             }
             AgentEvent::Permission { id, title, options } => self._on_permission(id, title, options),
             AgentEvent::TurnEnded(reason) => {
