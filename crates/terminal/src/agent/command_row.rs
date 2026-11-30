@@ -10,6 +10,7 @@
 //! keeps a row, the sidebar or the window alive.
 
 use crate::agent::sidebar::display_text;
+use crate::agent::text::is_unsafe_char;
 use gtk4 as gtk;
 use gtk::glib;
 use gtk::prelude::*;
@@ -34,6 +35,9 @@ const SHOW_LABEL: &str = "show";
 
 /// Tooltip (and accessible description) of the copy button.
 const COPY_TOOLTIP: &str = "Copy the command";
+
+/// Tooltip of the copy button of a command that holds control characters.
+const COPY_REFUSED_TOOLTIP: &str = "The command contains control characters and cannot be copied";
 
 /// Tooltip (and accessible description) of the show button.
 const SHOW_TOOLTIP: &str = "Show the whole command";
@@ -78,6 +82,14 @@ pub fn command_heading(command: &str) -> String {
     }
 }
 
+/// True when `command` may be put in the clipboard: it holds no character of
+/// [`is_unsafe_char`] (a pasted escape sequence or CR could act in a terminal).
+/// Commands of our own `terminal/create` path were already checked by
+/// `exec::check_command`; the server's own tool calls were not.
+pub fn copy_allowed(command: &str) -> bool {
+    !command.chars().any(is_unsafe_char)
+}
+
 /// The size (width, height) in pixels of the popover that shows `text`:
 /// grown with the longest line and the number of lines, clamped to
 /// 520x320 (and never below a small minimum), so a long text scrolls.
@@ -93,20 +105,35 @@ pub fn popover_size(text: &str) -> (i32, i32) {
 pub struct CommandActions {
     /// The command the buttons act on: the exact text the agent sent.
     command: Rc<RefCell<String>>,
+    /// The copy button, insensitive while the command cannot be copied.
+    copy: gtk::Button,
 }
 
 impl CommandActions {
     /// Create the two buttons for `command` and append them to `header`.
     pub fn new(header: &gtk::Box, command: &str) -> Self {
         let command = Rc::new(RefCell::new(command.to_string()));
-        header.append(&_copy_button(&command));
+        let copy = _copy_button(&command);
+        header.append(&copy);
         header.append(&_show_button(&command));
-        Self { command }
+        let actions = Self { command, copy };
+        actions._refresh_copy();
+        actions
     }
 
-    /// Replace the command the buttons act on.
+    /// Replace the command the buttons act on. The buttons are the same ones:
+    /// none is added.
     pub fn set_command(&self, command: &str) {
         *self.command.borrow_mut() = command.to_string();
+        self._refresh_copy();
+    }
+
+    /// Make the copy button sensitive (with its normal tooltip) or not (with
+    /// the refusal tooltip) according to [`copy_allowed`].
+    fn _refresh_copy(&self) {
+        let allowed = copy_allowed(&self.command.borrow());
+        self.copy.set_sensitive(allowed);
+        self.copy.set_tooltip_text(Some(if allowed { COPY_TOOLTIP } else { COPY_REFUSED_TOOLTIP }));
     }
 }
 
@@ -129,6 +156,10 @@ fn _copy_button(command: &Rc<RefCell<String>>) -> gtk::Button {
     let command = Rc::clone(command);
     let pending = Rc::clone(&timer);
     button.connect_clicked(move |button| {
+        if !copy_allowed(&command.borrow()) {
+            opusdm_ipc::err_log!(TAG, "agent sidebar: copy refused, the command holds control characters");
+            return;
+        }
         button.display().clipboard().set_text(&command.borrow());
         button.set_label(COPIED_LABEL);
         if let Some(old) = pending.take() { old.remove(); }
@@ -238,6 +269,21 @@ mod tests {
     fn a_very_long_line_is_left_whole() {
         let long = "x".repeat(10_000);
         assert_eq!(command_heading(&long), format!("$ {long}"));
+    }
+
+    #[test]
+    fn a_safe_command_may_be_copied() {
+        assert!(copy_allowed("ls -la"));
+        assert!(copy_allowed("echo a\n\tb\n"));
+        assert!(copy_allowed("echo \"è 日本 \u{1f600}\""));
+        assert!(copy_allowed(""));
+    }
+
+    #[test]
+    fn a_command_with_control_characters_may_not_be_copied() {
+        for bad in ["echo \u{7}x", "a\rb", "\u{1b}[2J", "a\0b", "a\u{7f}", "a\u{85}", "a\u{202e}b", "ok\nbut\u{8}"] {
+            assert!(!copy_allowed(bad), "{bad:?}");
+        }
     }
 
     #[test]

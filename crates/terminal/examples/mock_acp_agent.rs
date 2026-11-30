@@ -12,6 +12,13 @@
 //! - `terminal-line <shell line>`: the same with the whole line as `command`.
 //! - `terminal-file <path>`: the same with the whole content of the file as
 //!   `command` (newlines, tabs, quotes, any size; for the command rows).
+//! - `claude-bash <shell line>` / `claude-bash-file <path>`: like claude-agent-acp
+//!   running its own bash: an `execute` tool call whose title is the command and
+//!   whose `rawInput` is `{"command": ...}` (pending), then an update to
+//!   completed. Nothing runs: the real servers use their own hidden process.
+//! - `pi-bash <shell line>` / `pi-bash-file <path>`: like pi-acp: an `execute`
+//!   tool call titled `bash` with `rawInput` `{"cmd": ...}`, then completed.
+//! - `read-file <path>`: a `read` tool call (not a command) titled `Read <path>`.
 //! - `read <path>` / `write <path>`: asks the client to read or write the file
 //!   and streams `read: <content>`, `written` or `refused: <error>`.
 //! - `slow`: streams `slow` and waits for `session/cancel`, then ends the turn
@@ -75,7 +82,7 @@ use agent_client_protocol::schema::v1::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateTerminalRequest, InitializeRequest, InitializeResponse,
     KillTerminalRequest, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
     ReleaseTerminalRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TerminalOutputRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, WaitForTerminalExitRequest,
+    TerminalOutputRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, ToolCallUpdateFields, WaitForTerminalExitRequest,
     WriteTextFileRequest,
 };
 use agent_client_protocol::{Agent, ConnectionTo, Client, Result, Stdio};
@@ -379,6 +386,25 @@ async fn run_terminal(connection: &ConnectionTo<Client>, session_id: &SessionId,
     say(connection, session_id, &format!("exit {code}: {}", output.output))
 }
 
+/// The `claude-bash` and `pi-bash` behaviours: an execute tool call with the
+/// shape of the real server (`title`, `raw_input`), then completed.
+fn server_bash(connection: &ConnectionTo<Client>, session_id: &SessionId, title: &str, raw_input: serde_json::Value) -> Result<()> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let id = format!("srv-bash-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let id = id.as_str();
+    let call = ToolCall::new(id.to_string(), title.to_string()).kind(ToolKind::Execute).status(ToolCallStatus::Pending).raw_input(raw_input);
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
+    let update = ToolCallUpdate::new(id.to_string(), ToolCallUpdateFields::new().status(ToolCallStatus::Completed));
+    connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCallUpdate(update)))
+}
+
+/// The command of a `*-bash` prompt: the line, or the content of the file for
+/// the `-file` verbs.
+fn bash_command(file: bool, rest: &[String]) -> std::result::Result<String, String> {
+    if !file { return Ok(rest.join(" ")); }
+    std::fs::read_to_string(rest.join(" ")).map_err(|err| format!("cannot read the command file: {err}"))
+}
+
 /// The `read` behaviour.
 async fn read_file(connection: &ConnectionTo<Client>, session_id: &SessionId, path: &str) -> Result<()> {
     match connection.send_request(ReadTextFileRequest::new(session_id.clone(), path)).block_task().await {
@@ -413,6 +439,19 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             Ok(command) => run_terminal(&connection, &session_id, command, Vec::new()).await?,
             Err(err) => say(&connection, &session_id, &format!("cannot read the command file: {err}"))?,
         },
+        "claude-bash" | "claude-bash-file" | "pi-bash" | "pi-bash-file" => {
+            let claude = verb.starts_with("claude");
+            match bash_command(verb.ends_with("-file"), &rest) {
+                Ok(command) if claude => server_bash(&connection, &session_id, &command, serde_json::json!({ "command": command }))?,
+                Ok(command) => server_bash(&connection, &session_id, "bash", serde_json::json!({ "cmd": command }))?,
+                Err(err) => say(&connection, &session_id, &err)?,
+            }
+        }
+        "read-file" => {
+            let path = rest.join(" ");
+            let call = ToolCall::new(format!("srv-read-{path}"), format!("Read {path}")).kind(ToolKind::Read).status(ToolCallStatus::Completed);
+            connection.send_notification(SessionNotification::new(session_id.clone(), SessionUpdate::ToolCall(call)))?;
+        }
         "read" => read_file(&connection, &session_id, &rest.join(" ")).await?,
         "terminal-then-read" if !rest.is_empty() => {
             run_terminal(&connection, &session_id, rest[1..].join(" "), Vec::new()).await?;

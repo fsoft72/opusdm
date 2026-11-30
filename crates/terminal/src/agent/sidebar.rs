@@ -793,7 +793,8 @@ impl Sidebar {
     /// the one shown.
     pub fn set_tool_call(&self, id: &str, title: &str, status: &str) {
         if let Some(row) = self.tool_calls.borrow_mut().get_mut(id) {
-            if !title.is_empty() { row.title = title.to_string(); }
+            // A command row keeps its command heading: a later title ("bash") must not replace it.
+            if !title.is_empty() && row.command.is_none() { row.title = title.to_string(); }
             if !status.is_empty() { row.status = status.to_string(); }
             _set_heading(&row.heading, &_tool_label(&row.title, &row.status));
             return;
@@ -825,7 +826,11 @@ impl Sidebar {
     /// monospace font, the heading shows the first line of `command`, and the
     /// row gets a "copy" and a "show" button that act on the whole `command`,
     /// byte for byte (the command check refuses control characters other
-    /// than tab and newline, so the text drawn is the text sent). Logged when
+    /// than tab and newline, so the text drawn is the text sent; for the
+    /// server's own commands the "copy" button refuses a command with control
+    /// characters, see `copy_allowed`). Called again for the same row (an
+    /// update of the same tool call) it only replaces the stored command and
+    /// the heading: the buttons are never rebuilt nor duplicated. Logged when
     /// the tool call is unknown.
     pub fn set_tool_command(&self, id: &str, command: &str) {
         let mut rows = self.tool_calls.borrow_mut();

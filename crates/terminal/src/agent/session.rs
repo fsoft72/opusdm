@@ -552,7 +552,10 @@ impl Session {
             AgentEvent::Status(status) => self._on_status(status),
             AgentEvent::Text(text) => self.sidebar.append_agent_text(&text),
             AgentEvent::Thought(text) => self.sidebar.append_thought_text(&text),
-            AgentEvent::ToolCall { id, title, status } => self.sidebar.set_tool_call(&id, &title, &status),
+            AgentEvent::ToolCall { id, title, status, command } => {
+                self.sidebar.set_tool_call(&id, &title, &status);
+                if let Some(command) = command { self.sidebar.set_tool_command(&id, &command); }
+            }
             AgentEvent::Permission { id, title, options } => self._on_permission(id, title, options),
             AgentEvent::TurnEnded(reason) => {
                 opusdm_ipc::debug_log!(TAG, "agent: turn ended ({reason}); {} conversation rows, {} terminals", self.sidebar.row_count(), self.slots.borrow().len());

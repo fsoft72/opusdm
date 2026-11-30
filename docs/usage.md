@@ -1019,7 +1019,21 @@ split panes in the style of Terminator.
     when long; Escape or a click outside closes it). The buttons never widen the column: a long
     command is cut with `...` in the row. A command the terminal refuses (too long, or with a
     control character) gets only an error row, with no buttons; when a command fails, the error
-    row shows it in a monospace font. The title of a permission question is shown as the server
+    row shows it in a monospace font.
+  - **Commands the agent runs by itself:** real servers (Claude Code and pi through their ACP
+    adapters) usually do not ask this terminal to run commands: they run their shell commands in
+    their own hidden process and only announce them in the sidebar as ordinary tool rows. The rows
+    of those commands get the same monospace font and the same **copy** and **show** buttons. These
+    commands run in the agent's own process, NOT in your terminal: you do not see them typed at
+    your prompt, and your shell's `cd`, variables and aliases are not involved. Only an agent that
+    asks this terminal to run a command (the ACP `terminal/create` request) runs it in the active
+    shell, as described above. The server's own commands are not checked by this terminal, so
+    **copy** is disabled (tooltip "The command contains control characters and cannot be copied")
+    for a command with control characters (an escape sequence, a carriage return, a bell and the
+    like; tab and newline are fine), and **show** displays such a command with each of those
+    characters replaced by a visible replacement mark. Other tool rows (reading, editing,
+    searching) are unchanged.
+  - **Permission questions:** the title of a permission question is shown as the server
     sent it (not monospace).
   - **Working directory:** the agent is told to work only in the directory of the active
     shell (the terminal it uses) and to stop and ask you before it reads, writes or runs anything

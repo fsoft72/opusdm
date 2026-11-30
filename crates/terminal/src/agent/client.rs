@@ -35,7 +35,7 @@ use agent_client_protocol::schema::v1::{
     KillTerminalRequest, KillTerminalResponse, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
     ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionNotification, SessionUpdate, StopReason, TerminalExitStatus, TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
-    ToolCallStatus, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
+    ToolCallStatus, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{is_incoming_transport_closed, AcpAgent, AcpAgentConfig, Agent, ByteStreams, Client, ConnectionTo, Error as AcpError};
@@ -137,7 +137,9 @@ pub enum AgentEvent {
     Thought(String),
     /// A tool call or its update; `title` or `status` are empty when the
     /// update did not change them. Status: pending, in_progress, completed, failed.
-    ToolCall { id: String, title: String, status: String },
+    /// `command` is the shell command of an `execute` tool call that the
+    /// agent runs in its own process (see [`execute_command`]).
+    ToolCall { id: String, title: String, status: String, command: Option<String> },
     /// The agent asks permission; answer with [`AgentCommand::Permission`].
     Permission { id: u64, title: String, options: Vec<PermissionChoice> },
     /// The turn ended with this stop reason (`EndTurn`, `Cancelled`, `Error`, ...).
@@ -714,17 +716,57 @@ fn _status_name(status: ToolCallStatus) -> String {
     .to_string()
 }
 
+/// The generic title some servers give to their shell tool calls: it says
+/// nothing about the command, so it is never taken for one.
+const GENERIC_TITLE: &str = "Terminal";
+
+/// The string under `key` of the JSON object `value`, when it is a string.
+fn _string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str()
+}
+
+/// The command text found in the `raw_input` of a tool call: a string
+/// `command` or `cmd`, at the top or one level deep in `args` or `input`
+/// (as pi-acp extracts it). Empty strings and non-strings are ignored.
+fn _raw_command(raw: &serde_json::Value) -> Option<&str> {
+    _direct_command(raw).or_else(|| ["args", "input"].iter().find_map(|key| raw.get(key).and_then(_direct_command)))
+}
+
+/// A non-blank string `command` or `cmd` of the JSON object `value`.
+fn _direct_command(value: &serde_json::Value) -> Option<&str> {
+    ["command", "cmd"].iter().filter_map(|key| _string_field(value, key)).find(|c| !c.trim().is_empty())
+}
+
+/// The shell command of a tool call that the server runs in its own process
+/// (it never calls `terminal/create`): `None` unless `kind` is `Execute`;
+/// else the command found in `raw_input` (see [`_raw_command`]), else the
+/// `title` when it is not empty and not the generic "Terminal". The text is
+/// returned whole and unchecked: the caller must treat it as untrusted.
+pub fn execute_command(kind: Option<ToolKind>, title: Option<&str>, raw_input: Option<&serde_json::Value>) -> Option<String> {
+    if kind != Some(ToolKind::Execute) { return None; }
+    if let Some(command) = raw_input.and_then(_raw_command) { return Some(command.to_string()); }
+    title.filter(|t| !t.trim().is_empty() && *t != GENERIC_TITLE).map(String::from)
+}
+
 /// Maps a session update to an event; updates the sidebar does not show give `None`.
 fn _map_update(update: SessionUpdate) -> Option<AgentEvent> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Text),
         SessionUpdate::AgentThoughtChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Thought),
-        SessionUpdate::ToolCall(call) => Some(AgentEvent::ToolCall { id: call.tool_call_id.to_string(), title: call.title, status: _status_name(call.status) }),
-        SessionUpdate::ToolCallUpdate(update) => Some(AgentEvent::ToolCall {
-            id: update.tool_call_id.to_string(),
-            title: update.fields.title.unwrap_or_default(),
-            status: update.fields.status.map(_status_name).unwrap_or_default(),
-        }),
+        SessionUpdate::ToolCall(call) => {
+            let command = execute_command(Some(call.kind), Some(&call.title), call.raw_input.as_ref());
+            Some(AgentEvent::ToolCall { id: call.tool_call_id.to_string(), title: call.title, status: _status_name(call.status), command })
+        }
+        SessionUpdate::ToolCallUpdate(update) => {
+            let fields = update.fields;
+            let command = execute_command(fields.kind, fields.title.as_deref(), fields.raw_input.as_ref());
+            Some(AgentEvent::ToolCall {
+                id: update.tool_call_id.to_string(),
+                title: fields.title.unwrap_or_default(),
+                status: fields.status.map(_status_name).unwrap_or_default(),
+                command,
+            })
+        }
         _ => None,
     }
 }
@@ -980,3 +1022,68 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod client_tests;
+
+#[cfg(test)]
+mod execute_command_tests {
+    use super::*;
+    use serde_json::json;
+
+    const EXEC: Option<ToolKind> = Some(ToolKind::Execute);
+
+    #[test]
+    fn claude_shape_takes_raw_input_command() {
+        assert_eq!(execute_command(EXEC, Some("ls -la"), Some(&json!({"command": "ls -la", "description": "list"}))), Some("ls -la".into()));
+    }
+
+    #[test]
+    fn pi_shape_takes_cmd_over_the_generic_title() {
+        assert_eq!(execute_command(EXEC, Some("bash"), Some(&json!({"cmd": "git status"}))), Some("git status".into()));
+    }
+
+    #[test]
+    fn nested_args_or_input_command_is_found() {
+        assert_eq!(execute_command(EXEC, Some("bash"), Some(&json!({"args": {"command": "a"}}))), Some("a".into()));
+        assert_eq!(execute_command(EXEC, Some("bash"), Some(&json!({"input": {"cmd": "b"}}))), Some("b".into()));
+    }
+
+    #[test]
+    fn the_title_is_the_fallback() {
+        assert_eq!(execute_command(EXEC, Some("make test"), None), Some("make test".into()));
+        assert_eq!(execute_command(EXEC, Some("make test"), Some(&json!({"other": 1}))), Some("make test".into()));
+    }
+
+    #[test]
+    fn the_generic_or_empty_title_is_ignored() {
+        assert_eq!(execute_command(EXEC, Some("Terminal"), None), None);
+        assert_eq!(execute_command(EXEC, Some(""), None), None);
+        assert_eq!(execute_command(EXEC, None, None), None);
+        assert_eq!(execute_command(EXEC, Some("Terminal"), Some(&json!({"command": "ls"}))), Some("ls".into()));
+    }
+
+    #[test]
+    fn a_kind_other_than_execute_gives_none() {
+        for kind in [None, Some(ToolKind::Read), Some(ToolKind::Edit), Some(ToolKind::Search), Some(ToolKind::Other)] {
+            assert_eq!(execute_command(kind, Some("ls"), Some(&json!({"command": "ls"}))), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_string_or_empty_command_is_ignored() {
+        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": 5}))), None);
+        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": ["ls"]}))), None);
+        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": ""}))), None);
+        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": "  ", "cmd": "ls"}))), Some("ls".into()));
+        assert_eq!(execute_command(EXEC, None, Some(&json!("ls"))), None);
+    }
+
+    #[test]
+    fn a_very_long_command_is_kept_whole() {
+        let long = "x".repeat(100_000);
+        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": long}))), Some(long));
+    }
+
+    #[test]
+    fn control_characters_are_returned_as_they_are() {
+        assert_eq!(execute_command(EXEC, None, Some(&json!({"command": "echo \u{7}x"}))), Some("echo \u{7}x".into()));
+    }
+}

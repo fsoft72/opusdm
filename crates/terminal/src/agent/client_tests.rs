@@ -565,3 +565,38 @@ fn the_file_root_follows_the_active_directory() {
     assert_eq!(wait_text(&rig.handle), "read: new text");
     wait_turn_end(&rig.handle);
 }
+
+/// The tool call events of one turn: (id, title, status, command), in order.
+fn tool_events(prompt: &str) -> Vec<(String, String, String, Option<String>)> {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt(prompt.into()));
+    let mut events = Vec::new();
+    loop {
+        match try_next(&rig.handle, EVENT_TIMEOUT).expect("timed out in the tool call turn") {
+            AgentEvent::ToolCall { id, title, status, command } => events.push((id, title, status, command)),
+            AgentEvent::TurnEnded(_) => return events,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_claude_shaped_execute_call_carries_its_command_once() {
+    let events = tool_events("claude-bash ls -la /tmp");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0], ("srv-bash-1".into(), "ls -la /tmp".into(), "pending".into(), Some("ls -la /tmp".into())));
+    assert_eq!(events[1], ("srv-bash-1".into(), String::new(), "completed".into(), None));
+}
+
+#[test]
+fn a_pi_shaped_execute_call_takes_the_command_from_cmd() {
+    let events = tool_events("pi-bash git status");
+    assert_eq!(events[0], ("srv-bash-1".into(), "bash".into(), "pending".into(), Some("git status".into())));
+    assert_eq!(events[1].3, None);
+}
+
+#[test]
+fn a_read_tool_call_has_no_command() {
+    let events = tool_events("read-file /etc/hostname");
+    assert_eq!(events, vec![("srv-read-/etc/hostname".into(), "Read /etc/hostname".into(), "completed".into(), None)]);
+}
