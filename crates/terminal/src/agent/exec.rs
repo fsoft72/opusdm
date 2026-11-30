@@ -72,7 +72,7 @@ pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
 /// Polls in a row with the prompt free again, after the command was seen
 /// running, before a run with no exit code counts as abandoned (see
-/// `AbandonWatch`). Three polls: 600 ms, well after the helper's message
+/// `RunWatch`). Three polls: 600 ms, well after the helper's message
 /// of a command that ended normally.
 const ABANDON_POLLS: u32 = 3;
 
@@ -81,6 +81,16 @@ pub const ABANDONED_EXIT_CODE: i32 = 130;
 
 /// Line added to the output of an abandoned run.
 pub const ABANDONED_NOTE: &str = "[the shell gave the prompt back without an exit code: the command was interrupted (Ctrl+C) or abandoned; 130 assumed]";
+
+/// Polls in a row with the prompt free, counted from the first poll after
+/// `Bridge::interrupt`, before a killed run with no exit code ends: the
+/// two-poll rule of the prompt (400 ms), then `_settle` as for every run.
+/// The prompt need not have been seen busy: a line the shell abandoned at
+/// once (an open quote left in PS2, a syntax error) never looks busy.
+const KILLED_POLLS: u32 = 2;
+
+/// Line added to the output of a killed run that gave no exit code.
+pub const KILLED_NOTE: &str = "[the command was interrupted (Ctrl+C sent by the agent's kill); the shell gave no exit code, 130 assumed]";
 
 /// Rows after the expected end of the echo where the helper marker may still
 /// be found (a shell may break the echo in a different place).
@@ -147,6 +157,9 @@ pub struct TermState {
     /// Held by the `Bridge::run` of this terminal for its whole run, so runs
     /// on one terminal take turns.
     run_lock: futures::lock::Mutex<()>,
+    /// Set by `Bridge::interrupt` while a run is typed; cleared when the
+    /// next run is typed. Only the run holding `run_lock` reads it.
+    interrupted: Cell<bool>,
 }
 
 /// The agent state of `term`, `None` when `attach` was never called on it.
@@ -231,30 +244,57 @@ fn _pty_canonical(term: &vte4::Terminal) -> Option<bool> {
     _is_canonical(pty.fd().as_raw_fd()).inspect_err(|e| opusdm_ipc::err_log!(TAG, "agent: {e}")).ok()
 }
 
-/// Watches for a run whose line the shell abandoned: after Ctrl+C bash
-/// drops the rest of the typed list, so the helper trailer never runs and
-/// no exit code comes. The run counts as abandoned once the prompt was
-/// seen busy (the command ran) and then free on `ABANDON_POLLS` polls in a
-/// row. Not caught: a line abandoned before any poll saw it busy (a syntax
-/// error is reported by the shell at once); such a run still waits for the
-/// caller's kill or timeout.
-#[derive(Debug, Default)]
-struct AbandonWatch {
-    seen_busy: bool,
-    streak: u32,
+/// How a typed run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunEnd {
+    /// The helper reported this exit code.
+    Done(i32),
+    /// No exit code: the shell gave the prompt back after the command was
+    /// seen running (the owner's Ctrl+C makes bash drop the rest of the
+    /// typed list, helper included).
+    Abandoned,
+    /// No exit code after `Bridge::interrupt` (the agent's kill).
+    Killed,
 }
 
-impl AbandonWatch {
-    /// Account for one poll; true once the run counts as abandoned.
-    fn observe(&mut self, free: bool) -> bool {
+/// Decides, poll after poll, when a typed run ended.
+///
+/// - An exit code ends it at once, whatever else is seen (it wins).
+/// - Interrupted (the agent's kill): ends after `KILLED_POLLS` free polls
+///   counted from the first poll after the interrupt, busy or not before.
+/// - Otherwise: ends as abandoned once the prompt was seen busy (the
+///   command ran) and then free on `ABANDON_POLLS` polls in a row. A run
+///   never seen busy does not end (a slow command can look quiet: a shell
+///   builtin, a prompt that is still being read).
+#[derive(Debug, Default)]
+struct RunWatch {
+    seen_busy: bool,
+    streak: u32,
+    /// The interrupt was seen; `streak` counts from there.
+    kill_seen: bool,
+}
+
+impl RunWatch {
+    /// Account for one poll: `done` is the exit code if it came, `free`
+    /// whether the prompt is free now, `interrupted` whether the run was
+    /// interrupted. `Some` once the run ended.
+    fn poll(&mut self, done: Option<i32>, free: bool, interrupted: bool) -> Option<RunEnd> {
+        if let Some(code) = done { return Some(RunEnd::Done(code)); }
+        if interrupted && !self.kill_seen {
+            // The Ctrl+C may not be handled yet: count from the next poll.
+            self.kill_seen = true;
+            self.streak = 0;
+            return None;
+        }
         if !free {
             self.seen_busy = true;
             self.streak = 0;
-            return false;
+            return None;
         }
-        if !self.seen_busy { return false; }
         self.streak += 1;
-        self.streak >= ABANDON_POLLS
+        if self.kill_seen && self.streak >= KILLED_POLLS { return Some(RunEnd::Killed); }
+        if self.seen_busy && self.streak >= ABANDON_POLLS { return Some(RunEnd::Abandoned); }
+        None
     }
 }
 
@@ -419,7 +459,13 @@ impl Bridge {
     }
 
     /// Send Ctrl+C to `term` (to stop a command started by `run`).
+    /// The run typed on `term` then ends after a few free polls even if the
+    /// shell never looked busy (see `RunWatch`).
     pub fn interrupt(&self, term: &vte4::Terminal) {
+        match state(term) {
+            Some(state) => state.interrupted.set(true),
+            None => opusdm_ipc::err_log!(TAG, "agent: interrupt of a terminal with no agent state, Ctrl+C sent anyway"),
+        }
         term.feed_child(b"\x03");
     }
 
@@ -464,17 +510,23 @@ impl Bridge {
         // newline, so the text holds no ESC: an embedded bracketed-paste end
         // (`ESC [ 201 ~`) never reaches `paste_text`, whatever VTE 0.80 does
         // with one (not checked, moot), and no `\r` or Ctrl+C either.
+        state.interrupted.set(false);
         term.paste_text(&typed);
         term.feed_child(b"\r");
         state.input.borrow_mut().on_commit("\r");
         report(RunPhase::Typed);
-        let (exit_code, seen) = _wait_done(term, rx, &mark).await?;
+        let (end, seen) = _wait_done(term, &state, rx, &mark).await?;
         _settle(term).await;
         let marker = helper_marker(id);
-        let mut result = _read_result(term, &mark, &marker, typed.lines().count(), exit_code.unwrap_or(ABANDONED_EXIT_CODE), seen);
-        if exit_code.is_none() {
-            opusdm_ipc::err_log!(TAG, "agent: command {command:?} gave the prompt back without an exit code (interrupted or abandoned), {ABANDONED_EXIT_CODE} assumed");
-            result.output = _with_note(&result.output, ABANDONED_NOTE);
+        let (exit_code, note) = match end {
+            RunEnd::Done(code) => (code, None),
+            RunEnd::Abandoned => (ABANDONED_EXIT_CODE, Some(ABANDONED_NOTE)),
+            RunEnd::Killed => (ABANDONED_EXIT_CODE, Some(KILLED_NOTE)),
+        };
+        let mut result = _read_result(term, &mark, &marker, typed.lines().count(), exit_code, seen);
+        if let Some(note) = note {
+            opusdm_ipc::err_log!(TAG, "agent: command {command:?} ended with no exit code ({end:?}), {ABANDONED_EXIT_CODE} assumed");
+            result.output = _with_note(&result.output, note);
         }
         Ok(result)
     }
@@ -576,23 +628,24 @@ fn _read_text(term: &vte4::Terminal, start_row: i64, start_col: i64, end_row: i6
     text.map(|t| t.to_string()).unwrap_or_default()
 }
 
-/// Wait for the exit code of the run, checking every `POLL` that the
-/// terminal is still there, whether it was resized, whether the alternate
-/// screen is in use and whether the shell abandoned the line (`None`: no
-/// exit code will come, see `AbandonWatch`).
-async fn _wait_done(term: &vte4::Terminal, mut rx: oneshot::Receiver<i32>, mark: &Mark) -> Result<(Option<i32>, Seen), String> {
+/// Wait for the end of the run, checking every `POLL` that the terminal is
+/// still there, whether it was resized, whether the alternate screen is in
+/// use, and whether the run ended with no exit code (see `RunWatch`).
+async fn _wait_done(term: &vte4::Terminal, state: &TermState, mut rx: oneshot::Receiver<i32>, mark: &Mark) -> Result<(RunEnd, Seen), String> {
     let mut seen = Seen::default();
-    let mut abandon = AbandonWatch::default();
+    let mut watch = RunWatch::default();
     loop {
-        match futures::future::select(&mut rx, glib::timeout_future(POLL)).await {
-            futures::future::Either::Left((Ok(code), _)) => return Ok((Some(code), seen)),
+        let done = match futures::future::select(&mut rx, glib::timeout_future(POLL)).await {
+            futures::future::Either::Left((Ok(code), _)) => Some(code),
             futures::future::Either::Left((Err(_), _)) => return Err("the exit code channel was dropped".into()),
             futures::future::Either::Right(_) => {
                 _check_alive(term).map_err(|e| format!("{e} while the command ran"))?;
                 _look(term, mark, &mut seen);
-                if abandon.observe(is_at_prompt(term)) { return Ok((None, seen)); }
+                None
             }
-        }
+        };
+        let free = done.is_none() && is_at_prompt(term);
+        if let Some(end) = watch.poll(done, free, state.interrupted.get()) { return Ok((end, seen)); }
     }
 }
 
@@ -798,16 +851,47 @@ mod tests {
 
     #[test]
     fn a_run_is_abandoned_only_after_it_was_seen_busy_then_free_for_three_polls() {
-        let mut watch = AbandonWatch::default();
+        let mut watch = RunWatch::default();
         // Free before the command was seen running: the shell has not read it yet.
-        for _ in 0..10 { assert!(!watch.observe(true)); }
-        assert!(!watch.observe(false));
-        assert!(!watch.observe(true));
-        assert!(!watch.observe(true));
-        assert!(!watch.observe(false), "busy again resets the streak");
-        assert!(!watch.observe(true));
-        assert!(!watch.observe(true));
-        assert!(watch.observe(true));
+        for _ in 0..10 { assert_eq!(watch.poll(None, true, false), None); }
+        assert_eq!(watch.poll(None, false, false), None);
+        assert_eq!(watch.poll(None, true, false), None);
+        assert_eq!(watch.poll(None, true, false), None);
+        assert_eq!(watch.poll(None, false, false), None, "busy again resets the streak");
+        assert_eq!(watch.poll(None, true, false), None);
+        assert_eq!(watch.poll(None, true, false), None);
+        assert_eq!(watch.poll(None, true, false), Some(RunEnd::Abandoned));
+    }
+
+    #[test]
+    fn a_killed_run_never_seen_busy_ends_after_two_free_polls_from_the_kill() {
+        // An open quote (PS2) or a syntax error: the prompt never looks busy.
+        let mut watch = RunWatch::default();
+        for _ in 0..20 { assert_eq!(watch.poll(None, true, false), None, "not killed: must not end"); }
+        assert_eq!(watch.poll(None, true, true), None, "the poll right after the kill does not count");
+        assert_eq!(watch.poll(None, true, true), None);
+        assert_eq!(watch.poll(None, true, true), Some(RunEnd::Killed));
+    }
+
+    #[test]
+    fn a_killed_run_seen_busy_ends_once_the_prompt_is_free() {
+        let mut watch = RunWatch::default();
+        assert_eq!(watch.poll(None, false, false), None);
+        assert_eq!(watch.poll(None, false, true), None);
+        assert_eq!(watch.poll(None, false, true), None, "still running after the Ctrl+C");
+        assert_eq!(watch.poll(None, true, true), None);
+        assert_eq!(watch.poll(None, true, true), Some(RunEnd::Killed));
+    }
+
+    #[test]
+    fn the_exit_code_wins_over_everything_else() {
+        let mut watch = RunWatch::default();
+        assert_eq!(watch.poll(Some(0), true, false), Some(RunEnd::Done(0)));
+        let mut watch = RunWatch::default();
+        watch.poll(None, false, false);
+        watch.poll(None, true, true);
+        watch.poll(None, true, true);
+        assert_eq!(watch.poll(Some(130), true, true), Some(RunEnd::Done(130)), "a done message that arrives first wins");
     }
 
     #[test]
