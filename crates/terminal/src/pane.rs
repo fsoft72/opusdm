@@ -218,6 +218,7 @@ fn show_context_menu(shared: &Rc<Shared>, term: &vte4::Terminal, has_link: bool,
     menu.append_section(None, &section(&[Action::SplitHorizontal, Action::SplitVertical, Action::NewTab, Action::NewWindow]));
     menu.append_section(None, &section(&[Action::ZoomIn, Action::ZoomOut, Action::ZoomReset]));
     menu.append_section(None, &section(&[Action::Export, Action::ResetClear]));
+    menu.append_section(None, &section(&[Action::ToggleAgent]));
     // A section of its own: a separator line above and below Preferences.
     menu.append_section(None, &section(&[Action::Preferences]));
     menu.append_section(None, &section(&[Action::ClosePane]));
