@@ -967,7 +967,7 @@ split panes in the style of Terminator.
   directory of the shell).
 - **Other keys:** `Ctrl+Shift+C` / `Ctrl+Shift+V` copy and paste, `Ctrl+Shift+A` select all,
   `Ctrl++` / `Ctrl+-` / `Ctrl+0` zoom, `Ctrl+Shift+G` reset and clear, `Ctrl+,` Preferences.
-- **Preferences** (right-click menu or `Ctrl+,`), three tabs:
+- **Preferences** (right-click menu or `Ctrl+,`), four tabs:
   - **General:** font, cursor shape and blinking, bold in bright colours, audible bell and
     **Scrollback lines** (default 2000, **0 = unlimited**).
   - **Theme:** the theme selector and its colours: text, background, cursor, text under the
@@ -982,10 +982,40 @@ split panes in the style of Terminator.
     needs Ctrl, Alt or Super, otherwise it would be taken away from the shell). The field can also
     be typed in GTK syntax such as `<Ctrl><Shift>e`; empty disables the hotkey. Saving refuses an
     invalid hotkey and two actions on the same keys.
+  - **Agent:** which server the AI agent sidebar starts (see **AI agent** below): **Claude Code**,
+    **pi** or **Custom**. **Command** and **Arguments** can be edited only for **Custom**
+    (arguments are separated by spaces, quotes are not interpreted); for the other two they show
+    what runs, for example `npx -y @agentclientprotocol/claude-agent-acp@latest`.
 
   The options of **General** and **Theme** are previewed at once on all open terminals of that window's
   process, so a theme or a font can be tried before deciding. **Save** keeps them and writes
   `~/.config/opusdm/terminal.json`; **Cancel** (or closing the window) puts the saved ones back.
+- **AI agent:** `Ctrl+Shift+Y` (or **Toggle AI Agent** in the right-click menu; the key can be
+  changed under **Hotkeys**) opens a sidebar on the right of the window where you chat with an AI
+  coding agent that speaks the Agent Client Protocol (ACP). It is off until you open it: a window
+  that never opens the sidebar starts nothing.
+  - **Server:** chosen in **Preferences > Agent**: **Claude Code** (default) or **pi**, both started
+    with `npx`, so they need **Node.js** and a network connection at the first start, or
+    **Custom**, any ACP server you give as a command and arguments. A change applies the next
+    time the agent is started: after an error or when the server ended, press **Restart** in the
+    sidebar to start it again with the new choice. A running session is never restarted by saving
+    Preferences.
+  - **It works in your terminal:** the agent sees the terminal of the window that had the focus
+    last. Its commands are typed at your prompt and run there, visibly, in your own shell, so
+    `cd`, variables and aliases persist like commands you typed yourself. **Stop** sends Ctrl+C to
+    a command still running.
+  - **Permission:** before a command runs, the sidebar asks once with **Allow**, **Reject** and
+    **Allow always for this session**. The last answer is forgotten when the agent is restarted.
+  - **Limits:**
+    - the shell must be bash, zsh or fish style, with a line editor;
+    - the output of full-screen programs (`vim`, `top`, ...) is not captured;
+    - a command with control characters (other than tab and newline) is refused;
+    - the agent waits up to 60 seconds for a free prompt (not busy, nothing typed on the line);
+    - a command that continues on a second line (an open quote, a trailing backslash, the `>`
+      continuation prompt) is not detected as finished.
+  - **Logs:** the terminal writes problems, always, and traces when `OPUSDM_DEBUG=1`, as
+    `[opusdm-terminal:PID] ...` lines on its standard error, wherever that goes for the way the
+    terminal was started. Errors also appear in the sidebar.
 - **Themes:** separate from the Lister and desktop themes. Built in: OpusDM Dark (default), Tango
   Dark, Tango Light, Solarized Dark, Solarized Light, Dracula, Gruvbox Dark, Nord, One Dark and
   Classic Amiga. Add your own as one JSON file per theme in `~/.config/opusdm/terminal-themes/`
