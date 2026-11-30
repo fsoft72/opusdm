@@ -94,9 +94,9 @@ Behaviour: find the start (row equals `mark.text` at `mark.row`, else the last r
 
 **Interfaces:**
 - Consumes: `crate::quote::shell_quote(&str) -> String`.
-- Produces: `pub enum ShellKind { Posix, Fish }`, `ShellKind::detect(shell: &str) -> ShellKind` (basename `fish` gives `Fish`, anything else `Posix`), `pub fn wrap_command(kind: ShellKind, command: &str, helper_exe: &Path, socket: &Path, id: u64) -> String`, `pub fn helper_marker(id: u64) -> String` (the text `--agent-done <id>` used by `extract_output`).
+- Produces: `pub enum ShellKind { Posix, Fish }`, `ShellKind::detect(shell: &str) -> ShellKind` (basename `fish` gives `Fish`, anything else `Posix`), `pub fn wrap_command(kind: ShellKind, command: &str, helper_exe: &Path, socket: &Path, id: u64) -> String`, `pub fn helper_marker(id: u64) -> String` (returns exactly `--agent-done <id> `, with a trailing space; it is a substring of the wrapped trailer and is what `extract_output` looks for).
 
-Result for `Posix`: `{ <command>\n}; <exe> --agent-done <socket> <id> $?` ; for `Fish`: `begin; <command>\nend; <exe> --agent-done <socket> <id> $status`. Paths go through `shell_quote`. A command ending in a `# comment` or `&` or a heredoc stays safe because of the newline before `}`/`end`.
+Result for `Posix`: `{ <command>\n}; <exe> --agent-done <id> <socket> $?` ; for `Fish`: `begin; <command>\nend; <exe> --agent-done <id> <socket> $status`. Paths go through `shell_quote`. A command ending in a `# comment` or `&` or a heredoc stays safe because of the newline before `}`/`end`.
 
 - [ ] **Step 1: Write failing tests**: `posix_wrapping_puts_the_trailer_on_its_own_line`, `fish_uses_begin_end_and_status`, `a_trailing_comment_cannot_swallow_the_trailer`, `a_heredoc_command_is_kept_intact`, `paths_with_spaces_are_quoted`, `detect_reads_the_basename` (`/usr/bin/fish`, `/bin/zsh`, `/bin/bash`).
 - [ ] **Step 2-4: Run FAIL, implement, run PASS + clippy.**
@@ -106,13 +106,13 @@ Result for `Posix`: `{ <command>\n}; <exe> --agent-done <socket> <id> $?` ; for 
 
 **Files:**
 - Create: `crates/terminal/src/agent/done.rs`
-- Modify: `crates/terminal/src/cli.rs` (new `LaunchOptions.agent_done: Option<(PathBuf, u64, i32)>` and the `--agent-done SOCKET ID CODE` form), `crates/terminal/src/main.rs` (run the helper before any GTK init and exit)
+- Modify: `crates/terminal/src/cli.rs` (new `LaunchOptions.agent_done: Option<(PathBuf, u64, i32)>` and the `--agent-done ID SOCKET CODE` form), `crates/terminal/src/main.rs` (run the helper before any GTK init and exit)
 - Test: unit tests in `done.rs` (tempdir sockets) and `cli.rs`
 
 **Interfaces:**
 - Produces: `pub fn socket_path(runtime_dir: &Path, pid: u32) -> Result<PathBuf, String>` (error when longer than 107 bytes), `pub struct DoneListener` with `DoneListener::bind(path: &Path) -> Result<Self, String>`, `fn rx(&self) -> async_channel::Receiver<(u64, i32)>`, and `Drop` removing the socket file; `pub fn send_done(socket: &Path, id: u64, code: i32) -> Result<(), String>`. Wire format: one text line `<id> <code>\n`.
 
-- [ ] **Step 1: Write failing tests**: `socket_path_rejects_a_long_runtime_dir`, `a_sent_done_is_received_with_id_and_code`, `dropping_the_listener_removes_the_socket`, `send_to_a_missing_socket_is_an_error`, in `cli.rs` `agent_done_parses_socket_id_and_code` and `agent_done_with_a_bad_number_is_an_error`.
+- [ ] **Step 1: Write failing tests**: `socket_path_rejects_a_long_runtime_dir`, `a_sent_done_is_received_with_id_and_code`, `dropping_the_listener_removes_the_socket`, `send_to_a_missing_socket_is_an_error`, in `cli.rs` `agent_done_parses_id_socket_and_code` and `agent_done_with_a_bad_number_is_an_error`.
 - [ ] **Step 2-4: FAIL, implement (a thread accepts connections and pushes into the channel; read errors are logged), PASS + clippy.**
 - [ ] **Step 5: Commit** `terminal: --agent-done helper and its socket`. Run `opusdm-terminal --agent-done <missing> 1 0` by hand: exit status non-zero, message on stderr, no window.
 
