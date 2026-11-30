@@ -123,15 +123,19 @@ impl PromptContext {
 /// a directory name would forge a line of its own). Logged.
 fn _noted_dir(dir: Option<&Path>) -> Option<PathBuf> {
     let dir = dir?;
-    let Some(name) = dir.to_str() else {
-        opusdm_ipc::err_log!(TAG, "agent: the active shell directory {} is not UTF-8, the agent is told it is unknown", dir.display());
-        return None;
-    };
-    if name.chars().any(|c| c.is_control() || is_unsafe_char(c) || _is_line_separator(c)) {
-        opusdm_ipc::err_log!(TAG, "agent: the active shell directory {name:?} holds a control character or a line separator, the agent is told it is unknown");
+    if !is_safe_directory(dir) {
+        opusdm_ipc::err_log!(TAG, "agent: the active shell directory {:?} is not UTF-8 or holds a control character or a line separator, the agent is told it is unknown", dir);
         return None;
     }
     Some(dir.to_path_buf())
+}
+
+/// True when `dir` can be named to the agent and used as the root of its
+/// file requests: UTF-8, with no control character, no character of
+/// [`is_unsafe_char`] and no line or paragraph separator.
+pub fn is_safe_directory(dir: &Path) -> bool {
+    let Some(name) = dir.to_str() else { return false };
+    !name.chars().any(|c| c.is_control() || is_unsafe_char(c) || _is_line_separator(c))
 }
 
 /// True for the Unicode line and paragraph separators (U+2028, U+2029),

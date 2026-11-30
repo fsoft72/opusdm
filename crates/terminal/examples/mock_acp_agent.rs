@@ -52,6 +52,9 @@
 //!   text exactly as received (with the OpusDM context blocks).
 //! - `show-meta`: streams `meta: <json>`, the `_meta` received in
 //!   `session/new` (`null` when there was none).
+//! - `terminal-then-read <path> <shell line>`: runs the line as
+//!   `terminal-line` does, then, in the same turn, reads `<path>` as `read`
+//!   does (to see the file root follow a `cd` of the agent's own command).
 //! - `fail`: answers the prompt with an error (no text, no turn end).
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
@@ -411,6 +414,10 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             Err(err) => say(&connection, &session_id, &format!("cannot read the command file: {err}"))?,
         },
         "read" => read_file(&connection, &session_id, &rest.join(" ")).await?,
+        "terminal-then-read" if !rest.is_empty() => {
+            run_terminal(&connection, &session_id, rest[1..].join(" "), Vec::new()).await?;
+            read_file(&connection, &session_id, &rest[0]).await?;
+        }
         "write" => write_file(&connection, &session_id, &rest.join(" ")).await?,
         "run" => run_with_permission(&connection, &session_id, rest.join(" ")).await?,
         "run-kill" => run_and_kill(&connection, &session_id, rest.join(" ")).await?,

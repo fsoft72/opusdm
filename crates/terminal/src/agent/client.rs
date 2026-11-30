@@ -15,6 +15,12 @@
 //! and its sessions silences a session as soon as it is replaced or its
 //! handle is dropped: from then on it sends no event at all.
 //!
+//! The file root ([`FileRoot`], an `Arc<Mutex<PathBuf>>`) is shared by the
+//! handle and the session's `SessionEnv`: the GTK side moves it with the
+//! active shell directory, the session thread copies it at each `fs/*`
+//! request (the lock is never held across an `await`). Each session has
+//! its own root, created at its start directory; a restart replaces it.
+//!
 //! Mirrors lapce `goldenide-proxy/src/agent/session.rs` and `process.rs`.
 
 use std::collections::{HashMap, VecDeque};
@@ -43,7 +49,7 @@ use super::guard::system_prompt_append;
 
 /// The commands a session reads: the GTK side's commands and the internal stop.
 type Inputs = futures::stream::Fuse<BoxStream<'static, AgentCommand>>;
-use super::paths::{read_in_cwd, write_in_cwd};
+use super::paths::{read_in_cwd, write_in_cwd, FileRoot};
 use crate::quote::shell_quote;
 
 /// Log tag of the terminal process.
@@ -172,12 +178,21 @@ pub struct AgentHandle {
     generation: Arc<Mutex<u64>>,
     /// The server process of the current session.
     process: ServerProcess,
+    /// The root of the file requests of the current session.
+    root: FileRoot,
 }
 
 impl AgentHandle {
     /// Pid of the server process (its process group id), while it runs.
     pub fn server_pid(&self) -> Option<u32> {
         self.process.pid()
+    }
+
+    /// The root of the file requests of the current session, to move with
+    /// the active shell directory. A restart starts a new root (at its
+    /// start directory): ask again after one.
+    pub fn file_root(&self) -> FileRoot {
+        self.root.clone()
     }
 
     /// Replaces the session: the old one is silenced at once and its server
@@ -193,9 +208,10 @@ impl AgentHandle {
             opusdm_ipc::debug_log!(TAG, "agent: the replaced session had already ended");
         }
         self.process.kill();
-        let (commands, process) = _spawn_session(_launch(config), cwd, self.events_tx.clone(), self.generation.clone(), next);
+        let (commands, process, root) = _spawn_session(_launch(config), cwd, self.events_tx.clone(), self.generation.clone(), next);
         self.commands = commands;
         self.process = process;
+        self.root = root;
     }
 }
 
@@ -241,8 +257,8 @@ fn _launch(config: &AgentConfig) -> ServerLaunch {
 fn _start(launch: ServerLaunch, cwd: PathBuf) -> AgentHandle {
     let (events_tx, events) = async_channel::unbounded();
     let generation = Arc::new(Mutex::new(0));
-    let (commands, process) = _spawn_session(launch, cwd, events_tx.clone(), generation.clone(), 0);
-    AgentHandle { events, commands, events_tx, generation, process }
+    let (commands, process, root) = _spawn_session(launch, cwd, events_tx.clone(), generation.clone(), 0);
+    AgentHandle { events, commands, events_tx, generation, process, root }
 }
 
 /// The `session/new` request in `cwd`: with `append` as
@@ -274,24 +290,27 @@ fn _terminal_command(command: &str, args: &[String]) -> String {
 }
 
 /// Creates the session environment and starts its thread. Returns the
-/// command sender and the process slot of the new session.
+/// command sender, the process slot and the file root (at `cwd`) of the
+/// new session.
 fn _spawn_session(
     launch: ServerLaunch,
     cwd: PathBuf,
     events: async_channel::Sender<AgentEvent>,
     generation: Arc<Mutex<u64>>,
     session_generation: u64,
-) -> (async_channel::Sender<AgentCommand>, ServerProcess) {
+) -> (async_channel::Sender<AgentCommand>, ServerProcess, FileRoot) {
     let ServerLaunch { program, args, system_prompt_append } = launch;
     let (commands_tx, commands_rx) = async_channel::unbounded();
     let (stop_tx, stop_rx) = async_channel::unbounded();
     let process = ServerProcess::default();
+    let root = FileRoot::new(cwd.clone());
     let env = Arc::new(SessionEnv {
         events,
         generation,
         session_generation,
         broker: PermissionBroker::default(),
         cwd,
+        root: root.clone(),
         system_prompt_append,
         process: process.clone(),
         stop: stop_tx,
@@ -299,14 +318,14 @@ fn _spawn_session(
     });
     if program.trim().is_empty() {
         env.fail("The agent server command is empty: choose a server or set the command in Preferences".to_string());
-        return (commands_tx, process);
+        return (commands_tx, process, root);
     }
     env.emit(AgentEvent::Status(AgentStatus::Starting));
     let inputs = _inputs(commands_rx, stop_rx);
     let thread_env = env.clone();
     let spawned = std::thread::Builder::new().name(THREAD_NAME.to_string()).spawn(move || _session_thread(thread_env, program, args, inputs));
     if let Err(err) = spawned { env.fail(format!("Cannot start the agent thread: {err}")); }
-    (commands_tx, process)
+    (commands_tx, process, root)
 }
 
 /// Merges the commands of the GTK side with the internal stop signal. A
@@ -563,8 +582,12 @@ struct SessionEnv {
     session_generation: u64,
     /// Pending permission requests.
     broker: PermissionBroker,
-    /// The session directory, the only place the agent may read or write.
+    /// The ACP session directory given to `session/new` (fixed for the
+    /// whole session).
     cwd: PathBuf,
+    /// The only place the agent may read or write: the active shell
+    /// directory, read at every request.
+    root: FileRoot,
     /// Sent as `_meta.systemPrompt.append` of `session/new`, if any.
     system_prompt_append: Option<&'static str>,
     /// The server process.
@@ -611,16 +634,16 @@ impl SessionEnv {
         decision
     }
 
-    /// Serves `fs/read_text_file` inside the session directory: a regular
+    /// Serves `fs/read_text_file` inside the current root: a regular
     /// UTF-8 file of at most `MAX_READ_BYTES` (see [`read_in_cwd`]).
     fn read_file(&self, req: &ReadTextFileRequest) -> Result<String, String> {
-        read_in_cwd(&self.cwd, &req.path, req.line, req.limit)
+        read_in_cwd(&self.root.get(), &req.path, req.line, req.limit)
     }
 
-    /// Serves `fs/write_text_file` inside the session directory, creating
+    /// Serves `fs/write_text_file` inside the current root, creating
     /// the missing parent directories.
     fn write_file(&self, req: &WriteTextFileRequest) -> Result<(), String> {
-        write_in_cwd(&self.cwd, &req.path, &req.content).map(|_| ())
+        write_in_cwd(&self.root.get(), &req.path, &req.content).map(|_| ())
     }
 
     /// Sends a terminal request built by `make` to the GTK side and returns

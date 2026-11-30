@@ -544,3 +544,24 @@ fn a_failed_prompt_is_an_error_and_the_session_goes_on() {
     send(&rig.handle, AgentCommand::Prompt("after".into()));
     assert_eq!(wait_text(&rig.handle), "echo: after");
 }
+
+#[test]
+fn the_file_root_follows_the_active_directory() {
+    let rig = Rig::ready(&[]);
+    let old = rig.cwd.path().join("old.txt");
+    std::fs::write(&old, "old text").unwrap();
+    send(&rig.handle, AgentCommand::Prompt(format!("read {}", old.display())));
+    assert_eq!(wait_text(&rig.handle), "read: old text");
+    wait_turn_end(&rig.handle);
+    let moved = tempfile::tempdir().unwrap();
+    let new = moved.path().join("new.txt");
+    std::fs::write(&new, "new text").unwrap();
+    assert_eq!(rig.handle.file_root().follow(Some(moved.path())), Ok(true));
+    send(&rig.handle, AgentCommand::Prompt(format!("read {}", old.display())));
+    let text = wait_text(&rig.handle);
+    assert!(text.starts_with("refused:") && text.contains("ask the user") && text.contains(&moved.path().display().to_string()), "{text}");
+    wait_turn_end(&rig.handle);
+    send(&rig.handle, AgentCommand::Prompt(format!("read {}", new.display())));
+    assert_eq!(wait_text(&rig.handle), "read: new text");
+    wait_turn_end(&rig.handle);
+}

@@ -1033,6 +1033,15 @@ split panes in the style of Terminator.
     the chat: the chat shows only what you typed. This is an instruction to the model, not an
     enforcement: a model can ignore it, and the permission question stays the real guard. How
     the real Claude Code and pi servers follow it has not been checked yet.
+    The agent's own file reads and writes (the ACP file tools) follow the same directory: they
+    work only inside the directory of the active shell, and when it changes with `cd` (typed by
+    you, or run by the agent in a command) they follow it at once, from the next file request.
+    A file outside it is refused, and the agent is told the current directory and to ask you
+    before working outside it. So after a `cd` into a subdirectory, files of the parent
+    directory are no longer reachable by these tools (on purpose). When the directory is not
+    known, or its name holds a control character, the last directory is kept (never anything
+    wider). Shell commands run in your shell, where you see them; the permission question for
+    commands stays the real guard.
   - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
     bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
     You can select their text with the mouse and copy it with Ctrl+C or the right-click menu. A long code

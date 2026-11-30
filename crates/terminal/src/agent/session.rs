@@ -41,6 +41,11 @@
 //!   not have reached the model: the directory line again, and the rule too
 //!   while no turn ended normally). It goes away with the session.
 //!
+//! - The file root of the client session (`AgentHandle::file_root`) is moved
+//!   by the session to the active shell directory when a prompt is sent and
+//!   when an agent command ends; it is asked from the handle each time, so a
+//!   Restart (a new root at the new start directory) is followed at once.
+//!
 //! # What the agent is told
 //!
 //! The chat shows only what the owner typed. The text sent to the agent may
@@ -444,7 +449,9 @@ impl Session {
                 // context in front of it. The context changes only once the
                 // prompt is on its way.
                 let mut context = self.prompt_context.borrow().clone();
-                let sent = context.build(&text, self._active_directory().as_deref());
+                let dir = self._active_directory();
+                let sent = context.build(&text, dir.as_deref());
+                self._follow_root(dir.as_deref(), "a prompt");
                 if !self._send(AgentCommand::Prompt(sent)) { return; }
                 *self.prompt_context.borrow_mut() = context;
                 self.flow.borrow_mut().prompt_sent();
@@ -482,6 +489,22 @@ impl Session {
         opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
         *self.prompt_context.borrow_mut() = PromptContext::new(config.server);
         handle.restart(&config, cwd);
+    }
+
+    /// Move the file root of the agent to the active shell directory `dir`
+    /// (`why` names the moment, for the log). An unknown or unsafe
+    /// directory keeps the last root, logged.
+    fn _follow_root(&self, dir: Option<&Path>, why: &str) {
+        let Some(root) = self.handle.borrow().as_ref().map(AgentHandle::file_root) else {
+            opusdm_ipc::debug_log!(TAG, "agent: no client, the file root is not moved ({why})");
+            return;
+        };
+        match root.follow(dir) {
+            Ok(true) => opusdm_ipc::debug_log!(TAG, "agent: the file root follows the active shell to {} ({why})", root.get().display()),
+            Ok(false) => {}
+            Err(e) if dir.is_none() => opusdm_ipc::debug_log!(TAG, "agent: {e}, the file root stays {} ({why})", root.get().display()),
+            Err(e) => opusdm_ipc::err_log!(TAG, "agent: {e}, the file root stays {} ({why})", root.get().display()),
+        }
     }
 
     /// The directory of the active terminal right now, `None` (logged) when
@@ -736,6 +759,9 @@ impl Session {
     /// A command ended: record it, show its result (an error also as an
     /// error row; the bridge logged it).
     fn _on_finished(&self, id: u64, result: Result<RunResult, String>) {
+        // Before the waiters hear of the end: a `cd` run by the agent is
+        // followed by its next file request.
+        self._follow_root(self._active_directory().as_deref(), "the end of an agent command");
         let (status, detail) = result_row(&result);
         let tool = _tool_id(id);
         self.sidebar.set_tool_call(&tool, "", &status);

@@ -1,11 +1,15 @@
 //! Path guard for the file requests of the agent (`fs/read_text_file`,
-//! `fs/write_text_file`): the agent may only touch files under the session
-//! cwd. Mirrors lapce `goldenide-proxy/src/agent/paths.rs`.
+//! `fs/write_text_file`): the agent may only touch files under the root
+//! given at each request, the directory of the active shell (see
+//! [`FileRoot`]). Mirrors lapce `goldenide-proxy/src/agent/paths.rs`.
 
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use super::guard::is_safe_directory;
 
 /// Largest file the agent may read, and largest content it may write, in
 /// bytes (8 MiB). A bigger file would grow the terminal process, which holds
@@ -15,6 +19,47 @@ pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// component, never block (a FIFO with no peer would block `open()`), and do
 /// not leak the descriptor into the shells.
 const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+/// What the agent is told when a file request leaves the root.
+const ASK_FIRST: &str = "ask the user before working outside it";
+
+/// The directory the file requests of the agent are confined to. It starts
+/// as the directory the session started in and follows the active shell
+/// directory: the GTK side moves it ([`FileRoot::follow`]), the session
+/// thread reads it at every request ([`FileRoot::get`]). The lock is held
+/// only to copy or replace the path, never across an `await`.
+#[derive(Debug, Clone)]
+pub struct FileRoot {
+    /// The current root, shared by every clone.
+    dir: Arc<Mutex<PathBuf>>,
+}
+
+impl FileRoot {
+    /// A root at `dir`.
+    pub fn new(dir: PathBuf) -> Self {
+        FileRoot { dir: Arc::new(Mutex::new(dir)) }
+    }
+
+    /// The current root (a poisoned lock is recovered: a panic elsewhere
+    /// must not stop the file requests).
+    pub fn get(&self) -> PathBuf {
+        self.dir.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Moves the root to the active shell directory `dir`. Returns whether
+    /// it changed. An unknown (`None`), relative or unsafe directory (see
+    /// [`is_safe_directory`]) keeps the current root and returns why, for
+    /// the caller to log: the root is never widened to anything else.
+    pub fn follow(&self, dir: Option<&Path>) -> Result<bool, String> {
+        let dir = dir.ok_or("the active shell directory is unknown")?;
+        if !dir.is_absolute() { return Err(format!("the active shell directory {dir:?} is not absolute")); }
+        if !is_safe_directory(dir) { return Err(format!("the active shell directory {dir:?} is not UTF-8 or holds a control character or a line separator")); }
+        let mut current = self.dir.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.as_path() == dir { return Ok(false); }
+        *current = dir.to_path_buf();
+        Ok(true)
+    }
+}
 
 /// Normalizes `path` lexically (no filesystem access): drops `.` and resolves
 /// `..`. Fails when a `..` would climb above the root.
@@ -66,12 +111,12 @@ pub fn resolve_in_cwd(cwd: &Path, path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() { return Err(format!("path must be absolute: {}", path.display())); }
     let target = _normalize(path)?;
     let root = _normalize(cwd)?;
-    if !target.starts_with(&root) { return Err(format!("path is outside the session directory {}: {}", root.display(), path.display())); }
+    if !target.starts_with(&root) { return Err(format!("path is outside the active shell directory {}, {ASK_FIRST}: {}", root.display(), path.display())); }
     if let Some(link) = _dangling_link(&root, &target) {
         return Err(format!("path goes through a dangling symbolic link {}: {}", link.display(), path.display()));
     }
     if !_canonical_prefix(&target).starts_with(_canonical_prefix(&root)) {
-        return Err(format!("path escapes the session directory through a link: {}", path.display()));
+        return Err(format!("path escapes the active shell directory {} through a link, {ASK_FIRST}: {}", root.display(), path.display()));
     }
     Ok(target)
 }
@@ -168,6 +213,47 @@ pub fn write_in_cwd(cwd: &Path, path: &Path, content: &str) -> Result<PathBuf, S
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_file_root_set_from_another_thread_is_seen_by_the_next_request() {
+        let (_base, cwd, outside) = layout();
+        fs::write(outside.join("note.txt"), "moved").unwrap();
+        let root = FileRoot::new(cwd.clone());
+        let other = root.clone();
+        let target = outside.clone();
+        std::thread::spawn(move || other.follow(Some(&target))).join().unwrap().unwrap();
+        assert_eq!(root.get(), outside);
+        assert_eq!(read_in_cwd(&root.get(), &outside.join("note.txt"), None, None).unwrap(), "moved");
+    }
+
+    #[test]
+    fn a_changed_root_refuses_the_old_directory_and_allows_the_new_one() {
+        let (_base, cwd, outside) = layout();
+        fs::write(cwd.join("old.txt"), "old").unwrap();
+        fs::write(outside.join("new.txt"), "new").unwrap();
+        let root = FileRoot::new(cwd.clone());
+        assert_eq!(read_in_cwd(&root.get(), &cwd.join("old.txt"), None, None).unwrap(), "old");
+        assert_eq!(root.follow(Some(&outside)), Ok(true));
+        let err = read_in_cwd(&root.get(), &cwd.join("old.txt"), None, None).unwrap_err();
+        assert!(err.contains("outside") && err.contains("ask the user") && err.contains(&outside.display().to_string()), "{err}");
+        assert!(write_in_cwd(&root.get(), &cwd.join("w.txt"), "x").unwrap_err().contains("ask the user"));
+        assert!(!cwd.join("w.txt").exists());
+        assert_eq!(read_in_cwd(&root.get(), &outside.join("new.txt"), None, None).unwrap(), "new");
+        assert_eq!(root.follow(Some(&outside)), Ok(false), "the same directory is no change");
+    }
+
+    #[test]
+    fn an_unknown_or_unsafe_directory_keeps_the_last_root() {
+        let (_base, cwd, outside) = layout();
+        let root = FileRoot::new(cwd.clone());
+        assert!(root.follow(None).is_err());
+        assert!(root.follow(Some(Path::new("relative/dir"))).is_err());
+        let forged = outside.join("a\nb");
+        fs::create_dir_all(&forged).unwrap();
+        assert!(root.follow(Some(&forged)).is_err());
+        assert!(root.follow(Some(&outside.join("line\u{2028}sep"))).is_err());
+        assert_eq!(root.get(), cwd, "never widened, never moved to an unsafe name");
+    }
 
     /// A temp base with an empty `ws` cwd and an `outside` directory.
     fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
