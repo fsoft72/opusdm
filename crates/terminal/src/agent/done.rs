@@ -4,19 +4,26 @@
 //!
 //! Wire format: one text line `<id> <code>\n` per connection.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longest socket path a `sockaddr_un` can hold (108 bytes with the NUL).
 const MAX_SOCKET_PATH: usize = 107;
-/// How long the listener waits for the line of a connected client.
-const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Total time a connected client has to send its line.
+const READ_DEADLINE: Duration = Duration::from_secs(2);
+/// How often the accept thread looks at the stop flag, in milliseconds.
+const POLL_MS: i32 = 100;
+/// Pause after a failed accept so an error cannot spin the thread.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
+/// Longest line read from a client.
+const MAX_LINE: usize = 256;
 /// Log tag of this module.
 const TAG: &str = "opusdm-terminal";
 
@@ -34,8 +41,10 @@ pub fn socket_path(runtime_dir: &Path, pid: u32) -> Result<PathBuf, String> {
 /// The listening end: accepts the lines sent by `send_done` on a background
 /// thread and delivers them as `(id, code)` through a channel.
 pub struct DoneListener {
-    /// Socket file, removed on drop.
+    /// Socket file, removed on drop if it is still the one created at bind.
     path: PathBuf,
+    /// Inode of the socket file created at bind.
+    inode: u64,
     /// Receiving side of the delivered `(id, code)` pairs.
     rx: async_channel::Receiver<(u64, i32)>,
     /// Asks the accept thread to end.
@@ -48,10 +57,13 @@ impl DoneListener {
     /// Bind the socket at `path` (mode 0600, a stale file is replaced) and
     /// start the accept thread.
     pub fn bind(path: &Path) -> Result<Self, String> {
-        if path.exists() {
-            std::fs::remove_file(path).map_err(|e| format!("cannot remove the stale socket {}: {e}", path.display()))?;
-        }
+        _clear_stale(path)?;
         let listener = UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+        listener.set_nonblocking(true).map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            format!("cannot set {} non blocking: {e}", path.display())
+        })?;
+        let inode = std::fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?.ino();
         if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
             let _ = std::fs::remove_file(path);
             return Err(format!("cannot restrict {}: {e}", path.display()));
@@ -68,7 +80,7 @@ impl DoneListener {
                     format!("cannot start the done listener thread: {e}")
                 })?
         };
-        Ok(Self { path: path.to_path_buf(), rx, stop, thread: Some(thread) })
+        Ok(Self { path: path.to_path_buf(), inode, rx, stop, thread: Some(thread) })
     }
 
     /// A receiver of the `(id, code)` pairs sent by the helper.
@@ -78,33 +90,60 @@ impl DoneListener {
 }
 
 impl Drop for DoneListener {
-    /// End the accept thread (flag plus a wake-up connection) and remove the
-    /// socket file.
+    /// End the accept thread (it sees the flag within `POLL_MS`) and remove
+    /// the socket file when it is still the one created at bind.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // The accept call blocks: a connection wakes it so it sees the flag.
-        if let Err(e) = UnixStream::connect(&self.path) {
-            opusdm_ipc::err_log!(TAG, "done listener: cannot wake the accept thread: {e}");
-        }
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
                 opusdm_ipc::err_log!(TAG, "done listener: the accept thread panicked");
             }
         }
-        if let Err(e) = std::fs::remove_file(&self.path) {
-            opusdm_ipc::err_log!(TAG, "done listener: cannot remove {}: {e}", self.path.display());
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.file_type().is_socket() && m.ino() == self.inode => {
+                if let Err(e) = std::fs::remove_file(&self.path) {
+                    opusdm_ipc::err_log!(TAG, "done listener: cannot remove {}: {e}", self.path.display());
+                }
+            }
+            Ok(_) => opusdm_ipc::err_log!(TAG, "done listener: {} is not ours any more, left in place", self.path.display()),
+            Err(e) => opusdm_ipc::err_log!(TAG, "done listener: socket file {} is gone: {e}", self.path.display()),
         }
     }
 }
 
+/// Make room at `path`: nothing there is fine, a dead socket file is removed,
+/// anything else (regular file, symlink, live socket) is refused.
+fn _clear_stale(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+    };
+    if !meta.file_type().is_socket() { return Err(format!("{} exists and is not a socket, not touching it", path.display())); }
+    if UnixStream::connect(path).is_ok() { return Err(format!("{} is in use by another listener", path.display())); }
+    std::fs::remove_file(path).map_err(|e| format!("cannot remove the stale socket {}: {e}", path.display()))
+}
+
+/// Wait up to `POLL_MS` for the listener to become readable.
+fn _wait_readable(listener: &UnixListener) {
+    let mut fds = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `fds` is one valid pollfd that lives for the whole call.
+    unsafe { libc::poll(&mut fds, 1, POLL_MS) };
+}
+
 /// Accept connections until asked to stop or the channel is closed.
 fn _accept_loop(listener: UnixListener, tx: async_channel::Sender<(u64, i32)>, stop: Arc<AtomicBool>) {
-    for stream in listener.incoming() {
+    loop {
         if stop.load(Ordering::SeqCst) { return; }
-        let stream = match stream {
-            Ok(s) => s,
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                _wait_readable(&listener);
+                continue;
+            }
             Err(e) => {
                 opusdm_ipc::err_log!(TAG, "done listener: accept failed: {e}");
+                std::thread::sleep(ACCEPT_ERROR_PAUSE);
                 continue;
             }
         };
@@ -116,16 +155,36 @@ fn _accept_loop(listener: UnixListener, tx: async_channel::Sender<(u64, i32)>, s
     }
 }
 
-/// Read and parse the one line of a connection; failures are logged.
-fn _read_line(stream: UnixStream) -> Option<(u64, i32)> {
-    if let Err(e) = stream.set_read_timeout(Some(READ_TIMEOUT)) {
-        opusdm_ipc::err_log!(TAG, "done listener: cannot set the read timeout: {e}");
-    }
-    let mut line = String::new();
-    if let Err(e) = BufReader::new(stream).take(256).read_line(&mut line) {
-        opusdm_ipc::err_log!(TAG, "done listener: read failed: {e}");
+/// Read and parse the one line of a connection within `READ_DEADLINE`;
+/// failures are logged.
+fn _read_line(mut stream: UnixStream) -> Option<(u64, i32)> {
+    if let Err(e) = stream.set_nonblocking(false) {
+        opusdm_ipc::err_log!(TAG, "done listener: cannot make the client blocking: {e}");
         return None;
     }
+    let deadline = Instant::now() + READ_DEADLINE;
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    while bytes.len() < MAX_LINE && bytes.last() != Some(&b'\n') {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            opusdm_ipc::err_log!(TAG, "done listener: client too slow, got {:?}", String::from_utf8_lossy(&bytes));
+            return None;
+        }
+        if let Err(e) = stream.set_read_timeout(Some(left)) {
+            opusdm_ipc::err_log!(TAG, "done listener: cannot set the read timeout: {e}");
+            return None;
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => bytes.push(byte[0]),
+            Err(e) => {
+                opusdm_ipc::err_log!(TAG, "done listener: read failed: {e}");
+                return None;
+            }
+        }
+    }
+    let line = String::from_utf8_lossy(&bytes).into_owned();
     let pair = _parse_line(&line);
     if pair.is_none() { opusdm_ipc::err_log!(TAG, "done listener: malformed line {line:?}"); }
     pair
@@ -179,13 +238,82 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_file_is_replaced() {
+    fn a_regular_file_at_the_path_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.sock");
-        std::fs::write(&path, "stale").unwrap();
+        std::fs::write(&path, "precious").unwrap();
+        assert!(DoneListener::bind(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "precious");
+    }
+
+    #[test]
+    fn a_dead_socket_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
         let listener = DoneListener::bind(&path).unwrap();
         send_done(&path, 1, 0).unwrap();
         assert_eq!(listener.rx().recv_blocking().unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn a_live_listener_is_not_stolen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let first = DoneListener::bind(&path).unwrap();
+        assert!(DoneListener::bind(&path).is_err());
+        send_done(&path, 2, 0).unwrap();
+        assert_eq!(first.rx().recv_blocking().unwrap(), (2, 0));
+    }
+
+    #[test]
+    fn a_symlink_at_the_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "x").unwrap();
+        let path = dir.path().join("s.sock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(DoneListener::bind(&path).is_err());
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn drop_returns_when_the_socket_file_was_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let listener = DoneListener::bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(listener);
+            let _ = done_tx.send(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "Drop hung");
+    }
+
+    #[test]
+    fn drop_leaves_a_file_that_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let listener = DoneListener::bind(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "other").unwrap();
+        drop(listener);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other");
+    }
+
+    #[test]
+    fn a_slow_client_cannot_hold_the_loop_longer_than_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let listener = DoneListener::bind(&path).unwrap();
+        let mut slow = UnixStream::connect(&path).unwrap();
+        slow.write_all(b"1").unwrap();
+        let start = Instant::now();
+        drop(listener);
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
