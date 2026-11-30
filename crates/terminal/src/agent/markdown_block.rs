@@ -23,9 +23,11 @@
 //!
 //! Chunks are added with [`MarkdownBlock::append`]; the whole text is
 //! parsed again and the buffer replaced at most every
-//! `MARKDOWN_REFRESH_MS`, through one `glib::timeout_add_local_once` that
-//! holds a `Weak<MarkdownBlock>` (a failed upgrade is logged), and once more
-//! by [`MarkdownBlock::finish`], so the last chunk is never lost.
+//! `MARKDOWN_REFRESH_MS` (more when a rendering is slow: twice its time, up
+//! to `MARKDOWN_MAX_DELAY_MS`), through one `glib::timeout_add_local_once`
+//! that holds a `Weak<MarkdownBlock>` (a failed upgrade is logged), and once
+//! more by [`MarkdownBlock::finish`], so the last chunk is never lost. Past
+//! `MARKDOWN_LIVE_MAX_BYTES` a block is not rendered again until `finish`.
 //!
 //! The sidebar owns the `Rc<MarkdownBlock>` while the block is the one being
 //! written (`TextBlock` in `sidebar.rs`); `finish` cancels the pending timer
@@ -47,6 +49,16 @@ use std::rc::{Rc, Weak};
 /// Shortest time between two renderings of a streamed block, in
 /// milliseconds.
 pub const MARKDOWN_REFRESH_MS: u32 = 100;
+
+/// Longest wait between two renderings of a streamed block, in
+/// milliseconds, however slow the last rendering was (see [`next_gap_ms`]).
+pub const MARKDOWN_MAX_DELAY_MS: u32 = 2000;
+
+/// Size of the text, in bytes, above which a streamed block is no longer
+/// rendered while it streams: re-parsing and refilling a big answer takes
+/// long enough to make every terminal of the process stutter. The text
+/// shown so far stays; `finish` renders the whole answer once.
+pub const MARKDOWN_LIVE_MAX_BYTES: usize = 256 * 1024;
 
 /// CSS class of the text view of a Markdown block (transparent background,
 /// see `TERMINAL_CSS`).
@@ -75,21 +87,36 @@ pub fn link_is_openable(target: &str) -> bool {
 }
 
 /// True when a block must be rendered now: it has text not yet shown
-/// (`dirty`) and at least `MARKDOWN_REFRESH_MS` passed since the last
-/// rendering at `last_ms` (a clock that went back counts as no time). The
-/// final rendering of a block does not ask: `finish` always renders a dirty
-/// block.
-pub fn should_refresh(now_ms: u64, last_ms: u64, dirty: bool) -> bool {
-    dirty && now_ms.saturating_sub(last_ms) >= u64::from(MARKDOWN_REFRESH_MS)
+/// (`dirty`) and at least `gap_ms` (`MARKDOWN_REFRESH_MS`, or more after a
+/// slow rendering, see [`next_gap_ms`]) passed since the last rendering
+/// ended at `last_ms` (a clock that went back counts as no time). The final
+/// rendering of a block does not ask: `finish` always renders a dirty block.
+pub fn should_refresh(now_ms: u64, last_ms: u64, gap_ms: u32, dirty: bool) -> bool {
+    dirty && now_ms >= last_ms && now_ms - last_ms >= u64::from(gap_ms)
 }
 
-/// Milliseconds to wait before the next rendering of a block last rendered
-/// at `last_ms`: what is left of `MARKDOWN_REFRESH_MS`, at least 1 and at
-/// most `MARKDOWN_REFRESH_MS` (a clock that went back waits the full time).
-pub fn refresh_delay_ms(now_ms: u64, last_ms: u64) -> u32 {
-    if now_ms < last_ms { return MARKDOWN_REFRESH_MS; }
-    let left = u64::from(MARKDOWN_REFRESH_MS).saturating_sub(now_ms - last_ms);
-    u32::try_from(left).unwrap_or(MARKDOWN_REFRESH_MS).max(1)
+/// The wait before the next rendering after one that took `render_ms`:
+/// twice that time, at least `MARKDOWN_REFRESH_MS` and at most
+/// `MARKDOWN_MAX_DELAY_MS`, so the main loop (shared by every terminal
+/// window of the process) spends at most a third of its time rendering.
+pub fn next_gap_ms(render_ms: u64) -> u32 {
+    let doubled = render_ms.saturating_mul(2).min(u64::from(MARKDOWN_MAX_DELAY_MS));
+    u32::try_from(doubled).unwrap_or(MARKDOWN_MAX_DELAY_MS).max(MARKDOWN_REFRESH_MS)
+}
+
+/// True while a block of `source_bytes` bytes is still rendered as it
+/// streams (see `MARKDOWN_LIVE_MAX_BYTES`).
+pub fn renders_live(source_bytes: usize) -> bool {
+    source_bytes <= MARKDOWN_LIVE_MAX_BYTES
+}
+
+/// Milliseconds to wait before the next rendering of a block whose last
+/// rendering ended at `last_ms`: what is left of `gap_ms`, at least 1 and
+/// at most `gap_ms` (a clock that went back waits the full time).
+pub fn refresh_delay_ms(now_ms: u64, last_ms: u64, gap_ms: u32) -> u32 {
+    if now_ms < last_ms { return gap_ms.max(1); }
+    let left = u64::from(gap_ms).saturating_sub(now_ms - last_ms);
+    u32::try_from(left).unwrap_or(gap_ms).max(1)
 }
 
 /// True when the interface is dark: the `gtk-interface-color-scheme` nick
@@ -139,8 +166,15 @@ pub struct MarkdownBlock {
     source: RefCell<String>,
     /// True when `source` changed since the last rendering.
     dirty: Cell<bool>,
-    /// Monotonic time of the last rendering, in milliseconds (0: never).
+    /// Monotonic time of the end of the last rendering, in milliseconds
+    /// (0: never).
     last_ms: Cell<u64>,
+    /// Wait before the next rendering, from the length of the last one
+    /// (see [`next_gap_ms`]).
+    gap_ms: Cell<u32>,
+    /// True once the text passed `MARKDOWN_LIVE_MAX_BYTES`: no rendering
+    /// until `finish`.
+    over_live_max: Cell<bool>,
     /// The pending refresh timer, if any. Taken by the timer itself when it
     /// fires, so a `Some` here is always a source that can be removed.
     timer: RefCell<Option<glib::SourceId>>,
@@ -149,6 +183,9 @@ pub struct MarkdownBlock {
     links: Rc<RefCell<Vec<LinkRange>>>,
     /// Renderings done, for the debug trace of `finish`.
     renders: Cell<u64>,
+    /// Total and longest rendering time, in milliseconds, for the debug
+    /// trace of `finish`.
+    render_ms: Cell<(u64, u64)>,
 }
 
 impl MarkdownBlock {
@@ -182,9 +219,12 @@ impl MarkdownBlock {
             source: RefCell::new(String::new()),
             dirty: Cell::new(false),
             last_ms: Cell::new(0),
+            gap_ms: Cell::new(MARKDOWN_REFRESH_MS),
+            over_live_max: Cell::new(false),
             timer: RefCell::new(None),
             links,
             renders: Cell::new(0),
+            render_ms: Cell::new((0, 0)),
         })
     }
 
@@ -194,31 +234,48 @@ impl MarkdownBlock {
     }
 
     /// Add `chunk` (already sanitised) to the text; rendered now when the
-    /// last rendering is old enough, else by the pending timer.
+    /// last rendering is old enough, else by the pending timer. Past
+    /// `MARKDOWN_LIVE_MAX_BYTES` nothing is rendered until `finish`.
     pub fn append(&self, chunk: &str) {
         if chunk.is_empty() { return; }
         self.source.borrow_mut().push_str(chunk);
         self.dirty.set(true);
+        if !self._live() { return; }
         let now = _now_ms();
-        if should_refresh(now, self.last_ms.get(), true) {
+        if should_refresh(now, self.last_ms.get(), self.gap_ms.get(), true) {
             self._cancel_timer();
-            self._render(now);
+            self._render();
             return;
         }
-        self._schedule(refresh_delay_ms(now, self.last_ms.get()));
+        self._schedule(refresh_delay_ms(now, self.last_ms.get(), self.gap_ms.get()));
+    }
+
+    /// True while the block is still rendered as it streams; the first
+    /// time the text passes `MARKDOWN_LIVE_MAX_BYTES` the pending timer is
+    /// dropped (and a debug trace written).
+    fn _live(&self) -> bool {
+        if self.over_live_max.get() { return false; }
+        let bytes = self.source.borrow().len();
+        if renders_live(bytes) { return true; }
+        self.over_live_max.set(true);
+        self._cancel_timer();
+        opusdm_ipc::debug_log!(TAG, "agent markdown block: {bytes} bytes, over {MARKDOWN_LIVE_MAX_BYTES}: no more rendering until the answer ends");
+        false
     }
 
     /// The block is complete: cancel the pending timer and render what was
     /// not shown yet.
     pub fn finish(&self) {
         self._cancel_timer();
-        if self.dirty.get() { self._render(_now_ms()); }
+        if self.dirty.get() { self._render(); }
         opusdm_ipc::debug_log!(
             TAG,
-            "agent markdown block finished: {} source chars, {} shown chars, {} renderings, {} links, natural width {}, text hash {:016x}",
+            "agent markdown block finished: {} source chars, {} shown chars, {} renderings ({} ms in all, longest {} ms), {} links, natural width {}, text hash {:016x}",
             self.source.borrow().chars().count(),
             self.text().chars().count(),
             self.renders.get(),
+            self.render_ms.get().0,
+            self.render_ms.get().1,
             self.links.borrow().len(),
             self.root.measure(gtk::Orientation::Horizontal, -1).1,
             _text_hash(&self.text())
@@ -242,7 +299,7 @@ impl MarkdownBlock {
                 return;
             };
             block.timer.borrow_mut().take();
-            if block.dirty.get() { block._render(_now_ms()); }
+            if block.dirty.get() && !block.over_live_max.get() { block._render(); }
         });
         *self.timer.borrow_mut() = Some(id);
     }
@@ -253,8 +310,11 @@ impl MarkdownBlock {
     }
 
     /// Parse the whole text again and replace the buffer with it, keeping
-    /// the selection by character offsets (clamped to the new text).
-    fn _render(&self, now_ms: u64) {
+    /// the selection by character offsets (clamped to the new text). The
+    /// time it took sets the wait before the next one (see
+    /// [`next_gap_ms`]); `last_ms` is the time it ended.
+    fn _render(&self) {
+        let started = _now_ms();
         let buffer = self.view.buffer();
         let selection = buffer.selection_bounds().map(|(a, b)| (a.offset(), b.offset()));
         let runs = safe_runs(&self.source.borrow());
@@ -266,8 +326,13 @@ impl MarkdownBlock {
             buffer.select_range(&buffer.iter_at_offset(from.min(count)), &buffer.iter_at_offset(to.min(count)));
         }
         self.dirty.set(false);
-        self.last_ms.set(now_ms);
+        let ended = _now_ms();
+        let took = ended.saturating_sub(started);
+        self.last_ms.set(ended);
+        self.gap_ms.set(next_gap_ms(took));
         self.renders.set(self.renders.get() + 1);
+        let (total, longest) = self.render_ms.get();
+        self.render_ms.set((total + took, longest.max(took)));
     }
 }
 
@@ -385,27 +450,58 @@ mod tests {
     #[test]
     fn a_dirty_block_refreshes_after_the_refresh_time() {
         let step = u64::from(MARKDOWN_REFRESH_MS);
-        assert!(should_refresh(10_000, 0, true), "the first rendering is at once");
-        assert!(should_refresh(10_000 + step, 10_000, true));
-        assert!(should_refresh(10_000 + step + 50, 10_000, true));
-        assert!(!should_refresh(10_000 + step - 1, 10_000, true));
-        assert!(!should_refresh(10_000, 10_000, true));
+        assert!(should_refresh(10_000, 0, MARKDOWN_REFRESH_MS, true), "the first rendering is at once");
+        assert!(should_refresh(10_000 + step, 10_000, MARKDOWN_REFRESH_MS, true));
+        assert!(should_refresh(10_000 + step + 50, 10_000, MARKDOWN_REFRESH_MS, true));
+        assert!(!should_refresh(10_000 + step - 1, 10_000, MARKDOWN_REFRESH_MS, true));
+        assert!(!should_refresh(10_000, 10_000, MARKDOWN_REFRESH_MS, true));
     }
 
     #[test]
     fn a_clean_block_never_refreshes_and_a_clock_going_back_waits() {
-        assert!(!should_refresh(10_000, 0, false));
-        assert!(!should_refresh(99_999, 10_000, false));
-        assert!(!should_refresh(5_000, 10_000, true));
+        assert!(!should_refresh(10_000, 0, MARKDOWN_REFRESH_MS, false));
+        assert!(!should_refresh(99_999, 10_000, MARKDOWN_REFRESH_MS, false));
+        assert!(!should_refresh(5_000, 10_000, MARKDOWN_REFRESH_MS, true));
     }
 
     #[test]
     fn the_timer_waits_what_is_left_of_the_refresh_time() {
-        assert_eq!(refresh_delay_ms(10_030, 10_000), MARKDOWN_REFRESH_MS - 30);
-        assert_eq!(refresh_delay_ms(10_000, 10_000), MARKDOWN_REFRESH_MS);
-        assert_eq!(refresh_delay_ms(10_099, 10_000), 1);
-        assert_eq!(refresh_delay_ms(10_500, 10_000), 1, "never zero: the timer always waits a little");
-        assert_eq!(refresh_delay_ms(5_000, 10_000), MARKDOWN_REFRESH_MS, "a clock going back waits the full time");
+        assert_eq!(refresh_delay_ms(10_030, 10_000, MARKDOWN_REFRESH_MS), MARKDOWN_REFRESH_MS - 30);
+        assert_eq!(refresh_delay_ms(10_000, 10_000, MARKDOWN_REFRESH_MS), MARKDOWN_REFRESH_MS);
+        assert_eq!(refresh_delay_ms(10_099, 10_000, MARKDOWN_REFRESH_MS), 1);
+        assert_eq!(refresh_delay_ms(10_500, 10_000, MARKDOWN_REFRESH_MS), 1, "never zero: the timer always waits a little");
+        assert_eq!(refresh_delay_ms(5_000, 10_000, MARKDOWN_REFRESH_MS), MARKDOWN_REFRESH_MS, "a clock going back waits the full time");
+    }
+
+    #[test]
+    fn a_fast_rendering_keeps_the_refresh_time_and_a_slow_one_doubles() {
+        assert_eq!(next_gap_ms(0), MARKDOWN_REFRESH_MS);
+        assert_eq!(next_gap_ms(10), MARKDOWN_REFRESH_MS);
+        assert_eq!(next_gap_ms(50), MARKDOWN_REFRESH_MS);
+        assert_eq!(next_gap_ms(80), 160);
+        assert_eq!(next_gap_ms(400), 800);
+        assert_eq!(next_gap_ms(1000), MARKDOWN_MAX_DELAY_MS);
+        assert_eq!(next_gap_ms(u64::MAX), MARKDOWN_MAX_DELAY_MS, "a huge duration is capped, no overflow");
+    }
+
+    #[test]
+    fn the_gap_of_a_slow_block_delays_its_next_rendering() {
+        assert!(!should_refresh(10_500, 10_000, 800, true));
+        assert!(should_refresh(10_800, 10_000, 800, true));
+        assert!(!should_refresh(10_800, 10_000, 800, false));
+        assert!(!should_refresh(5_000, 10_000, 800, true));
+        assert_eq!(refresh_delay_ms(10_500, 10_000, 800), 300);
+        assert_eq!(refresh_delay_ms(5_000, 10_000, 800), 800);
+        assert_eq!(refresh_delay_ms(20_000, 10_000, 800), 1);
+    }
+
+    #[test]
+    fn a_big_block_stops_rendering_while_it_streams() {
+        assert!(renders_live(0));
+        assert!(renders_live(MARKDOWN_LIVE_MAX_BYTES));
+        assert!(!renders_live(MARKDOWN_LIVE_MAX_BYTES + 1));
+        assert!(!renders_live(1_500_000));
+        assert_eq!(MARKDOWN_LIVE_MAX_BYTES, 256 * 1024);
     }
 
     #[test]
@@ -468,6 +564,26 @@ mod tests {
         _the_timer_renders_and_finish_leaves_none_pending();
         _wide_content_does_not_widen_the_block();
         _a_rendering_keeps_the_selection();
+        _a_big_block_renders_only_at_the_end();
+    }
+
+    /// Past `MARKDOWN_LIVE_MAX_BYTES` the text shown stays as it was, with
+    /// no timer, until `finish` shows all of it.
+    fn _a_big_block_renders_only_at_the_end() {
+        let block = MarkdownBlock::new();
+        block.append("start\n\n");
+        let shown = block.text();
+        let line = "word **bold** `code` more words\n\n";
+        while block.source.borrow().len() <= MARKDOWN_LIVE_MAX_BYTES {
+            block.append(line);
+        }
+        block.append("BIG END");
+        assert!(block.over_live_max.get() && block.timer.borrow().is_none());
+        _spin(u64::from(MARKDOWN_REFRESH_MS) * 3);
+        assert_eq!(block.text(), shown, "no rendering while over the limit");
+        block.finish();
+        assert!(block.text().trim_end().ends_with("BIG END"));
+        assert!(!block.dirty.get());
     }
 
     /// A Markdown text with every feature and hostile parts.

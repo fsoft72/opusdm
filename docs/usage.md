@@ -1009,6 +1009,8 @@ split panes in the style of Terminator.
     bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
     You can select their text with the mouse and copy it with the right-click menu. A long code
     line or a wide table scrolls sideways inside its answer instead of widening the sidebar.
+    A very long answer (over 256 KiB) is no longer redrawn while it streams: the text shown so
+    far stays, and the whole answer appears when it ends.
     Pictures are never loaded: only their description is shown, as `[image: ...]`. HTML tags
     are dropped, never interpreted. A link shows its target when the pointer rests on it, and
     opens on a click only for `http`, `https` and `mailto` (through the default handler of the

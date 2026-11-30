@@ -43,6 +43,9 @@
 //! - `stream-markdown [port]`: the same text in `MARKDOWN_CHUNK_CHARS`
 //!   character chunks with a `MARKDOWN_CHUNK_PAUSE_MS` pause every
 //!   `MARKDOWN_CHUNKS_PER_PAUSE` chunks.
+//! - `stream-big [kib]`: streams about `kib` KiB (default
+//!   `BIG_DEFAULT_KIB`) of Markdown in `BIG_CHUNK_CHARS` character chunks,
+//!   ending with the line `BIG-END`.
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! Arguments: `--exit-at-start` writes a line on stderr and exits with code 2
@@ -80,6 +83,10 @@ const MARKDOWN_CHUNK_CHARS: usize = 7;
 const MARKDOWN_CHUNKS_PER_PAUSE: usize = 20;
 /// Length of a pause of `stream-markdown`, in milliseconds.
 const MARKDOWN_CHUNK_PAUSE_MS: u64 = 15;
+/// Size of `stream-big` when none is given, in KiB.
+const BIG_DEFAULT_KIB: usize = 1500;
+/// Characters per chunk of `stream-big`.
+const BIG_CHUNK_CHARS: usize = 400;
 /// Length of the unbroken word of `markdown`.
 const LONG_WORD_CHARS: usize = 5000;
 
@@ -224,6 +231,19 @@ Long word: {long_word}\n\n\
     )
 }
 
+/// The text of `stream-big`: Markdown paragraphs, lists and code up to
+/// about `kib` KiB, then `BIG-END`.
+fn big_markdown(kib: usize) -> String {
+    let mut text = String::new();
+    let mut n = 0;
+    while text.len() < kib * 1024 {
+        n += 1;
+        text.push_str(&format!("## Part {n}\n\nSome **bold** and *italic* words with `code` and a [link](https://example.org/{n}).\n\n- item {n}\n  - nested\n\n```rust\nlet x{n} = {n};\n```\n\n"));
+    }
+    text.push_str("BIG-END");
+    text
+}
+
 /// Streams `text` in `MARKDOWN_CHUNK_CHARS` character chunks, pausing
 /// every `MARKDOWN_CHUNKS_PER_PAUSE` chunks.
 async fn stream_in_chunks(connection: &ConnectionTo<Client>, session_id: &SessionId, text: &str) -> Result<()> {
@@ -338,6 +358,14 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             let count: usize = rest.first().and_then(|n| n.parse().ok()).unwrap_or(10);
             for i in 1..=count {
                 say(&connection, &session_id, &format!("w{i} "))?;
+            }
+        }
+        "stream-big" => {
+            let kib = rest.first().and_then(|k| k.parse().ok()).unwrap_or(BIG_DEFAULT_KIB);
+            let chars: Vec<char> = big_markdown(kib).chars().collect();
+            for (index, chunk) in chars.chunks(BIG_CHUNK_CHARS).enumerate() {
+                say(&connection, &session_id, &chunk.iter().collect::<String>())?;
+                if index % MARKDOWN_CHUNKS_PER_PAUSE == MARKDOWN_CHUNKS_PER_PAUSE - 1 { pause(MARKDOWN_CHUNK_PAUSE_MS).await; }
             }
         }
         "markdown" | "stream-markdown" => {
