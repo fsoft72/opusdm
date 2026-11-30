@@ -46,6 +46,17 @@ fn main() -> gtk::glib::ExitCode {
         return gtk::glib::ExitCode::SUCCESS;
     }
 
+    // The helper typed by the agent: no window, no GTK, just the socket.
+    if let Some((id, socket, code)) = &options.agent_done {
+        return match agent::done::send_done(socket, *id, *code) {
+            Ok(()) => gtk::glib::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("opusdm-terminal: {e}");
+                gtk::glib::ExitCode::FAILURE
+            }
+        };
+    }
+
     // Every launch is its own process with its own window, like the other
     // terminals started by `exec:` hotkeys.
     let app = gtk::Application::builder()

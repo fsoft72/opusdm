@@ -18,6 +18,10 @@ pub struct LaunchOptions {
     pub command: Option<Vec<String>>,
     /// Whether only the help was asked for.
     pub help: bool,
+    /// Hidden helper form `--agent-done ID SOCKET CODE`, typed by the agent
+    /// after its command: tell the terminal listening on SOCKET that command
+    /// ID ended with exit code CODE, then exit without opening a window.
+    pub agent_done: Option<(u64, PathBuf, i32)>,
 }
 
 /// Parse the arguments after the program name.
@@ -36,6 +40,14 @@ pub fn parse_args(args: &[String]) -> Result<LaunchOptions, String> {
             "-e" | "--command" => {
                 let shell = crate::pane::detect_user_shell();
                 options.command = Some(vec![shell, "-c".into(), value(arg)?]);
+            }
+            "--agent-done" => {
+                let id = value(arg)?;
+                let socket = value(arg)?;
+                let code = value(arg)?;
+                let id = id.parse::<u64>().map_err(|_| format!("{arg}: bad id {id:?}"))?;
+                let code = code.parse::<i32>().map_err(|_| format!("{arg}: bad exit code {code:?}"))?;
+                options.agent_done = Some((id, PathBuf::from(socket), code));
             }
             "-x" | "--execute" => {
                 let rest = args[i + 1..].to_vec();
@@ -86,6 +98,21 @@ mod tests {
         let options = parse_args(&args(&["-e", "ls -l"])).unwrap();
         let command = options.command.unwrap();
         assert_eq!(&command[1..], &args(&["-c", "ls -l"])[..]);
+    }
+
+    #[test]
+    fn agent_done_parses_id_socket_and_code() {
+        let options = parse_args(&args(&["--agent-done", "12", "/run/x.sock", "130"])).unwrap();
+        assert_eq!(options.agent_done, Some((12, PathBuf::from("/run/x.sock"), 130)));
+        assert!(parse_args(&[]).unwrap().agent_done.is_none());
+    }
+
+    #[test]
+    fn agent_done_with_a_bad_number_is_an_error() {
+        assert!(parse_args(&args(&["--agent-done", "x", "/s", "0"])).is_err());
+        assert!(parse_args(&args(&["--agent-done", "1", "/s", "zz"])).is_err());
+        assert!(parse_args(&args(&["--agent-done", "-1", "/s", "0"])).is_err());
+        assert!(parse_args(&args(&["--agent-done", "1", "/s"])).is_err());
     }
 
     #[test]

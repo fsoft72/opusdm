@@ -4,5 +4,6 @@
 #![allow(dead_code)]
 
 pub mod config;
+pub mod done;
 pub mod screen;
 pub mod wrap;
