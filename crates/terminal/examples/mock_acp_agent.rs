@@ -34,6 +34,15 @@
 //! - `kill-at <ms> <shell line>`: creates a terminal, waits `ms`, sends kill
 //!   and release for it (without waiting for its end) and streams `kill-at
 //!   done`.
+//! - `markdown [port]`: streams [`markdown_sample`] in one chunk: every
+//!   Markdown feature the sidebar renders plus hostile input (a remote
+//!   picture at `http://127.0.0.1:<port>/pwned.png`, default port
+//!   `MARKDOWN_IMAGE_PORT`, raw HTML, `javascript:` and `file:` links, an
+//!   unterminated code fence, a 5000 character word, a wide table, deeply
+//!   nested lists).
+//! - `stream-markdown [port]`: the same text in `MARKDOWN_CHUNK_CHARS`
+//!   character chunks with a `MARKDOWN_CHUNK_PAUSE_MS` pause every
+//!   `MARKDOWN_CHUNKS_PER_PAUSE` chunks.
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! Arguments: `--exit-at-start` writes a line on stderr and exits with code 2
@@ -62,6 +71,17 @@ const TOOL_ID: &str = "tool-1";
 const KILL_AFTER_MS: u64 = 1500;
 /// How long `hang` waits (never in practice).
 const HANG_SECONDS: u64 = 3600;
+
+/// Port of the remote picture of `markdown` when none is given.
+const MARKDOWN_IMAGE_PORT: u16 = 47321;
+/// Characters per chunk of `stream-markdown`.
+const MARKDOWN_CHUNK_CHARS: usize = 7;
+/// Chunks of `stream-markdown` between two pauses.
+const MARKDOWN_CHUNKS_PER_PAUSE: usize = 20;
+/// Length of a pause of `stream-markdown`, in milliseconds.
+const MARKDOWN_CHUNK_PAUSE_MS: u64 = 15;
+/// Length of the unbroken word of `markdown`.
+const LONG_WORD_CHARS: usize = 5000;
 
 /// Counter of the tool calls of `run`, for unique ids.
 static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -176,6 +196,45 @@ async fn peek_terminal(connection: &ConnectionTo<Client>, session_id: &SessionId
     say(connection, session_id, &format!("before: {:?} exit {before_code}; after: exit {code}: {}", before.output, after.output))
 }
 
+/// The text of the `markdown` and `stream-markdown` prompts, with the
+/// remote picture on `port`. It ends with an unterminated code fence whose
+/// last line is `LAST-CHUNK-END`.
+fn markdown_sample(port: u16) -> String {
+    let long_word = "x".repeat(LONG_WORD_CHARS);
+    let wide_header: Vec<String> = (1..=30).map(|i| format!("column{i}")).collect();
+    let wide_rule = vec!["---"; 30].join(" | ");
+    let wide_row: Vec<String> = (1..=30).map(|i| format!("value-{i}-wide")).collect();
+    format!(
+        "# Heading one\n\n## Heading two\n\n### Heading three\n\n\
+Some **bold**, *italic*, ~~strike~~ and `inline code` text.\n\n\
+```rust\nfn main() {{\n    let answer = 42; // a comment\n    println!(\"{{answer}}\");\n}}\n```\n\n\
+| Name | Value |\n| --- | ---: |\n| alpha | 1 |\n| beta | 22 |\n\n\
+- item one\n  - nested two\n    - nested three\n- item four\n\n\
+1. first\n2. second\n\n\
+> a quoted line\n\n---\n\n\
+Links: [web](https://example.org/page), [js](javascript:alert(1)), [file](file:///etc/passwd), [mail](mailto:someone@example.org).\n\n\
+Picture: ![remote picture](http://127.0.0.1:{port}/pwned.png)\n\n\
+Raw HTML: <script>alert(1)</script><b>bold</b> end.\n\n\
+Long word: {long_word}\n\n\
+| {} |\n| {wide_rule} |\n| {} |\n\n\
+- l1\n  - l2\n    - l3\n      - l4\n        - l5\n          - l6\n            - l7\n              - l8 deep\n\n\
+```python\nprint(\"unterminated\")\nLAST-CHUNK-END",
+        wide_header.join(" | "),
+        wide_row.join(" | "),
+    )
+}
+
+/// Streams `text` in `MARKDOWN_CHUNK_CHARS` character chunks, pausing
+/// every `MARKDOWN_CHUNKS_PER_PAUSE` chunks.
+async fn stream_in_chunks(connection: &ConnectionTo<Client>, session_id: &SessionId, text: &str) -> Result<()> {
+    let chars: Vec<char> = text.chars().collect();
+    for (index, chunk) in chars.chunks(MARKDOWN_CHUNK_CHARS).enumerate() {
+        say(connection, session_id, &chunk.iter().collect::<String>())?;
+        if index % MARKDOWN_CHUNKS_PER_PAUSE == MARKDOWN_CHUNKS_PER_PAUSE - 1 { pause(MARKDOWN_CHUNK_PAUSE_MS).await; }
+    }
+    Ok(())
+}
+
 /// Returns the text of the first text block of a prompt.
 fn prompt_text(req: &PromptRequest) -> String {
     req.prompt.iter().find_map(|block| match block {
@@ -280,6 +339,11 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             for i in 1..=count {
                 say(&connection, &session_id, &format!("w{i} "))?;
             }
+        }
+        "markdown" | "stream-markdown" => {
+            let port = rest.first().and_then(|p| p.parse().ok()).unwrap_or(MARKDOWN_IMAGE_PORT);
+            let sample = markdown_sample(port);
+            if verb == "markdown" { say(&connection, &session_id, &sample)?; } else { stream_in_chunks(&connection, &session_id, &sample).await?; }
         }
         "bad" => bad_command(&connection, &session_id, rest.first().map_or("", String::as_str)).await?,
         "say-nul" => {

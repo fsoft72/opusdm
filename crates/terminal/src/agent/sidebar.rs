@@ -33,6 +33,7 @@
 
 use crate::actions::Action;
 use crate::agent::config::{AgentConfig, AgentServer};
+use crate::agent::markdown_block::MarkdownBlock;
 use crate::layout;
 use crate::shared::Shared;
 use crate::window;
@@ -216,13 +217,62 @@ struct ToolRow {
     status: String,
 }
 
-/// The streamed text block at the end of the conversation. A label (not a
-/// `TextView`, whose height is computed lazily: a new block was once seen
-/// with no height until the next layout) and its whole text.
+/// The streamed text block at the end of the conversation.
 struct TextBlock {
     kind: BlockKind,
-    label: gtk::Label,
-    text: String,
+    content: BlockContent,
+}
+
+/// What shows a text block.
+enum BlockContent {
+    /// A thought: a label (not a `TextView`, whose height is computed
+    /// lazily: a new block was once seen with no height until the next
+    /// layout) and its whole text.
+    Plain { label: gtk::Label, text: String },
+    /// An answer, rendered as Markdown. Owned here while it is the block
+    /// being written; `TextBlock::finish` renders its last chunks.
+    Markdown(Rc<MarkdownBlock>),
+}
+
+impl TextBlock {
+    /// A new block of `kind` showing `text` (already sanitised).
+    fn new(kind: BlockKind, text: &str) -> TextBlock {
+        let content = match kind {
+            BlockKind::Answer => {
+                let block = MarkdownBlock::new();
+                block.widget().add_css_class(kind.css_class());
+                block.append(text);
+                BlockContent::Markdown(block)
+            }
+            BlockKind::Thought => BlockContent::Plain { label: _message_label(text, kind.css_class()), text: text.to_string() },
+        };
+        TextBlock { kind, content }
+    }
+
+    /// The row of the block in the conversation.
+    fn widget(&self) -> gtk::Widget {
+        match &self.content {
+            BlockContent::Plain { label, .. } => label.clone().upcast(),
+            BlockContent::Markdown(block) => block.widget().clone().upcast(),
+        }
+    }
+
+    /// Add `text` (already sanitised) to the block.
+    fn extend(&mut self, text: &str) {
+        match &mut self.content {
+            BlockContent::Plain { label, text: whole } => {
+                whole.push_str(text);
+                label.set_text(whole);
+            }
+            BlockContent::Markdown(block) => block.append(text),
+        }
+    }
+
+    /// The block is complete: a Markdown block renders what it did not show
+    /// yet and drops its pending refresh.
+    fn finish(&self) {
+        if let BlockContent::Markdown(block) = &self.content { block.finish(); }
+    }
 }
 
 /// The sidebar of one terminal window.
@@ -515,7 +565,8 @@ impl Sidebar {
     /// End the current text block: the next chunk starts a new one.
     pub fn end_agent_block(&self) {
         self._flush_text();
-        self.block.borrow_mut().take();
+        let ended = self.block.borrow_mut().take();
+        if let Some(block) = ended { block.finish(); }
     }
 
     /// Add a short note to the conversation (an automatic answer, a
@@ -543,16 +594,15 @@ impl Sidebar {
         for (kind, text) in segments {
             let extended = match self.block.borrow_mut().as_mut() {
                 Some(block) if block.kind == kind => {
-                    block.text.push_str(&text);
-                    block.label.set_text(&block.text);
+                    block.extend(&text);
                     true
                 }
                 _ => false,
             };
             if extended { continue; }
-            let label = _message_label(&text, kind.css_class());
-            self._push_row(&label);
-            *self.block.borrow_mut() = Some(TextBlock { kind, label, text });
+            let block = TextBlock::new(kind, &text);
+            self._push_row(&block.widget());
+            *self.block.borrow_mut() = Some(block);
         }
     }
 
@@ -704,7 +754,7 @@ impl Sidebar {
     fn _row_in_use(&self, row: &gtk::Widget) -> bool {
         let permission = self.permissions.borrow().values().any(|p| p.upcast_ref::<gtk::Widget>() == row);
         let waiting = self.waiting.borrow().as_ref().is_some_and(|w| w.upcast_ref::<gtk::Widget>() == row);
-        let block = self.block.borrow().as_ref().is_some_and(|b| b.label.upcast_ref::<gtk::Widget>() == row);
+        let block = self.block.borrow().as_ref().is_some_and(|b| &b.widget() == row);
         permission || waiting || block
     }
 

@@ -1005,6 +1005,15 @@ split panes in the style of Terminator.
     there, visibly, in your own shell, so `cd`, variables and aliases persist like commands you
     typed yourself. Each one appears in the sidebar as a `$ command` row with its state and exit
     code.
+  - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
+    bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
+    You can select their text with the mouse and copy it with the right-click menu. A long code
+    line or a wide table scrolls sideways inside its answer instead of widening the sidebar.
+    Pictures are never loaded: only their description is shown, as `[image: ...]`. HTML tags
+    are dropped, never interpreted. A link shows its target when the pointer rests on it, and
+    opens on a click only for `http`, `https` and `mailto` (through the default handler of the
+    desktop); any other link does nothing and is logged. The agent's reasoning, your messages
+    and the tool rows stay plain text.
   - **Stop:** ends the agent's current turn: the sidebar asks the server to cancel (ACP
     `session/cancel`). It does not touch the terminal itself: a command still running gets Ctrl+C
     only if the server then asks to kill it. If it does not, the

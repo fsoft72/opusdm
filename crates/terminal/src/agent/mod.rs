@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod done;
 pub mod exec;
+pub mod markdown_block;
 pub mod paths;
 pub mod screen;
 pub mod session;

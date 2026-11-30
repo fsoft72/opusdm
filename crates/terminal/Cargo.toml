@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 opusdm-ipc = { path = "../ipc" }
 opusdm-ui = { path = "../ui" }
+opusdm-markdown = { path = "../markdown" }
 gtk4.workspace = true
 vte4 = { version = "0.9", features = ["v0_72"] }
 libc.workspace = true
