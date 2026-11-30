@@ -185,12 +185,63 @@ fn _foreground_pgrp(term: &vte4::Terminal) -> Option<i32> {
     Some(pgrp)
 }
 
-/// True when the shell of `term` waits at its prompt with an empty line:
-/// the foreground process group of the pty is the shell's own and the owner
-/// typed nothing since the last Enter.
+/// True when the terminal of the pty master `fd` is in canonical (cooked)
+/// mode. Line editors (readline, zle, fish) switch ICANON off while they wait
+/// at the prompt; a shell running a loop, or waiting in the `read` builtin,
+/// has it on.
+fn _is_canonical(fd: std::os::fd::RawFd) -> Result<bool, String> {
+    // SAFETY: tcgetattr only fills the local struct; a bad fd is an error.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+        return Err(format!("tcgetattr on the pty failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(t.c_lflag & libc::ICANON != 0)
+}
+
+/// Canonical mode of the pty of `term`; `None` (logged) when it cannot be read.
+fn _pty_canonical(term: &vte4::Terminal) -> Option<bool> {
+    let Some(pty) = term.pty() else {
+        opusdm_ipc::err_log!(TAG, "agent: the terminal has no pty, its mode cannot be read");
+        return None;
+    };
+    _is_canonical(pty.fd().as_raw_fd()).inspect_err(|e| opusdm_ipc::err_log!(TAG, "agent: {e}")).ok()
+}
+
+/// The prompt is free when the shell owns the terminal, the owner left
+/// nothing on the line and a line editor is waiting (canonical mode off).
+///
+/// Not caught: a PS2 continuation (the owner pressed Enter on an unfinished
+/// `for ... do`): the line editor waits there too, with a clean line, so a
+/// command would be added to the owner's compound command. Shells with no
+/// line editor (dash, `sh`) keep canonical mode on and are never free.
+fn _prompt_free(shell_in_foreground: bool, dirty: bool, canonical: bool) -> bool {
+    shell_in_foreground && !dirty && !canonical
+}
+
+/// Requires the prompt to be free on two polls in a row: a shell running a
+/// loop of programs takes the terminal back for an instant between them.
+#[derive(Debug, Default)]
+struct PromptWatch {
+    streak: u32,
+}
+
+impl PromptWatch {
+    /// Account for one poll; true once the prompt was free on this poll and
+    /// on the one before.
+    fn observe(&mut self, free: bool) -> bool {
+        self.streak = if free { self.streak + 1 } else { 0 };
+        self.streak >= 2
+    }
+}
+
+/// True when, right now, the shell of `term` waits at its prompt with an
+/// empty line (see `_prompt_free`). `Bridge::run` also wants it on two
+/// polls in a row.
 pub fn is_at_prompt(term: &vte4::Terminal) -> bool {
     let Some(pid) = shell_pid(term) else { return false };
-    _foreground_pgrp(term) == Some(pid) && !input_is_dirty(term)
+    if _foreground_pgrp(term) != Some(pid) || input_is_dirty(term) { return false; }
+    let Some(canonical) = _pty_canonical(term) else { return false };
+    _prompt_free(true, false, canonical)
 }
 
 /// What an agent command gave back.
@@ -402,11 +453,15 @@ fn _check_alive(term: &vte4::Terminal) -> Result<(), String> {
 /// `PROMPT_WAIT`.
 async fn _wait_prompt(term: &vte4::Terminal) -> Result<(), String> {
     let start = Instant::now();
+    let mut watch = PromptWatch::default();
     loop {
         _check_alive(term)?;
-        if is_at_prompt(term) { return Ok(()); }
+        if watch.observe(is_at_prompt(term)) { return Ok(()); }
         if start.elapsed() >= PROMPT_WAIT {
-            return Err(format!("the prompt was not free within {} s (a program is running or text is typed on the line)", PROMPT_WAIT.as_secs()));
+            return Err(format!(
+                "the prompt was not free within {} s: a program or the shell is busy, the shell has no line editor (dash, sh), or text is typed on the line (press Enter or Ctrl+C on the line)",
+                PROMPT_WAIT.as_secs()
+            ));
         }
         glib::timeout_future(POLL).await;
     }
@@ -586,6 +641,66 @@ fn _strip_deleted(path: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh pty pair (master, slave), closed when dropped.
+    fn pty_pair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty writes two new fds; the other pointers may be null.
+        let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) };
+        assert_eq!(rc, 0, "openpty failed");
+        // SAFETY: both fds were just opened and are owned by nobody else.
+        unsafe { (std::os::fd::OwnedFd::from_raw_fd(master), std::os::fd::OwnedFd::from_raw_fd(slave)) }
+    }
+
+    /// Switch ICANON on the slave side on or off, as a line editor does.
+    fn set_canonical(fd: &std::os::fd::OwnedFd, on: bool) {
+        // SAFETY: tcgetattr / tcsetattr on a valid open fd with a local struct.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut t), 0);
+            if on { t.c_lflag |= libc::ICANON } else { t.c_lflag &= !libc::ICANON }
+            assert_eq!(libc::tcsetattr(fd.as_raw_fd(), libc::TCSANOW, &t), 0);
+        }
+    }
+
+    #[test]
+    fn canonical_mode_follows_the_pty_seen_from_the_master() {
+        let (master, slave) = pty_pair();
+        set_canonical(&slave, true);
+        assert_eq!(_is_canonical(master.as_raw_fd()), Ok(true));
+        set_canonical(&slave, false);
+        assert_eq!(_is_canonical(master.as_raw_fd()), Ok(false));
+        set_canonical(&slave, true);
+        assert_eq!(_is_canonical(master.as_raw_fd()), Ok(true));
+    }
+
+    #[test]
+    fn canonical_mode_of_a_bad_fd_is_an_error() {
+        assert!(_is_canonical(-1).is_err());
+    }
+
+    #[test]
+    fn the_prompt_is_free_only_for_an_idle_line_editor() {
+        // Shell in the foreground, clean line, line editor active.
+        assert!(_prompt_free(true, false, false));
+        // A program in the foreground.
+        assert!(!_prompt_free(false, false, false));
+        // Owner's text on the line.
+        assert!(!_prompt_free(true, true, false));
+        // Shell busy (loop of builtins, `read`, gap in a loop): canonical mode.
+        assert!(!_prompt_free(true, false, true));
+    }
+
+    #[test]
+    fn the_prompt_must_be_free_on_two_polls_in_a_row() {
+        let mut watch = PromptWatch::default();
+        assert!(!watch.observe(true));
+        assert!(watch.observe(true));
+        assert!(!watch.observe(false));
+        assert!(!watch.observe(true));
+        assert!(watch.observe(true));
+    }
 
     #[test]
     fn a_new_tracker_is_clean() {
