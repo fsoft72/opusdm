@@ -60,6 +60,8 @@ pub struct PromptContext {
     server: AgentServer,
     /// The rule goes in the next prompt (servers without a system prompt field).
     rule_pending: bool,
+    /// A turn of this session ended normally, so the rule reached the agent.
+    delivered: bool,
     /// The directory named by the last context line: `None` before the first
     /// prompt, `Some(None)` after an `unknown` line.
     last_dir: Option<Option<PathBuf>>,
@@ -68,13 +70,30 @@ pub struct PromptContext {
 impl PromptContext {
     /// The context of a new session with `server`.
     pub fn new(server: AgentServer) -> Self {
-        PromptContext { server, rule_pending: system_prompt_append(server).is_none(), last_dir: None }
+        PromptContext { server, rule_pending: system_prompt_append(server).is_none(), delivered: false, last_dir: None }
     }
 
     /// Starts over for the same server: the rule and the directory are sent
     /// again with the next prompt.
     pub fn reset(&mut self) {
         *self = PromptContext::new(self.server);
+    }
+
+    /// A turn ended normally: what was sent reached the agent, so the rule
+    /// is not sent again after a later failure.
+    pub fn turn_ended_normally(&mut self) {
+        self.delivered = true;
+    }
+
+    /// A turn failed at the server (the prompt may never have reached the
+    /// model): the directory line is sent again with the next prompt, and
+    /// the rule too while no turn of this session ended normally. Returns
+    /// whether the rule was re-armed.
+    pub fn turn_failed(&mut self) -> bool {
+        self.last_dir = None;
+        if self.delivered || system_prompt_append(self.server).is_some() { return false; }
+        self.rule_pending = true;
+        true
     }
 
     /// The text sent to the agent for the owner's `text`, typed while the
@@ -191,6 +210,40 @@ mod tests {
         claude.build("first", dir);
         claude.reset();
         assert_eq!(claude.build("again", dir), format!("{}again", dir_note("/w")), "a Claude session never gets the rule in a prompt");
+    }
+
+    #[test]
+    fn a_failed_first_turn_sends_the_rule_and_the_directory_again() {
+        let dir = Some(Path::new("/w"));
+        let mut ctx = PromptContext::new(AgentServer::Custom);
+        ctx.build("first", dir);
+        assert!(ctx.turn_failed(), "the rule is re-armed");
+        assert_eq!(ctx.build("retry", dir), format!("{}{}retry", rule_block(), dir_note("/w")));
+        // Claude: no rule in the prompt, the directory line again.
+        let mut ctx = PromptContext::new(AgentServer::ClaudeCode);
+        ctx.build("first", dir);
+        ctx.turn_failed();
+        assert_eq!(ctx.build("retry", dir), format!("{}retry", dir_note("/w")));
+    }
+
+    #[test]
+    fn a_normal_first_turn_keeps_the_rule_sent() {
+        let dir = Some(Path::new("/w"));
+        let mut ctx = PromptContext::new(AgentServer::Custom);
+        ctx.build("first", dir);
+        ctx.turn_ended_normally();
+        assert_eq!(ctx.build("second", dir), "second");
+    }
+
+    #[test]
+    fn a_later_failure_resends_only_the_directory() {
+        let dir = Some(Path::new("/w"));
+        let mut ctx = PromptContext::new(AgentServer::Pi);
+        ctx.build("first", dir);
+        ctx.turn_ended_normally();
+        ctx.build("second", dir);
+        assert!(!ctx.turn_failed(), "the rule was delivered with a turn that ended normally");
+        assert_eq!(ctx.build("retry", dir), format!("{}retry", dir_note("/w")));
     }
 
     #[test]

@@ -37,7 +37,9 @@
 //!   no handle, no callback): created with the session for the configured
 //!   server, replaced by Restart (for the server configured then), reset
 //!   (same server) by a Stop while the server starts (the client then drops
-//!   the queued prompts). It goes away with the session.
+//!   the queued prompts), and re-armed by an `Error` (a failed prompt may
+//!   not have reached the model: the directory line again, and the rule too
+//!   while no turn ended normally). It goes away with the session.
 //!
 //! # What the agent is told
 //!
@@ -533,10 +535,17 @@ impl Session {
                 let first = self.flow.borrow_mut().turn_ended(true);
                 self._end_turn_ui();
                 if reason != END_TURN { self.sidebar.append_note(&format!("Turn ended: {reason}")); }
+                if reason == END_TURN { self.prompt_context.borrow_mut().turn_ended_normally(); }
                 if first { self._schedule_turn_check(); }
             }
             AgentEvent::Error(message) => {
                 opusdm_ipc::err_log!(TAG, "agent: {message}");
+                // A failed prompt may never have reached the model.
+                if self.prompt_context.borrow_mut().turn_failed() {
+                    opusdm_ipc::err_log!(TAG, "agent: no turn of this session ended normally yet, the rule and the directory are sent again with the next prompt");
+                } else {
+                    opusdm_ipc::debug_log!(TAG, "agent: the directory is sent again with the next prompt");
+                }
                 self.flow.borrow_mut().turn_ended(false);
                 self._end_turn_ui();
                 self.sidebar.show_error(&message);

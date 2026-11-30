@@ -52,6 +52,7 @@
 //!   text exactly as received (with the OpusDM context blocks).
 //! - `show-meta`: streams `meta: <json>`, the `_meta` received in
 //!   `session/new` (`null` when there was none).
+//! - `fail`: answers the prompt with an error (no text, no turn end).
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! The behaviour is chosen from the prompt text after the context blocks
@@ -444,6 +445,7 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             let ms = rest.first().and_then(|n| n.parse().ok()).unwrap_or(1000);
             kill_at(&connection, &session_id, ms, rest[1.min(rest.len())..].join(" ")).await?
         }
+        "fail" => return Err(agent_client_protocol::Error::internal_error().data("mock agent: failing the prompt on request")),
         "echo-prompt" => say(&connection, &session_id, &format!("prompt{{{{{{{full}}}}}}}"))?,
         "show-meta" => {
             let meta = SESSION_META.lock().map(|meta| meta.clone()).unwrap_or_else(|_| Some("poisoned".to_string()));
@@ -516,8 +518,10 @@ fn main() -> Result<()> {
                     let connection = cx.clone();
                     let cancels = cancel_rx.clone();
                     cx.spawn(async move {
-                        let stop = run_prompt(connection, req, cancels).await?;
-                        responder.respond(PromptResponse::new(stop))
+                        match run_prompt(connection, req, cancels).await {
+                            Ok(stop) => responder.respond(PromptResponse::new(stop)),
+                            Err(err) => responder.respond_with_error(err),
+                        }
                     })
                 },
                 agent_client_protocol::on_receive_request!(),

@@ -533,3 +533,14 @@ fn the_mock_runs_its_behaviours_after_the_context_blocks() {
     assert_eq!(wait_text(&rig.handle), "w1 ");
     wait_turn_end(&rig.handle);
 }
+
+#[test]
+fn a_failed_prompt_is_an_error_and_the_session_goes_on() {
+    let rig = Rig::ready(&[]);
+    send(&rig.handle, AgentCommand::Prompt("fail".into()));
+    let message = wait_for(&rig.handle, "the prompt error", |event| match event { AgentEvent::Error(message) => Some(message), _ => None });
+    assert!(message.contains("failing the prompt on request"), "{message}");
+    assert_eq!(wait_turn_end(&rig.handle), "Error");
+    send(&rig.handle, AgentCommand::Prompt("after".into()));
+    assert_eq!(wait_text(&rig.handle), "echo: after");
+}
