@@ -106,7 +106,7 @@ Result for `Posix`: `{ <command>\n}; <exe> --agent-done <id> <socket> $?` ; for 
 
 **Files:**
 - Create: `crates/terminal/src/agent/done.rs`
-- Modify: `crates/terminal/src/cli.rs` (new `LaunchOptions.agent_done: Option<(PathBuf, u64, i32)>` and the `--agent-done ID SOCKET CODE` form), `crates/terminal/src/main.rs` (run the helper before any GTK init and exit)
+- Modify: `crates/terminal/src/cli.rs` (new `LaunchOptions.agent_done: Option<(u64, PathBuf, i32)>` and the `--agent-done ID SOCKET CODE` form), `crates/terminal/src/main.rs` (run the helper before any GTK init and exit)
 - Test: unit tests in `done.rs` (tempdir sockets) and `cli.rs`
 
 **Interfaces:**
@@ -114,7 +114,7 @@ Result for `Posix`: `{ <command>\n}; <exe> --agent-done <id> <socket> $?` ; for 
 
 - [ ] **Step 1: Write failing tests**: `socket_path_rejects_a_long_runtime_dir`, `a_sent_done_is_received_with_id_and_code`, `dropping_the_listener_removes_the_socket`, `send_to_a_missing_socket_is_an_error`, in `cli.rs` `agent_done_parses_id_socket_and_code` and `agent_done_with_a_bad_number_is_an_error`.
 - [ ] **Step 2-4: FAIL, implement (a thread accepts connections and pushes into the channel; read errors are logged), PASS + clippy.**
-- [ ] **Step 5: Commit** `terminal: --agent-done helper and its socket`. Run `opusdm-terminal --agent-done <missing> 1 0` by hand: exit status non-zero, message on stderr, no window.
+- [ ] **Step 5: Commit** `terminal: --agent-done helper and its socket`. Run `opusdm-terminal --agent-done 1 <missing-socket> 0` by hand: exit status non-zero, message on stderr, no window.
 
 ### Task 6: Terminal bridge (proof of concept first)
 
