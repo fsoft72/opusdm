@@ -33,10 +33,23 @@
 //!   that holds the bridge, the target terminal and a `Weak<Session>`; its
 //!   `JoinHandle` is kept in the slot, and aborted on kill, release, restart,
 //!   end of the server and window close.
+//! - The session owns the `PromptContext` of its agent session (plain data,
+//!   no handle, no callback): created with the session for the configured
+//!   server, reset by Restart (for the server configured then) and by a Stop
+//!   while the server starts (the client then drops the queued prompts, so
+//!   the rule is sent again). It goes away with the session.
+//!
+//! # What the agent is told
+//!
+//! The chat shows only what the owner typed. The text sent to the agent may
+//! carry, before it, the working directory rule (first prompt of a session,
+//! servers without a system prompt field) and an `Active shell directory`
+//! line when the active terminal's directory changed (see `agent::guard`).
 
 use crate::agent::command_row::command_heading;
 use crate::agent::client::{self, AgentCommand, AgentEvent, AgentHandle, AgentStatus, PermissionChoice, TerminalRequest};
 use crate::agent::exec::{self, RunPhase, RunResult};
+use crate::agent::guard::PromptContext;
 use crate::agent::sidebar::{self, PermissionButton, Sidebar, SidebarOutput, SidebarState};
 use crate::agent::slots::{limit_output, KillAction, Phase, Slots, NOT_CAPTURABLE_TEXT};
 use crate::pane;
@@ -264,6 +277,8 @@ pub struct Session {
     flow: RefCell<Flow>,
     slots: RefCell<Slots<SlotTask>>,
     permissions: RefCell<HashMap<u64, PendingPermission>>,
+    /// What this agent session was already told (rule, last directory).
+    prompt_context: RefCell<PromptContext>,
     /// Clones of the receivers of the two loops, closed by `shutdown`.
     events_rx: async_channel::Receiver<AgentEvent>,
     output_rx: async_channel::Receiver<SidebarOutput>,
@@ -302,6 +317,7 @@ pub fn start(shared: &Rc<Shared>, window: &gtk::ApplicationWindow, sidebar: &Rc<
         flow: RefCell::new(Flow::default()),
         slots: RefCell::new(Slots::default()),
         permissions: RefCell::new(HashMap::new()),
+        prompt_context: RefCell::new(PromptContext::new(config.server)),
         events_rx: events_rx.clone(),
         output_rx: output_rx.clone(),
         closed: Cell::new(false),
@@ -422,12 +438,24 @@ impl Session {
     fn _on_output(self: &Rc<Self>, action: SidebarOutput) {
         match action {
             SidebarOutput::Prompt(text) => {
-                if !self._send(AgentCommand::Prompt(text)) { return; }
+                // The chat already shows `text` as typed; the agent gets the
+                // context in front of it. The context changes only once the
+                // prompt is on its way.
+                let mut context = self.prompt_context.borrow().clone();
+                let sent = context.build(&text, self._active_directory().as_deref());
+                if !self._send(AgentCommand::Prompt(sent)) { return; }
+                *self.prompt_context.borrow_mut() = context;
                 self.flow.borrow_mut().prompt_sent();
                 self.sidebar.set_turn_running(true);
             }
             SidebarOutput::Stop => {
                 if !self.flow.borrow().turn_running() { return; }
+                if self.sidebar.state() == SidebarState::Starting {
+                    // The client drops the prompts queued during the
+                    // handshake: the next prompt must carry the context again.
+                    opusdm_ipc::debug_log!(TAG, "agent: Stop while the server starts, the rule and the directory are sent again");
+                    self.prompt_context.borrow_mut().reset(self.shared.config().agent.server);
+                }
                 self._send(AgentCommand::Cancel);
             }
             SidebarOutput::Restart => self._restart(),
@@ -450,7 +478,20 @@ impl Session {
         self._forget_slots("the agent was restarted");
         self.sidebar.append_note("Restarting the agent");
         opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
+        self.prompt_context.borrow_mut().reset(config.server);
         handle.restart(&config, cwd);
+    }
+
+    /// The directory of the active terminal right now, `None` (logged) when
+    /// the window has no terminal or its directory is not known.
+    fn _active_directory(&self) -> Option<PathBuf> {
+        let Some(term) = self.sidebar.target_terminal() else {
+            opusdm_ipc::err_log!(TAG, "agent: no terminal for the prompt, the agent is told the directory is unknown");
+            return None;
+        };
+        let dir = pane::working_directory(&term);
+        if dir.is_none() { opusdm_ipc::err_log!(TAG, "agent: the directory of the active terminal is not known, the agent is told it is unknown"); }
+        dir
     }
 
     /// Answer permission request `id` with the button `key`.

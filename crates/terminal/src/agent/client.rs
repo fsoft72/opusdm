@@ -39,6 +39,7 @@ use futures::stream::{BoxStream, StreamExt};
 use futures::{select, AsyncRead, AsyncReadExt, FutureExt};
 
 use super::config::AgentConfig;
+use super::guard::system_prompt_append;
 
 /// The commands a session reads: the GTK side's commands and the internal stop.
 type Inputs = futures::stream::Fuse<BoxStream<'static, AgentCommand>>;
@@ -192,7 +193,7 @@ impl AgentHandle {
             opusdm_ipc::debug_log!(TAG, "agent: the replaced session had already ended");
         }
         self.process.kill();
-        let (commands, process) = _spawn_session(config, cwd, self.events_tx.clone(), self.generation.clone(), next);
+        let (commands, process) = _spawn_session(_launch(config), cwd, self.events_tx.clone(), self.generation.clone(), next);
         self.commands = commands;
         self.process = process;
     }
@@ -208,14 +209,54 @@ impl Drop for AgentHandle {
 }
 
 /// Starts a session with the server of `config`, in the ACP session
-/// directory `cwd`. Never panics: a server that cannot start (or an empty
-/// `Custom` command, which spawns nothing) is reported as `Error` followed by
+/// directory `cwd`. For Claude Code, `session/new` carries the working
+/// directory rule in `_meta.systemPrompt.append` (see
+/// [`system_prompt_append`]); the other servers get no `_meta`. Never
+/// panics: a server that cannot start (or an empty `Custom` command, which
+/// spawns nothing) is reported as `Error` followed by
 /// `Status(Disconnected)` on the events channel, and logged.
 pub fn start(config: &AgentConfig, cwd: PathBuf) -> AgentHandle {
+    _start(_launch(config), cwd)
+}
+
+/// What a session spawns and tells the server at `session/new`.
+struct ServerLaunch {
+    /// Program of the server.
+    program: String,
+    /// Its arguments.
+    args: Vec<String>,
+    /// Text for `_meta.systemPrompt.append` of `session/new` (see
+    /// [`system_prompt_append`]); `None` sends no `_meta`.
+    system_prompt_append: Option<&'static str>,
+}
+
+/// The launch of the server chosen in `config`: the one place that maps a
+/// config to what is spawned and to the system prompt append.
+fn _launch(config: &AgentConfig) -> ServerLaunch {
+    let (program, args) = config.resolved();
+    ServerLaunch { program, args, system_prompt_append: system_prompt_append(config.server) }
+}
+
+/// Starts the first session of a new handle with `launch` in `cwd`.
+fn _start(launch: ServerLaunch, cwd: PathBuf) -> AgentHandle {
     let (events_tx, events) = async_channel::unbounded();
     let generation = Arc::new(Mutex::new(0));
-    let (commands, process) = _spawn_session(config, cwd, events_tx.clone(), generation.clone(), 0);
+    let (commands, process) = _spawn_session(launch, cwd, events_tx.clone(), generation.clone(), 0);
     AgentHandle { events, commands, events_tx, generation, process }
+}
+
+/// The `session/new` request in `cwd`: with `append` as
+/// `_meta.systemPrompt.append` (the object form, which `claude-agent-acp`
+/// adds to its standard system prompt; the string form would replace it),
+/// with no `_meta` at all when `append` is `None`.
+fn _new_session_request(cwd: PathBuf, append: Option<&str>) -> NewSessionRequest {
+    let request = NewSessionRequest::new(cwd);
+    let Some(append) = append else { return request };
+    let mut system_prompt = serde_json::Map::new();
+    system_prompt.insert("append".to_string(), serde_json::Value::String(append.to_string()));
+    let mut meta = serde_json::Map::new();
+    meta.insert("systemPrompt".to_string(), serde_json::Value::Object(system_prompt));
+    request.meta(meta)
 }
 
 /// Locks `mutex`, recovering the data of a poisoned lock (a panic elsewhere
@@ -235,13 +276,13 @@ fn _terminal_command(command: &str, args: &[String]) -> String {
 /// Creates the session environment and starts its thread. Returns the
 /// command sender and the process slot of the new session.
 fn _spawn_session(
-    config: &AgentConfig,
+    launch: ServerLaunch,
     cwd: PathBuf,
     events: async_channel::Sender<AgentEvent>,
     generation: Arc<Mutex<u64>>,
     session_generation: u64,
 ) -> (async_channel::Sender<AgentCommand>, ServerProcess) {
-    let (program, args) = config.resolved();
+    let ServerLaunch { program, args, system_prompt_append } = launch;
     let (commands_tx, commands_rx) = async_channel::unbounded();
     let (stop_tx, stop_rx) = async_channel::unbounded();
     let process = ServerProcess::default();
@@ -251,6 +292,7 @@ fn _spawn_session(
         session_generation,
         broker: PermissionBroker::default(),
         cwd,
+        system_prompt_append,
         process: process.clone(),
         stop: stop_tx,
         receiver_gone: AtomicBool::new(false),
@@ -523,6 +565,8 @@ struct SessionEnv {
     broker: PermissionBroker,
     /// The session directory, the only place the agent may read or write.
     cwd: PathBuf,
+    /// Sent as `_meta.systemPrompt.append` of `session/new`, if any.
+    system_prompt_append: Option<&'static str>,
     /// The server process.
     process: ServerProcess,
     /// Stops the session when the events receiver is gone.
@@ -841,7 +885,7 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
     let cwd = env.cwd.clone();
     let handshake = async {
         connection.send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities)).block_task().await?;
-        let session = connection.send_request(NewSessionRequest::new(cwd)).block_task().await?;
+        let session = connection.send_request(_new_session_request(cwd, env.system_prompt_append)).block_task().await?;
         Ok::<_, AcpError>(session.session_id)
     }
     .fuse();

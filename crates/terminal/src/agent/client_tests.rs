@@ -485,3 +485,51 @@ fn a_prompt_during_a_turn_is_an_error_event() {
     send(&rig.handle, AgentCommand::Cancel);
     assert_eq!(wait_turn_end(&rig.handle), "Cancelled");
 }
+
+/// Starts the mock for `server` (its launch as `start` computes it, with
+/// the program swapped for the mock: the real presets run `npx`) and waits
+/// for Ready.
+fn mock_for_server(server: AgentServer, cwd: &Path) -> AgentHandle {
+    let mut launch = _launch(&AgentConfig { server, ..Default::default() });
+    launch.program = mock_path().to_string_lossy().to_string();
+    launch.args = Vec::new();
+    let handle = _start(launch, cwd.to_path_buf());
+    wait_ready(&handle);
+    handle
+}
+
+#[test]
+fn the_session_request_carries_the_system_prompt_append() {
+    use crate::agent::guard::{PromptContext, RULE_BLOCK_START, WORK_DIR_RULE};
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = mock_for_server(AgentServer::ClaudeCode, cwd.path());
+    send(&handle, AgentCommand::Prompt("show-meta".into()));
+    let expected = serde_json::json!({ "systemPrompt": { "append": WORK_DIR_RULE } });
+    assert_eq!(wait_text(&handle), format!("meta: {expected}"));
+    wait_turn_end(&handle);
+    // The Claude prompt carries the directory line only, never the rule.
+    let mut context = PromptContext::new(AgentServer::ClaudeCode);
+    let text = context.build("echo-prompt hi", Some(cwd.path()));
+    send(&handle, AgentCommand::Prompt(text.clone()));
+    let echoed = wait_text(&handle);
+    assert_eq!(echoed, format!("prompt{{{{{{{text}}}}}}}"));
+    assert!(!echoed.contains(RULE_BLOCK_START) && !echoed.contains(WORK_DIR_RULE), "{echoed}");
+    wait_turn_end(&handle);
+    drop(handle);
+    for server in [AgentServer::Pi, AgentServer::Custom] {
+        let handle = mock_for_server(server, cwd.path());
+        send(&handle, AgentCommand::Prompt("show-meta".into()));
+        assert_eq!(wait_text(&handle), "meta: null", "{server:?}");
+        wait_turn_end(&handle);
+    }
+}
+
+#[test]
+fn the_mock_runs_its_behaviours_after_the_context_blocks() {
+    use crate::agent::guard::PromptContext;
+    let rig = Rig::ready(&[]);
+    let mut context = PromptContext::new(AgentServer::Custom);
+    send(&rig.handle, AgentCommand::Prompt(context.build("stream 2", Some(rig.cwd.path()))));
+    assert_eq!(wait_text(&rig.handle), "w1 ");
+    wait_turn_end(&rig.handle);
+}

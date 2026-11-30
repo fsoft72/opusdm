@@ -5,6 +5,7 @@ pub mod command_row;
 pub mod config;
 pub mod done;
 pub mod exec;
+pub mod guard;
 pub mod markdown_block;
 pub mod paths;
 pub mod screen;

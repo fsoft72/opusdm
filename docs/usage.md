@@ -1021,6 +1021,18 @@ split panes in the style of Terminator.
     control character) gets only an error row, with no buttons; when a command fails, the error
     row shows it in a monospace font. The title of a permission question is shown as the server
     sent it (not monospace).
+  - **Working directory:** the agent is told to work only in the directory of the active
+    shell (the terminal it uses) and to stop and ask you before it reads, writes or runs anything
+    outside it (`..`, `~`, `/etc` or any other path outside). With **Claude Code** the rule is
+    added to its system prompt (the standard Claude Code prompt is kept); with **pi** and
+    **Custom** servers it is sent, as a block marked `[OpusDM rules]`, in front of the first
+    message of each session (again after **Restart**). Before a message, a line
+    `Active shell directory: <path>` tells the agent where the shell is, on the first message and
+    whenever the directory changed since the last one (`unknown` when it cannot be read, or when
+    the directory name holds a control character such as a newline). None of this is shown in
+    the chat: the chat shows only what you typed. This is an instruction to the model, not an
+    enforcement: a model can ignore it, and the permission question stays the real guard. How
+    the real Claude Code and pi servers follow it has not been checked yet.
   - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
     bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
     You can select their text with the mouse and copy it with Ctrl+C or the right-click menu. A long code

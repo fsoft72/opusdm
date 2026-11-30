@@ -48,7 +48,19 @@
 //! - `stream-big [kib]`: streams about `kib` KiB (default
 //!   `BIG_DEFAULT_KIB`) of Markdown in `BIG_CHUNK_CHARS` character chunks,
 //!   ending with the line `BIG-END`.
+//! - `echo-prompt ...`: streams `prompt{{{<the whole prompt text>}}}`, the
+//!   text exactly as received (with the OpusDM context blocks).
+//! - `show-meta`: streams `meta: <json>`, the `_meta` received in
+//!   `session/new` (`null` when there was none).
 //! - anything else: streams `echo: <text>` and ends the turn.
+//!
+//! The behaviour is chosen from the prompt text after the context blocks
+//! OpusDM prepends (the `[OpusDM rules]` block and the `Active shell
+//! directory:` line, see `agent::guard`); `echo:` echoes that text too.
+//!
+//! When the environment variable `MOCK_ACP_PROMPT_LOG` names a file, every
+//! prompt received is appended to it as one JSON string per line (exact
+//! text, for the real checks).
 //!
 //! Arguments: `--exit-at-start` writes a line on stderr and exits with code 2
 //! before reading anything; `--linger` starts a `sleep` child (same process
@@ -91,6 +103,19 @@ const BIG_DEFAULT_KIB: usize = 1500;
 const BIG_CHUNK_CHARS: usize = 400;
 /// Length of the unbroken word of `markdown`.
 const LONG_WORD_CHARS: usize = 5000;
+
+/// First line of the rule block of `agent::guard`.
+const RULE_BLOCK_START: &str = "[OpusDM rules]";
+/// Last line of the rule block of `agent::guard`, followed by a blank line.
+const RULE_BLOCK_END: &str = "[/OpusDM rules]\n\n";
+/// Start of the directory line of `agent::guard`.
+const DIR_NOTE_PREFIX: &str = "Active shell directory: ";
+
+/// Environment variable naming the file the prompts are logged to.
+const PROMPT_LOG_VAR: &str = "MOCK_ACP_PROMPT_LOG";
+
+/// The `_meta` of `session/new`, as JSON text, for `show-meta`.
+static SESSION_META: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Counter of the tool calls of `run`, for unique ids.
 static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -265,6 +290,27 @@ fn prompt_text(req: &PromptRequest) -> String {
     }).unwrap_or_default()
 }
 
+/// The owner's text of a prompt: `text` without the rule block and the
+/// directory line that OpusDM may have put in front of it.
+fn strip_context(text: &str) -> &str {
+    let mut rest = text;
+    if rest.starts_with(RULE_BLOCK_START) {
+        if let Some(end) = rest.find(RULE_BLOCK_END) { rest = &rest[end + RULE_BLOCK_END.len()..]; }
+    }
+    if rest.starts_with(DIR_NOTE_PREFIX) {
+        if let Some(end) = rest.find("\n\n") { rest = &rest[end + 2..]; }
+    }
+    rest
+}
+
+/// Appends `text` as a JSON string line to the file of `PROMPT_LOG_VAR`, if set.
+fn log_prompt(text: &str) {
+    let Some(path) = std::env::var_os(PROMPT_LOG_VAR) else { return };
+    let line = format!("{}\n", serde_json::Value::String(text.to_string()));
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+    if let Err(err) = written { eprintln!("mock agent: cannot log the prompt: {err}"); }
+}
+
 /// Streams one agent text chunk.
 fn say(connection: &ConnectionTo<Client>, session_id: &SessionId, text: &str) -> Result<()> {
     let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
@@ -348,7 +394,9 @@ async fn write_file(connection: &ConnectionTo<Client>, session_id: &SessionId, p
 /// Runs one prompt and returns its stop reason.
 async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancels: async_channel::Receiver<()>) -> Result<StopReason> {
     let session_id = req.session_id.clone();
-    let text = prompt_text(&req);
+    let full = prompt_text(&req);
+    log_prompt(&full);
+    let text = strip_context(&full).to_string();
     let mut words = text.split_whitespace();
     let verb = words.next().unwrap_or_default();
     let rest: Vec<String> = words.map(String::from).collect();
@@ -396,6 +444,11 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             let ms = rest.first().and_then(|n| n.parse().ok()).unwrap_or(1000);
             kill_at(&connection, &session_id, ms, rest[1.min(rest.len())..].join(" ")).await?
         }
+        "echo-prompt" => say(&connection, &session_id, &format!("prompt{{{{{{{full}}}}}}}"))?,
+        "show-meta" => {
+            let meta = SESSION_META.lock().map(|meta| meta.clone()).unwrap_or_else(|_| Some("poisoned".to_string()));
+            say(&connection, &session_id, &format!("meta: {}", meta.unwrap_or_else(|| "null".to_string())))?;
+        }
         "think" => {
             think(&connection, &session_id, "thinking about it")?;
             say(&connection, &session_id, "thought done")?;
@@ -441,7 +494,14 @@ fn main() -> Result<()> {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |_req: NewSessionRequest, responder, _cx| responder.respond(NewSessionResponse::new("mock-session")),
+                async move |req: NewSessionRequest, responder, _cx| {
+                    let meta = req.meta.as_ref().map(|meta| serde_json::Value::Object(meta.clone()).to_string());
+                    match SESSION_META.lock() {
+                        Ok(mut slot) => *slot = meta,
+                        Err(_) => eprintln!("mock agent: cannot record the session meta"),
+                    }
+                    responder.respond(NewSessionResponse::new("mock-session"))
+                },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_notification(
