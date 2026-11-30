@@ -9,4 +9,5 @@ pub mod done;
 pub mod exec;
 pub mod paths;
 pub mod screen;
+pub mod sidebar;
 pub mod wrap;

@@ -105,6 +105,11 @@ impl Shared {
         history.insert(0, term.downgrade());
     }
 
+    /// Every live terminal, newest focus first.
+    pub fn focus_history(&self) -> Vec<vte4::Terminal> {
+        self.focus_history.borrow().iter().filter_map(glib::WeakRef::upgrade).collect()
+    }
+
     /// The terminal inside `ancestor` that had the focus most recently.
     pub fn last_focused_in(&self, ancestor: &gtk::Widget) -> Option<vte4::Terminal> {
         self.focus_history

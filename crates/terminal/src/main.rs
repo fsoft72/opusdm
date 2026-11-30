@@ -19,12 +19,20 @@ mod window;
 use gtk4 as gtk;
 use gtk::prelude::*;
 
-/// Style of the panes: the focused one of a split tab gets an outline.
+/// Style of the panes (the focused one of a split tab gets an outline) and
+/// of the agent sidebar.
 const TERMINAL_CSS: &str = "
 .term-pane { border: 1px solid transparent; }
 .term-pane.focused { border-color: #3daee9; }
 window.opusdm-terminal notebook > header tab { padding: 2px 6px; min-height: 0; }
 window.opusdm-terminal notebook > header tab button { min-height: 0; min-width: 0; padding: 0; }
+.agent-sidebar { border-left: 1px solid alpha(currentColor, 0.25); padding: 6px; }
+.agent-sidebar .agent-conversation { padding: 4px; }
+.agent-sidebar .agent-user { background: alpha(#3daee9, 0.15); border-radius: 4px; padding: 4px 6px; }
+.agent-sidebar .agent-error { color: #e74c3c; }
+.agent-sidebar .agent-waiting { font-style: italic; opacity: 0.8; }
+.agent-sidebar .agent-permission { border: 1px solid alpha(#f39c12, 0.6); border-radius: 4px; padding: 4px 6px; }
+.agent-sidebar .agent-input { padding: 4px; }
 ";
 
 /// Load the shared OpusDM look (theme mode, fonts) plus the terminal style.

@@ -17,6 +17,13 @@ const DEFAULT_TITLE: &str = "OpusDM Terminal";
 /// CSS class of the revealer that will hold the agent sidebar.
 pub const SLOT_CLASS: &str = "agent-slot";
 
+/// Duration of the agent slot transition, in milliseconds. Zero: an
+/// animated slide resizes the terminals on every frame, and each resize
+/// makes the shell redraw its prompt (a long, wrapped prompt leaves a trail
+/// of broken copies in the scrollback). A cross-fade is no way out: a
+/// hidden cross-fade revealer keeps the width of its child.
+const SLOT_TRANSITION_MS: u32 = 0;
+
 /// Default window size in pixels.
 const DEFAULT_SIZE: (i32, i32) = (900, 560);
 
@@ -68,7 +75,8 @@ pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[St
 
 /// Build the window child: a horizontal box with the notebook and a closed,
 /// empty revealer (the slot of the agent sidebar). With the slot closed the
-/// notebook gets all the width.
+/// notebook gets all the width. The slot opens and closes at once (see
+/// `SLOT_TRANSITION_MS`).
 fn build_root(notebook: &gtk::Notebook) -> gtk::Box {
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     notebook.set_hexpand(true);
@@ -76,6 +84,7 @@ fn build_root(notebook: &gtk::Notebook) -> gtk::Box {
     let slot = gtk::Revealer::new();
     slot.add_css_class(SLOT_CLASS);
     slot.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+    slot.set_transition_duration(SLOT_TRANSITION_MS);
     slot.set_reveal_child(false);
     root.append(&slot);
     root
@@ -203,7 +212,7 @@ fn focus_in_agent_slot(window: &gtk::ApplicationWindow) -> bool {
 
 /// The action whose hotkey `event` is, if any. A hotkey on `+`, `-`, `*`,
 /// `/` or a digit also fires with the same key of the numeric keypad.
-fn matching_action(shared: &Shared, event: &gdk::KeyEvent) -> Option<Action> {
+pub fn matching_action(shared: &Shared, event: &gdk::KeyEvent) -> Option<Action> {
     let config = shared.config();
     let exact = |key: gdk::Key, mods: gdk::ModifierType| event.matches(key, mods) == gdk::KeyMatch::Exact;
     Action::ALL.into_iter().find(|&action| {
@@ -279,8 +288,10 @@ pub fn run_action(shared: &Rc<Shared>, action: Action, term: &vte4::Terminal) {
         Action::Preferences => {
             if let Some(window) = term.root().and_downcast::<gtk::Window>() { crate::prefs::open(shared, &window); }
         }
-        // Wired to the sidebar in a later task.
-        Action::ToggleAgent => {}
+        Action::ToggleAgent => match term.root().and_downcast::<gtk::ApplicationWindow>() {
+            Some(window) => crate::agent::sidebar::toggle_for(shared, &window),
+            None => opusdm_ipc::err_log!("opusdm-terminal", "toggle agent: the terminal is not in an application window"),
+        },
     }
 }
 
