@@ -10,4 +10,5 @@ pub mod exec;
 pub mod paths;
 pub mod screen;
 pub mod sidebar;
+pub mod slots;
 pub mod wrap;

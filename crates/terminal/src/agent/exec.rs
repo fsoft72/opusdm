@@ -253,6 +253,16 @@ pub fn is_at_prompt(term: &vte4::Terminal) -> bool {
     _prompt_free(true, false, canonical)
 }
 
+/// What `Bridge::run` reports while it works, for the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPhase {
+    /// The prompt of the terminal was found busy (the owner is typing, a
+    /// program runs): the command waits. Reported once per run.
+    Waiting,
+    /// The command was typed into the terminal and runs.
+    Typed,
+}
+
 /// What an agent command gave back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
@@ -389,8 +399,11 @@ impl Bridge {
     /// runs) keeps the future pending: the caller drops it (and may call
     /// `interrupt`). Dropping the future at any point is safe: its waiter is
     /// removed and the next run works. Every error is also logged.
-    pub async fn run(&self, term: &vte4::Terminal, command: &str) -> Result<RunResult, String> {
-        let result = self._run(term, command).await;
+    ///
+    /// `report` hears when the command starts waiting for a busy prompt
+    /// and when it was typed (see [`RunPhase`]).
+    pub async fn run(&self, term: &vte4::Terminal, command: &str, report: &dyn Fn(RunPhase)) -> Result<RunResult, String> {
+        let result = self._run(term, command, report).await;
         if let Err(e) = &result {
             opusdm_ipc::err_log!(TAG, "agent: command {command:?} not run to the end: {e}");
         }
@@ -398,12 +411,12 @@ impl Bridge {
     }
 
     /// `run` without the error log.
-    async fn _run(&self, term: &vte4::Terminal, command: &str) -> Result<RunResult, String> {
+    async fn _run(&self, term: &vte4::Terminal, command: &str, report: &dyn Fn(RunPhase)) -> Result<RunResult, String> {
         _check_command(command)?;
         if self.listener.borrow().is_none() { return Err("the terminal bridge is closed (the application is shutting down)".into()); }
         let state = state(term).ok_or("the terminal has no agent state")?;
         let _turn = state.run_lock.lock().await;
-        _wait_prompt(term).await?;
+        _wait_prompt(term, report).await?;
         let exe = _helper_exe()?;
         let kind = ShellKind::detect(&shell_program(term));
         let id = self.next_id.get();
@@ -416,6 +429,7 @@ impl Bridge {
         term.paste_text(&typed);
         term.feed_child(b"\r");
         state.input.borrow_mut().on_commit("\r");
+        report(RunPhase::Typed);
         let (exit_code, seen) = _wait_done(term, rx, &mark).await?;
         _settle(term).await;
         let marker = helper_marker(id);
@@ -459,13 +473,20 @@ fn _check_alive(term: &vte4::Terminal) -> Result<(), String> {
 }
 
 /// Wait for the prompt of `term` to be free, polling every `POLL`, up to
-/// `PROMPT_WAIT`.
-async fn _wait_prompt(term: &vte4::Terminal) -> Result<(), String> {
+/// `PROMPT_WAIT`. The first poll that finds it busy reports
+/// `RunPhase::Waiting`.
+async fn _wait_prompt(term: &vte4::Terminal, report: &dyn Fn(RunPhase)) -> Result<(), String> {
     let start = Instant::now();
     let mut watch = PromptWatch::default();
+    let mut reported = false;
     loop {
         _check_alive(term)?;
-        if watch.observe(is_at_prompt(term)) { return Ok(()); }
+        let free = is_at_prompt(term);
+        if watch.observe(free) { return Ok(()); }
+        if !free && !reported {
+            reported = true;
+            report(RunPhase::Waiting);
+        }
         if start.elapsed() >= PROMPT_WAIT {
             return Err(format!(
                 "the prompt was not free within {} s: a program or the shell is busy, the shell has no line editor (dash, sh), or text is typed on the line (press Enter or Ctrl+C on the line)",
