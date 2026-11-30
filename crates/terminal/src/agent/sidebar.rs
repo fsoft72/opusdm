@@ -238,6 +238,10 @@ pub struct Sidebar {
     root: gtk::Box,
     status: gtk::Label,
     state: Cell<SidebarState>,
+    /// Name of the server shown in the status line: the one the running
+    /// session was started with, not the one saved in Preferences since
+    /// (see [`Sidebar::set_server`]).
+    server_name: RefCell<String>,
     conversation: gtk::Box,
     scroller: gtk::ScrolledWindow,
     input: gtk::TextView,
@@ -338,6 +342,7 @@ impl Sidebar {
             root,
             status,
             state: Cell::new(SidebarState::NotConnected),
+            server_name: RefCell::new(_server_name(&shared.config().agent)),
             conversation,
             scroller,
             input,
@@ -452,11 +457,19 @@ impl Sidebar {
         )
     }
 
+    /// Name the server of `config` in the status line from now on. Called
+    /// when a session starts or restarts, so saving other options in
+    /// Preferences does not rename the session that still runs.
+    pub fn set_server(&self, config: &AgentConfig) {
+        *self.server_name.borrow_mut() = _server_name(config);
+        self.set_state(self.state.get());
+    }
+
     /// Show `state` (and the server name) in the status line. Starting and
     /// Ready hide the Restart button, Error and Disconnected show it.
     pub fn set_state(&self, state: SidebarState) {
         self.state.set(state);
-        let text = display_text(&format!("{}: {}", _server_name(&self.shared.config().agent), state.text())).into_owned();
+        let text = display_text(&format!("{}: {}", self.server_name.borrow(), state.text())).into_owned();
         self.status.set_text(&text);
         self.status.set_tooltip_text(Some(&text));
         match state {

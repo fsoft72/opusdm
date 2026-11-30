@@ -26,6 +26,9 @@ const AGENT_SERVER_LABELS: [&str; 3] = ["Claude Code", "pi", "Custom"];
 const AGENT_SERVERS: [AgentServer; 3] = [AgentServer::ClaudeCode, AgentServer::Pi, AgentServer::Custom];
 /// Dropdown index of the custom server.
 const AGENT_CUSTOM_INDEX: u32 = 2;
+/// Warning shown on the Agent page when Custom has no command (saving is
+/// still allowed; the sidebar then reports the error at start).
+const AGENT_EMPTY_COMMAND_WARNING: &str = "Custom needs a command: with none the agent cannot start.";
 /// The note under the agent options.
 const AGENT_HINT: &str = "Needs Node.js (npx) and network at the first start. Changes apply when the agent is (re)started: use Restart in the agent sidebar.";
 
@@ -33,14 +36,23 @@ const AGENT_HINT: &str = "Needs Node.js (npx) and network at the first start. Ch
 /// index `server_index` (an unknown index gives the default server) and,
 /// for the custom server only, the typed `command` (trimmed) and
 /// `arguments`. The arguments are split on whitespace: quotes are not
-/// interpreted, so an argument cannot hold a space. The presets keep empty
-/// custom fields, so the stored config stays canonical.
+/// interpreted, so an argument cannot hold a space. For a preset the custom
+/// fields come back empty; the Preferences page (`read_agent`) then puts
+/// back the custom text typed before, so it is still there after a switch
+/// back to Custom (the presets ignore those fields when they run).
 pub fn agent_config_from_form(server_index: u32, command: &str, arguments: &str) -> AgentConfig {
     match AGENT_SERVERS.get(server_index as usize) {
         Some(AgentServer::Custom) => AgentConfig { server: AgentServer::Custom, command: command.trim().to_string(), arguments: split_arguments(arguments) },
         Some(&server) => AgentConfig { server, ..Default::default() },
         None => AgentConfig::default(),
     }
+}
+
+/// The warning the Agent page shows for the dropdown index `server_index`
+/// and the typed `command`: only Custom with a blank command gets one.
+pub fn agent_command_warning(server_index: u32, command: &str) -> Option<&'static str> {
+    if server_index != AGENT_CUSTOM_INDEX || !command.trim().is_empty() { return None; }
+    Some(AGENT_EMPTY_COMMAND_WARNING)
 }
 
 /// `text` split on whitespace (no quote handling).
@@ -349,11 +361,25 @@ fn build_agent_page(agent: &AgentConfig) -> AgentWidgets {
     row(&options, 1, "Command", &command);
     row(&options, 2, "Arguments", &arguments);
     page.append(&options);
+    let warning = gtk::Label::new(None);
+    warning.set_wrap(true);
+    warning.set_xalign(0.0);
+    warning.add_css_class("error");
+    warning.set_visible(false);
+    page.append(&warning);
     let hint = gtk::Label::new(Some(AGENT_HINT));
     hint.set_wrap(true);
     hint.set_xalign(0.0);
     hint.add_css_class("dim-label");
     page.append(&hint);
+    let update_warning = {
+        let (server, command, warning) = (server.clone(), command.clone(), warning.clone());
+        move || {
+            let text = agent_command_warning(server.selected(), command.text().as_str());
+            warning.set_text(text.unwrap_or_default());
+            warning.set_visible(text.is_some());
+        }
+    };
 
     let custom = Rc::new(RefCell::new((agent.command.clone(), agent.arguments.join(" "))));
     let (index, _, _) = agent_form_values(agent);
@@ -375,7 +401,13 @@ fn build_agent_page(agent: &AgentConfig) -> AgentWidgets {
         }
     };
     show();
+    update_warning();
     server.connect_selected_notify(move |_| show());
+    {
+        let update_warning = update_warning.clone();
+        server.connect_selected_notify(move |_| update_warning());
+    }
+    command.connect_changed(move |_| update_warning());
     for (entry, is_command) in [(&command, true), (&arguments, false)] {
         let (server, custom) = (server.clone(), custom.clone());
         entry.connect_changed(move |e| {
@@ -594,6 +626,15 @@ mod tests {
             let (index, command, args) = agent_form_values(&config);
             assert_eq!(agent_config_from_form(index, &command, &args), config);
         }
+    }
+
+    #[test]
+    fn only_custom_with_a_blank_command_warns() {
+        assert_eq!(agent_command_warning(AGENT_CUSTOM_INDEX, ""), Some(AGENT_EMPTY_COMMAND_WARNING));
+        assert_eq!(agent_command_warning(AGENT_CUSTOM_INDEX, "   "), Some(AGENT_EMPTY_COMMAND_WARNING));
+        assert_eq!(agent_command_warning(AGENT_CUSTOM_INDEX, "my-agent"), None);
+        assert_eq!(agent_command_warning(0, ""), None);
+        assert_eq!(agent_command_warning(1, ""), None);
     }
 
     #[test]

@@ -288,6 +288,7 @@ pub fn start(shared: &Rc<Shared>, window: &gtk::ApplicationWindow, sidebar: &Rc<
         return None;
     };
     let config = shared.config().agent;
+    sidebar.set_server(&config);
     let cwd = _start_cwd(sidebar);
     opusdm_ipc::debug_log!(TAG, "agent: starting {:?} in {}", config.resolved().0, cwd.display());
     let handle = client::start(&config, cwd);
@@ -442,6 +443,7 @@ impl Session {
             opusdm_ipc::err_log!(TAG, "agent: Restart on a session that was stopped, ignored");
             return;
         };
+        self.sidebar.set_server(&config);
         self.flow.borrow_mut().restarting(!config.resolved().0.trim().is_empty());
         self._end_turn_ui();
         self._forget_slots("the agent was restarted");
