@@ -13,7 +13,7 @@ path = "src/main.rs"
 opusdm-ipc = { path = "../ipc" }
 opusdm-ui = { path = "../ui" }
 gtk4.workspace = true
-vte4 = { version = "0.9", features = ["v0_70"] }
+vte4 = { version = "0.9", features = ["v0_72"] }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

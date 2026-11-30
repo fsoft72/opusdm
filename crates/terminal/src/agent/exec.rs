@@ -1,10 +1,79 @@
 //! The terminal bridge of the agent: tracking of the shell and of the typed
-//! input of every terminal, used to know when its prompt is free.
+//! input of every terminal, used to know when its prompt is free, and the
+//! `Bridge` that types an agent command into a terminal and reads back its
+//! exit code and output.
+//!
+//! # Row coordinates of the VTE buffer (measured on VTE 0.80.3)
+//!
+//! - `cursor_position()` returns `(column, row)` where `row` is an ABSOLUTE
+//!   buffer row: it counts every row since the terminal started, scrollback
+//!   included, and does not move when the view is scrolled. It keeps growing
+//!   after `clear` and after the scrollback limit dropped old rows.
+//! - `text_range_format(start_row, start_col, end_row, end_col)` takes rows
+//!   in the same absolute system. A row the scrollback dropped (or `clear`
+//!   erased) reads back as an empty line, not as an error.
+//! - The vertical adjustment is NOT absolute: `lower` stays 0 and `upper` is
+//!   the number of rows kept (scrollback plus screen); `page_size` is the
+//!   screen height and `value` the scroll position, relative to the oldest
+//!   kept row. With the cursor on the last screen row (always the case once
+//!   an output was long enough to drop rows), the oldest kept absolute row is
+//!   `cursor_row + 1 - (upper - lower)` (`_first_kept_row`), so "all rows
+//!   from the top of the scrollback to the cursor row" is
+//!   `text_range_format(that row, 0, cursor_row, column_count)`.
+//! - A change of width makes VTE rewrap the buffer and RENUMBER every row:
+//!   a mark row taken before a resize means nothing after it.
+//! - The alternate screen (vim, less) has its own buffer with its own row
+//!   numbers, unrelated to those of the normal screen, and no scrollback.
+//! - The text API puts `\n` only at HARD line ends: a soft-wrapped logical
+//!   line (a long trailer in a narrow terminal) comes back as one line.
+//!
+//! The bridge reads from the row of its start mark, so the lines it splits
+//! are the logical lines from the typed command onwards (from the oldest
+//! kept row after a resize).
 
+use crate::agent::done::{socket_path, DoneListener};
+use crate::agent::screen::{extract_output, Captured, StartMark, OUTPUT_LINE_CAP};
+use crate::agent::wrap::{helper_marker, wrap_command, ShellKind};
+use crate::shared::Shared;
+use futures::channel::oneshot;
+use gtk4 as gtk;
+use gtk::glib;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::os::fd::AsRawFd;
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 use vte4::prelude::*;
+
+/// How long `Bridge::run` waits for a free prompt before giving up. Only the
+/// wait for the prompt counts, never the running time of the command.
+pub const PROMPT_WAIT: Duration = Duration::from_secs(60);
+
+/// How often the prompt, the terminal and the screen are looked at while
+/// waiting.
+const POLL: Duration = Duration::from_millis(200);
+
+/// How often the screen is looked at after the exit code arrived, while the
+/// shell prints its prompt.
+const SETTLE_POLL: Duration = Duration::from_millis(50);
+
+/// Longest wait for the new prompt after the exit code arrived; after it the
+/// screen is read anyway (and that is logged).
+const SETTLE_MAX: Duration = Duration::from_secs(2);
+
+/// Most rows read back from the screen for one command. More than enough for
+/// `OUTPUT_LINE_CAP` lines unless they wrap many times; past it the start is
+/// lost and the result is the truncated tail.
+const READ_ROW_CAP: i64 = 50_000;
+
+/// Rows after the expected end of the echo where the helper marker may still
+/// be found (a shell may break the echo in a different place).
+const ECHO_SLACK: usize = 2;
+
+/// Text of a start mark that matches no row (rows never hold a newline), so
+/// `extract_output` returns the truncated tail.
+const NO_ROW: &str = "\n";
 
 /// Key of the per-terminal agent state in the GObject data of the terminal.
 /// Only `Rc<TermState>` is ever stored under it.
@@ -51,6 +120,9 @@ pub struct TermState {
     shell_program: RefCell<String>,
     /// Typed input since the last Enter.
     input: RefCell<InputTracker>,
+    /// Held by the `Bridge::run` of this terminal for its whole run, so runs
+    /// on one terminal take turns.
+    run_lock: futures::lock::Mutex<()>,
 }
 
 /// The agent state of `term`, `None` when `attach` was never called on it.
@@ -121,6 +193,396 @@ pub fn is_at_prompt(term: &vte4::Terminal) -> bool {
     _foreground_pgrp(term) == Some(pid) && !input_is_dirty(term)
 }
 
+/// What an agent command gave back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    /// The output lines (stdout and stderr as shown), joined with `\n`.
+    pub output: String,
+    /// True when lines were lost (over the cap, start of the output gone).
+    pub truncated: bool,
+    /// Exit status of the command, as `$?` (`$status` in fish).
+    pub exit_code: i32,
+    /// False when the screen could not be read (a full screen program used
+    /// the alternate screen); `output` is then empty.
+    pub capturable: bool,
+}
+
+/// Where a run started: the absolute row of the cursor at the free prompt,
+/// the text of that row up to the cursor (the prompt, trailing blanks cut)
+/// and the width of the terminal then.
+#[derive(Debug, Clone)]
+struct Mark {
+    row: i64,
+    prompt: String,
+    cols: i64,
+}
+
+/// What was seen on the screen while the command ran.
+#[derive(Debug, Clone, Copy, Default)]
+struct Seen {
+    /// The alternate screen was in use (before any resize).
+    alternate: bool,
+    /// The width changed: VTE rewrapped the buffer and renumbered its rows,
+    /// so the mark row no longer means anything.
+    resized: bool,
+}
+
+/// The pending runs: the exit code of run `id` goes to its sender.
+#[derive(Default)]
+struct Waiters {
+    senders: RefCell<HashMap<u64, oneshot::Sender<i32>>>,
+}
+
+/// Removes its waiter when dropped, so a cancelled run leaves nothing behind.
+struct WaiterGuard {
+    waiters: Rc<Waiters>,
+    id: u64,
+}
+
+impl Drop for WaiterGuard {
+    /// Forget the waiter (already gone when its code was delivered).
+    fn drop(&mut self) {
+        self.waiters.senders.borrow_mut().remove(&self.id);
+    }
+}
+
+impl Waiters {
+    /// Wait for the exit code of run `id`: the receiver gets it, the guard
+    /// removes the waiter when the run ends or is dropped.
+    fn register(waiters: &Rc<Waiters>, id: u64) -> (oneshot::Receiver<i32>, WaiterGuard) {
+        let (tx, rx) = oneshot::channel();
+        waiters.senders.borrow_mut().insert(id, tx);
+        (rx, WaiterGuard { waiters: waiters.clone(), id })
+    }
+
+    /// Hand `code` to the waiter of `id`. False when nobody waits for it.
+    fn deliver(&self, id: u64, code: i32) -> bool {
+        let Some(tx) = self.senders.borrow_mut().remove(&id) else { return false };
+        tx.send(code).is_ok()
+    }
+
+    /// True when no run waits.
+    fn is_empty(&self) -> bool {
+        self.senders.borrow().is_empty()
+    }
+}
+
+/// Types agent commands into terminals and reads back their exit code and
+/// output. One per process (it owns the one done socket of the process):
+/// get it from `Shared::bridge`.
+pub struct Bridge {
+    /// The process state. Weak: `Shared` owns the bridge, a strong reference
+    /// would be a cycle that keeps the socket file after the last window.
+    shared: Weak<Shared>,
+    /// The done socket, until `close` (or the drop of the bridge) stops its
+    /// thread and removes the file.
+    listener: RefCell<Option<DoneListener>>,
+    /// Path of that socket, typed in every trailer.
+    socket: PathBuf,
+    /// Id of the next run.
+    next_id: Cell<u64>,
+    /// Runs waiting for their exit code.
+    waiters: Rc<Waiters>,
+}
+
+impl Bridge {
+    /// Bind the done socket of this process under `$XDG_RUNTIME_DIR` and
+    /// start handing the exit codes to the runs.
+    pub fn new(shared: Rc<Shared>) -> Result<Bridge, String> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|d| !d.is_empty())
+            .ok_or("XDG_RUNTIME_DIR is not set: the agent has nowhere to put its socket")?;
+        let socket = socket_path(Path::new(&dir), std::process::id())?;
+        let listener = DoneListener::bind(&socket)?;
+        let waiters = Rc::new(Waiters::default());
+        _spawn_dispatch(listener.rx(), waiters.clone());
+        Ok(Bridge { shared: Rc::downgrade(&shared), listener: RefCell::new(Some(listener)), socket, next_id: Cell::new(1), waiters })
+    }
+
+    /// Stop the done socket and remove its file (at application shutdown).
+    /// Runs still waiting for their exit code then wait forever; later runs
+    /// fail. Closing twice is harmless.
+    pub fn close(&self) {
+        let listener = self.listener.borrow_mut().take();
+        if listener.is_none() { return; }
+        drop(listener);
+        opusdm_ipc::debug_log!(TAG, "agent: done socket {} closed", self.socket.display());
+    }
+
+    /// Path of the done socket.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Send Ctrl+C to `term` (to stop a command started by `run`).
+    pub fn interrupt(&self, term: &vte4::Terminal) {
+        term.feed_child(b"\x03");
+    }
+
+    /// Run `command` in the shell of `term` as if the owner typed it, and
+    /// return its exit code and output.
+    ///
+    /// Waits (up to `PROMPT_WAIT`) for the prompt to be free, types the
+    /// wrapped command and Enter, waits for the exit code from the helper,
+    /// then reads the screen. Runs on one terminal take turns. A command
+    /// that never ends (it ends in `\`, an open quote or heredoc, or it just
+    /// runs) keeps the future pending: the caller drops it (and may call
+    /// `interrupt`). Dropping the future at any point is safe: its waiter is
+    /// removed and the next run works. Every error is also logged.
+    pub async fn run(&self, term: &vte4::Terminal, command: &str) -> Result<RunResult, String> {
+        let result = self._run(term, command).await;
+        if let Err(e) = &result {
+            opusdm_ipc::err_log!(TAG, "agent: command {command:?} not run to the end: {e}");
+        }
+        result
+    }
+
+    /// `run` without the error log.
+    async fn _run(&self, term: &vte4::Terminal, command: &str) -> Result<RunResult, String> {
+        _check_command(command)?;
+        if self.listener.borrow().is_none() { return Err("the terminal bridge is closed (the application is shutting down)".into()); }
+        let state = state(term).ok_or("the terminal has no agent state")?;
+        let _turn = state.run_lock.lock().await;
+        _wait_prompt(term).await?;
+        let exe = _helper_exe()?;
+        let kind = ShellKind::detect(&shell_program(term));
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let (rx, _waiter) = Waiters::register(&self.waiters, id);
+        let mark = _mark(term);
+        let typed = wrap_command(kind, command, &exe, &self.socket, id);
+        // `paste_text` brackets the text when the shell enabled bracketed
+        // paste and turns `\n` into `\r` otherwise, like a paste by the owner.
+        term.paste_text(&typed);
+        term.feed_child(b"\r");
+        state.input.borrow_mut().on_commit("\r");
+        let (exit_code, seen) = _wait_done(term, rx, &mark).await?;
+        _settle(term).await;
+        let marker = helper_marker(id);
+        Ok(_read_result(term, &mark, &marker, typed.lines().count(), exit_code, seen))
+    }
+
+    /// The process state, while it exists.
+    pub fn shared(&self) -> Option<Rc<Shared>> {
+        self.shared.upgrade()
+    }
+}
+
+/// Hand every `(id, code)` of the done socket to its waiter, until the
+/// listener is dropped (its thread ends and closes the channel).
+fn _spawn_dispatch(rx: async_channel::Receiver<(u64, i32)>, waiters: Rc<Waiters>) {
+    glib::spawn_future_local(async move {
+        while let Ok((id, code)) = rx.recv().await {
+            if !waiters.deliver(id, code) {
+                opusdm_ipc::err_log!(TAG, "agent: exit code {code} of run {id} arrived but nobody waits for it (cancelled run?)");
+            }
+        }
+        if waiters.is_empty() {
+            opusdm_ipc::debug_log!(TAG, "agent: done channel closed");
+        } else {
+            opusdm_ipc::err_log!(TAG, "agent: done channel closed while runs still wait for their exit code");
+        }
+    });
+}
+
+/// Refuse a command that is empty or only blanks (`{ \n}` is a syntax error).
+fn _check_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() { return Err("empty command".into()); }
+    Ok(())
+}
+
+/// `Err` when `term` can no longer run the command: closed or its shell gone.
+fn _check_alive(term: &vte4::Terminal) -> Result<(), String> {
+    if term.root().is_none() { return Err("the terminal was closed".into()); }
+    if shell_pid(term).is_none() { return Err("the terminal runs no shell (it exited, or it runs a command)".into()); }
+    Ok(())
+}
+
+/// Wait for the prompt of `term` to be free, polling every `POLL`, up to
+/// `PROMPT_WAIT`.
+async fn _wait_prompt(term: &vte4::Terminal) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        _check_alive(term)?;
+        if is_at_prompt(term) { return Ok(()); }
+        if start.elapsed() >= PROMPT_WAIT {
+            return Err(format!("the prompt was not free within {} s (a program is running or text is typed on the line)", PROMPT_WAIT.as_secs()));
+        }
+        glib::timeout_future(POLL).await;
+    }
+}
+
+/// Record where the run starts: the cursor row and the prompt before it.
+fn _mark(term: &vte4::Terminal) -> Mark {
+    let (col, row) = term.cursor_position();
+    let prompt = _read_text(term, row, 0, row, col);
+    let prompt = prompt.lines().next().unwrap_or("").trim_end().to_string();
+    opusdm_ipc::debug_log!(TAG, "agent: mark row {row} col {col} prompt {prompt:?} {}", _coords(term));
+    Mark { row, prompt, cols: term.column_count() }
+}
+
+/// The adjustment and cursor coordinates of `term`, for debug lines.
+fn _coords(term: &vte4::Terminal) -> String {
+    let adj = term.vadjustment();
+    let (lower, upper, page, value) = adj.map_or((0.0, 0.0, 0.0, 0.0), |a| (a.lower(), a.upper(), a.page_size(), a.value()));
+    let (col, row) = term.cursor_position();
+    format!("lower {lower} upper {upper} page {page} value {value} cursor {row}:{col} cols {}", term.column_count())
+}
+
+/// The text between two absolute positions of `term` (empty when VTE gives
+/// nothing).
+fn _read_text(term: &vte4::Terminal, start_row: i64, start_col: i64, end_row: i64, end_col: i64) -> String {
+    let (text, _) = term.text_range_format(vte4::Format::Text, start_row as _, start_col as _, end_row as _, end_col as _);
+    text.map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// Wait for the exit code of the run, checking every `POLL` that the
+/// terminal is still there, whether it was resized and whether the
+/// alternate screen is in use.
+async fn _wait_done(term: &vte4::Terminal, mut rx: oneshot::Receiver<i32>, mark: &Mark) -> Result<(i32, Seen), String> {
+    let mut seen = Seen::default();
+    loop {
+        match futures::future::select(&mut rx, glib::timeout_future(POLL)).await {
+            futures::future::Either::Left((Ok(code), _)) => return Ok((code, seen)),
+            futures::future::Either::Left((Err(_), _)) => return Err("the exit code channel was dropped".into()),
+            futures::future::Either::Right(_) => {
+                _check_alive(term).map_err(|e| format!("{e} while the command ran"))?;
+                _look(term, mark, &mut seen);
+            }
+        }
+    }
+}
+
+/// Update `seen` from the screen of `term` now. After a resize the row
+/// numbers changed, so the alternate screen check is no longer done.
+fn _look(term: &vte4::Terminal, mark: &Mark, seen: &mut Seen) {
+    seen.resized |= term.column_count() != mark.cols;
+    if !seen.resized { seen.alternate |= _on_alternate_screen(term, mark); }
+}
+
+/// After the exit code arrived, wait (up to `SETTLE_MAX`) for the shell to
+/// print its prompt: the shell is in the foreground again, the cursor is
+/// past the start of a row, and the cursor row did not change for one poll.
+async fn _settle(term: &vte4::Terminal) {
+    let start = Instant::now();
+    let mut last = None;
+    while start.elapsed() < SETTLE_MAX {
+        let (col, row) = term.cursor_position();
+        let at_shell = shell_pid(term).is_some_and(|pid| _foreground_pgrp(term) == Some(pid));
+        let now = (row, col, _read_text(term, row, 0, row, term.column_count()));
+        if at_shell && col > 0 && last.as_ref() == Some(&now) { return; }
+        last = Some(now);
+        glib::timeout_future(SETTLE_POLL).await;
+    }
+    opusdm_ipc::err_log!(TAG, "agent: no new prompt seen within {} ms after the command ended, reading the screen anyway", SETTLE_MAX.as_millis());
+}
+
+/// True when `term` seems to show the alternate screen (see
+/// `_alternate_screen_likely`).
+fn _on_alternate_screen(term: &vte4::Terminal, mark: &Mark) -> bool {
+    let Some(adj) = term.vadjustment() else { return false };
+    let (_, row) = term.cursor_position();
+    _alternate_screen_likely(adj.lower(), adj.upper(), adj.page_size(), row, mark.row)
+}
+
+/// VTE 0.80 has no public getter for the alternate screen (vim, less), nor
+/// for the DEC modes 47 / 1047 / 1049, and the output of the child is parsed
+/// by VTE before any of our code sees it. The alternate screen has its own
+/// buffer: no scrollback (`upper - lower == page_size`) and its own row
+/// numbers, which start low and only grow as that buffer is used. On the
+/// normal screen, without a resize, the cursor never goes above the row
+/// where the command started (absolute rows only grow, even after `clear`),
+/// so a cursor above it means the alternate screen.
+///
+/// A heuristic, best effort: a full screen program that homes its cursor
+/// (less, vim, top) is caught while the alternate buffer's rows are still
+/// below the mark, which is the usual case; once that buffer has grown past
+/// the mark (much use of full screen programs, `clear` inside them) it is
+/// missed. Missed while the program runs: it ends and restores the normal
+/// screen, the output read is what it left there (usually nothing). Missed
+/// at read time (a command left the alternate screen on): the start is not
+/// found and the result is the truncated tail of what the screen shows.
+fn _alternate_screen_likely(lower: f64, upper: f64, page: f64, cursor_row: i64, mark_row: i64) -> bool {
+    upper - lower <= page + 0.5 && cursor_row < mark_row
+}
+
+/// Read the result of the run from the screen of `term`.
+fn _read_result(term: &vte4::Terminal, mark: &Mark, marker: &str, echo_lines: usize, exit_code: i32, mut seen: Seen) -> RunResult {
+    _look(term, mark, &mut seen);
+    if seen.alternate {
+        opusdm_ipc::debug_log!(TAG, "agent: alternate screen used, output not capturable: {}", _coords(term));
+        return RunResult { output: String::new(), truncated: false, exit_code, capturable: false };
+    }
+    let (_, cursor_row) = term.cursor_position();
+    let first_kept = term.vadjustment().map_or(0, |a| _first_kept_row(a.lower(), a.upper(), cursor_row));
+    // After a resize the start is searched in every kept row (the marker is
+    // unique to this run); otherwise the reading starts at the mark.
+    let from = if seen.resized { first_kept } else { mark.row.max(first_kept) }.max(cursor_row - READ_ROW_CAP).max(0);
+    let rows = _split_rows(&_read_text(term, from, 0, cursor_row, term.column_count()));
+    let prompt = (seen.resized || from == mark.row).then_some(mark.prompt.as_str());
+    let captured = _capture(&rows, prompt, marker, echo_lines, OUTPUT_LINE_CAP);
+    opusdm_ipc::debug_log!(TAG, "agent: read rows {from}..={cursor_row} ({} lines), resized {}, truncated {}: {}", rows.len(), seen.resized, captured.truncated, _coords(term));
+    RunResult { output: captured.text, truncated: captured.truncated, exit_code, capturable: true }
+}
+
+/// The oldest absolute row still kept, from the vertical adjustment (which
+/// counts the kept rows: `upper - lower`) and the absolute cursor row. Exact
+/// when the cursor is on the last screen row (the case after an output long
+/// enough to drop rows); otherwise the result is lower than the real one and
+/// the extra rows read back as blank lines.
+fn _first_kept_row(lower: f64, upper: f64, cursor_row: i64) -> i64 {
+    cursor_row + 1 - (upper - lower).round() as i64
+}
+
+/// Split the text of a range into its lines; the final newline ends the last
+/// line and does not start an empty one.
+fn _split_rows(text: &str) -> Vec<String> {
+    text.strip_suffix('\n').unwrap_or(text).split('\n').filter(|_| !text.is_empty()).map(str::to_string).collect()
+}
+
+/// The first row that starts with `prompt` and is followed, within the echo
+/// (`echo_lines` rows plus `ECHO_SLACK`), by a row holding `marker`.
+fn _locate_start(rows: &[String], prompt: &str, marker: &str, echo_lines: usize) -> Option<usize> {
+    (0..rows.len()).find(|&i| {
+        let end = rows.len().min(i + echo_lines + ECHO_SLACK);
+        rows[i].starts_with(prompt) && rows[i..end].iter().any(|r| r.contains(marker))
+    })
+}
+
+/// The output of a run from `rows` (read from the start mark to the cursor):
+/// after the echo, before the new prompt. `prompt` is `None` when the start
+/// row is known to be lost; a start not found gives the truncated tail.
+fn _capture(rows: &[String], prompt: Option<&str>, marker: &str, echo_lines: usize, cap: usize) -> Captured {
+    if let Some(i) = prompt.and_then(|p| _locate_start(rows, p, marker, echo_lines)) {
+        return extract_output(rows, &StartMark { row: i, text: rows[i].clone() }, marker, cap);
+    }
+    // Rows dropped by the scrollback (or by `clear`) read back as blank lines.
+    let first = rows.iter().position(|r| !r.trim().is_empty()).unwrap_or(rows.len());
+    let mut captured = extract_output(&rows[first..], &StartMark { row: rows.len(), text: NO_ROW.to_string() }, marker, cap);
+    captured.truncated = true;
+    captured
+}
+
+/// The helper to type in the trailer: this executable. When it was replaced
+/// on disk while running (an update), `/proc` names it `<path> (deleted)`;
+/// the new file at `<path>` is used then.
+fn _helper_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find the terminal executable: {e}"))?;
+    let exe = _strip_deleted(&exe, |p| p.is_file());
+    if !exe.is_file() { return Err(format!("the terminal executable {} is gone", exe.display())); }
+    Ok(exe)
+}
+
+/// `path` without the ` (deleted)` suffix of `/proc/self/exe` when the path
+/// without it `exists`; `path` unchanged otherwise.
+fn _strip_deleted(path: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(base) if exists(Path::new(base)) => PathBuf::from(base),
+        _ => path.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +641,149 @@ mod tests {
         let mut t = InputTracker::default();
         t.on_commit("\x1b[A");
         assert!(t.dirty());
+    }
+
+    fn rows(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    const MARKER: &str = "--agent-done 7 ";
+
+    #[test]
+    fn an_empty_or_blank_command_is_rejected() {
+        assert!(_check_command("").is_err());
+        assert!(_check_command("  \n\t ").is_err());
+        assert!(_check_command("ls").is_ok());
+    }
+
+    #[test]
+    fn split_rows_drops_only_the_final_newline() {
+        assert_eq!(_split_rows("a\nb\n"), rows(&["a", "b"]));
+        assert_eq!(_split_rows("a\n\nb"), rows(&["a", "", "b"]));
+        assert_eq!(_split_rows(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_output_is_found_after_the_echo() {
+        let r = rows(&["me$ { echo hi", "}; /x --agent-done 7 /s $?", "hi", "me$ "]);
+        let c = _capture(&r, Some("me$"), MARKER, 2, 100);
+        assert_eq!(c.text, "hi");
+        assert!(!c.truncated);
+    }
+
+    #[test]
+    fn a_start_row_that_moved_down_is_found() {
+        let r = rows(&["junk", "me$ { echo hi", "> }; /x --agent-done 7 /s $?", "hi", "me$ "]);
+        let c = _capture(&r, Some("me$"), MARKER, 2, 100);
+        assert_eq!(c.text, "hi");
+        assert!(!c.truncated);
+    }
+
+    #[test]
+    fn a_prompt_line_without_the_marker_is_not_the_start() {
+        // The new prompt matches the prompt text but has no marker after it.
+        let r = rows(&["me$ { a", "> }; /x --agent-done 7 /s $?", "me$ fake", "out", "me$ "]);
+        let c = _capture(&r, Some("me$"), MARKER, 2, 100);
+        assert_eq!(c.text, "me$ fake\nout");
+    }
+
+    #[test]
+    fn a_missing_marker_gives_the_tail_truncated() {
+        let r = rows(&["me$ { echo hi", "}; /x --agent-do", "ne 7 /s $?", "hi", "me$ "]);
+        let c = _capture(&r, Some("me$"), MARKER, 2, 100);
+        assert!(c.truncated);
+        assert!(c.text.ends_with("hi"), "{c:?}");
+    }
+
+    #[test]
+    fn a_lost_start_gives_the_tail_truncated() {
+        let r = rows(&["l1", "l2", "l3", "me$ "]);
+        let c = _capture(&r, None, MARKER, 2, 2);
+        assert_eq!(c.text, "l2\nl3");
+        assert!(c.truncated);
+    }
+
+    #[test]
+    fn a_lost_start_skips_the_blank_rows_the_scrollback_dropped() {
+        let r = rows(&["", "", "501", "502", "me$ "]);
+        let c = _capture(&r, Some("me$"), MARKER, 2, 3);
+        assert_eq!(c.text, "501\n502");
+        assert!(c.truncated);
+    }
+
+    #[test]
+    fn the_first_kept_row_comes_from_the_rows_the_adjustment_counts() {
+        // 2000 rows kept, cursor on absolute row 2503: rows 504.. are kept.
+        assert_eq!(_first_kept_row(0.0, 2000.0, 2503), 504);
+        // Nothing dropped yet.
+        assert_eq!(_first_kept_row(0.0, 26.0, 4), -21);
+    }
+
+    #[test]
+    fn a_deleted_executable_path_is_mapped_to_the_new_file() {
+        let exists = |p: &Path| p == Path::new("/opt/o/bin/term");
+        assert_eq!(_strip_deleted(Path::new("/opt/o/bin/term (deleted)"), exists), PathBuf::from("/opt/o/bin/term"));
+        assert_eq!(_strip_deleted(Path::new("/opt/o/bin/term"), exists), PathBuf::from("/opt/o/bin/term"));
+        let none = |_: &Path| false;
+        assert_eq!(_strip_deleted(Path::new("/x (deleted)"), none), PathBuf::from("/x (deleted)"));
+    }
+
+    #[test]
+    fn the_alternate_screen_needs_no_scrollback_and_a_cursor_above_the_mark() {
+        // Normal screen with scrollback.
+        assert!(!_alternate_screen_likely(0.0, 100.0, 24.0, 99, 50));
+        // Normal screen right after `clear` (no scrollback, cursor below the mark).
+        assert!(!_alternate_screen_likely(76.0, 100.0, 24.0, 77, 50));
+        // Alternate screen: its own short buffer, cursor rows far above.
+        assert!(_alternate_screen_likely(0.0, 24.0, 24.0, 23, 50));
+    }
+
+    #[test]
+    fn waiters_deliver_by_id_and_forget_dropped_ones() {
+        let waiters = Rc::new(Waiters::default());
+        let (mut rx7, guard7) = Waiters::register(&waiters, 7);
+        let (_rx8, guard8) = Waiters::register(&waiters, 8);
+        assert!(waiters.deliver(7, 3));
+        assert_eq!(rx7.try_recv().unwrap(), Some(3));
+        drop(guard7);
+        drop(guard8);
+        assert!(!waiters.deliver(8, 0), "a dropped waiter must be gone");
+        assert!(waiters.is_empty());
+    }
+
+    /// A future that is pending once (waking itself), so other tasks run.
+    struct YieldOnce(bool);
+
+    impl std::future::Future for YieldOnce {
+        type Output = ();
+
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if self.0 { return std::task::Poll::Ready(()); }
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    #[test]
+    fn runs_on_one_terminal_take_turns() {
+        use futures::task::LocalSpawnExt;
+        let state = Rc::new(TermState::default());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut pool = futures::executor::LocalPool::new();
+        for n in 0..2 {
+            let (state, log) = (state.clone(), log.clone());
+            pool.spawner()
+                .spawn_local(async move {
+                    let _turn = state.run_lock.lock().await;
+                    log.borrow_mut().push(format!("start {n}"));
+                    YieldOnce(false).await;
+                    log.borrow_mut().push(format!("end {n}"));
+                })
+                .unwrap();
+        }
+        pool.run_until_stalled();
+        assert_eq!(*log.borrow(), ["start 0", "end 0", "start 1", "end 1"]);
     }
 
     #[test]
