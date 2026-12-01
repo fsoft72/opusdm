@@ -18,10 +18,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 pub use super::mcp_helper::CallReply;
+use super::done::MAX_SOCKET_PATH;
 use super::mcp_helper::{CancelToken, Relay};
 
-/// Longest socket path a `sockaddr_un` can hold (108 bytes with the NUL).
-const MAX_SOCKET_PATH: usize = 107;
 /// Total time a connected client has to send its first line.
 const READ_DEADLINE: Duration = Duration::from_secs(2);
 /// Pause after a failed accept so an error cannot spin the thread.
@@ -29,7 +28,7 @@ const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
 /// Longest request line accepted from a helper (a long command fits).
 const MAX_LINE: usize = 1 << 20;
 /// Time the helper gives the terminal to take a hello and to take a request.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes of random data in a token (32 hex characters).
 const TOKEN_BYTES: usize = 16;
 /// Log tag of this module.
@@ -160,7 +159,7 @@ fn _accept_loop(listener: UnixListener, token: String, handler: Arc<dyn CallHand
         let stream = match listener.accept() {
             Ok((s, _)) => s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                super::done::_wait_readable(&listener);
+                super::done::wait_readable(&listener);
                 continue;
             }
             Err(e) => {
@@ -250,11 +249,24 @@ fn _serve_run(mut stream: UnixStream, command: String, handler: &dyn CallHandler
     if let Err(e) = watched.set_read_timeout(None) {
         opusdm_ipc::err_log!(TAG, "mcp listener: cannot clear the read timeout: {e}");
     }
+    let gone = Arc::new(AtomicBool::new(false));
+    let gone_flag = gone.clone();
     let watcher = std::thread::Builder::new().name("opusdm-agent-mcp-watch".into()).spawn(move || {
         let mut byte = [0u8; 64];
         // The helper sends nothing after its request: any end (EOF or error)
         // means it is gone.
-        while matches!(watched.read(&mut byte), Ok(n) if n > 0) {}
+        loop {
+            match watched.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    opusdm_ipc::err_log!(TAG, "mcp listener: watching the helper failed, treated as a cancel: {e}");
+                    break;
+                }
+            }
+        }
+        gone_flag.store(true, Ordering::SeqCst);
         let _ = tx.try_send(());
     });
     let watcher = match watcher {
@@ -265,6 +277,13 @@ fn _serve_run(mut stream: UnixStream, command: String, handler: &dyn CallHandler
         }
     };
     let outcome = handler.run(command, rx);
+    // The helper already left (a normal cancel): nobody reads an answer.
+    if gone.load(Ordering::SeqCst) {
+        opusdm_ipc::debug_log!(TAG, "mcp listener: the helper left before the answer, none sent");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        if watcher.join().is_err() { opusdm_ipc::err_log!(TAG, "mcp listener: the watcher thread panicked"); }
+        return;
+    }
     match outcome {
         Ok(reply) => match serde_json::to_value(&reply) {
             Ok(value) => _answer(&mut stream, &value),
@@ -283,7 +302,7 @@ fn _serve_run(mut stream: UnixStream, command: String, handler: &dyn CallHandler
 /// Connect to the terminal's socket with the hello bounds applied.
 fn _connect(socket: &Path) -> Result<UnixStream, String> {
     let stream = UnixStream::connect(socket).map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
-    stream.set_write_timeout(Some(HELLO_TIMEOUT)).map_err(|e| format!("cannot set the write timeout on {}: {e}", socket.display()))?;
+    stream.set_write_timeout(Some(HELPER_IO_TIMEOUT)).map_err(|e| format!("cannot set the write timeout on {}: {e}", socket.display()))?;
     Ok(stream)
 }
 
@@ -312,11 +331,11 @@ fn _read_answer(stream: &mut UnixStream, socket: &Path) -> Result<Value, String>
     }
 }
 
-/// Helper side: say hello to the terminal. Bounded by `HELLO_TIMEOUT` for the
+/// Helper side: say hello to the terminal. Bounded by `HELPER_IO_TIMEOUT` for the
 /// write and for the answer.
 pub fn send_hello(socket: &Path, token: &str) -> Result<(), String> {
     let mut stream = _connect(socket)?;
-    stream.set_read_timeout(Some(HELLO_TIMEOUT)).map_err(|e| format!("cannot set the read timeout on {}: {e}", socket.display()))?;
+    stream.set_read_timeout(Some(HELPER_IO_TIMEOUT)).map_err(|e| format!("cannot set the read timeout on {}: {e}", socket.display()))?;
     _send_request(&mut stream, socket, &json!({ "token": token, "hello": true }))?;
     let answer = _read_answer(&mut stream, socket)?;
     if answer.get("ok").and_then(Value::as_bool) == Some(true) { return Ok(()); }
@@ -327,15 +346,21 @@ pub fn send_hello(socket: &Path, token: &str) -> Result<(), String> {
 /// long it takes. When `cancel` fires the connection is shut down, which the
 /// terminal reads as a cancel, and this returns at once with an error.
 pub fn run_call(socket: &Path, token: &str, command: &str, cancel: &CancelToken) -> Result<CallReply, String> {
+    let outcome = _run_call(socket, token, command, cancel);
+    if cancel.is_cancelled() { return Err("the call was cancelled".to_string()); }
+    if let Err(e) = &outcome { opusdm_ipc::err_log!(TAG, "mcp call failed: {e}"); }
+    outcome
+}
+
+/// The work of `run_call`, without the logging.
+fn _run_call(socket: &Path, token: &str, command: &str, cancel: &CancelToken) -> Result<CallReply, String> {
     let mut stream = _connect(socket)?;
     let for_cancel = stream.try_clone().map_err(|e| format!("cannot clone the connection to {}: {e}", socket.display()))?;
     cancel.on_cancel(Box::new(move || {
         let _ = for_cancel.shutdown(std::net::Shutdown::Both);
     }));
-    let outcome = _send_request(&mut stream, socket, &json!({ "token": token, "run": command }))
-        .and_then(|_| _read_answer(&mut stream, socket));
-    if cancel.is_cancelled() { return Err("the call was cancelled".to_string()); }
-    let answer = outcome.inspect_err(|e| opusdm_ipc::err_log!(TAG, "mcp call failed: {e}"))?;
+    _send_request(&mut stream, socket, &json!({ "token": token, "run": command }))?;
+    let answer = _read_answer(&mut stream, socket)?;
     serde_json::from_value(answer).map_err(|e| format!("bad reply from {}: {e}", socket.display()))
 }
 
@@ -469,10 +494,13 @@ mod tests {
 
     #[test]
     fn a_call_cancelled_before_it_starts_returns_an_error() {
-        let (_dir, listener) = setup(Arc::new(Fake::default()));
+        // The handler would block forever: the call must return without an answer.
+        let (_dir, listener) = setup(Arc::new(Fake { block: true, ..Default::default() }));
         let cancel = CancelToken::new();
         cancel.cancel();
+        let start = Instant::now();
         assert!(run_call(listener.path(), listener.token(), "x", &cancel).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1), "the call waited for an answer");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Longest socket path a `sockaddr_un` can hold (108 bytes with the NUL).
-const MAX_SOCKET_PATH: usize = 107;
+pub(crate) const MAX_SOCKET_PATH: usize = 107;
 /// Total time a connected client has to send its line.
 const READ_DEADLINE: Duration = Duration::from_secs(2);
 /// How often the accept thread looks at the stop flag, in milliseconds.
@@ -139,7 +139,7 @@ fn _clear_stale(path: &Path) -> Result<(), String> {
 }
 
 /// Wait up to `POLL_MS` for the listener to become readable.
-pub(crate) fn _wait_readable(listener: &UnixListener) {
+pub(crate) fn wait_readable(listener: &UnixListener) {
     let mut fds = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: `fds` is one valid pollfd that lives for the whole call.
     unsafe { libc::poll(&mut fds, 1, POLL_MS) };
@@ -153,7 +153,7 @@ fn _accept_loop(listener: UnixListener, tx: async_channel::Sender<(u64, i32)>, s
         let stream = match listener.accept() {
             Ok((s, _)) => s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                _wait_readable(&listener);
+                wait_readable(&listener);
                 continue;
             }
             Err(e) => {
