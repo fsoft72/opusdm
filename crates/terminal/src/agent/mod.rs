@@ -8,6 +8,7 @@ pub mod exec;
 pub mod guard;
 pub mod markdown_block;
 pub mod mcp_helper;
+pub mod mcp_socket;
 pub mod options;
 pub mod paths;
 pub mod screen;

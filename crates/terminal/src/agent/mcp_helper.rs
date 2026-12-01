@@ -5,9 +5,6 @@
 //! `run_in_terminal`, and hands each call to a `Relay` (the Unix socket to the
 //! running terminal, built elsewhere). This module is the protocol side only.
 
-// Not wired into main.rs yet (a later task builds the socket relay).
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,11 +13,15 @@ use std::thread::JoinHandle;
 
 use serde_json::{json, Value};
 
+/// Log tag of this module.
+const TAG: &str = "opusdm-terminal";
 /// Name this helper announces as MCP server.
 pub const MCP_SERVER_NAME: &str = "opusdm-terminal";
 /// Name of the one tool.
 pub const MCP_TOOL_NAME: &str = "run_in_terminal";
 /// Name of the tool as the agent's engine shows it.
+// Used by the session wiring of Task 4 (permission and display of the tool).
+#[allow(dead_code)]
 pub const MCP_TOOL_FULL_NAME: &str = "mcp__opusdm-terminal__run_in_terminal";
 /// Environment variable holding the session token (kept out of argv).
 pub const TOKEN_ENV: &str = "OPUSDM_AGENT_MCP_TOKEN";
@@ -39,7 +40,7 @@ const INVALID_PARAMS: i64 = -32602;
 const TOOL_DESCRIPTION: &str = "Run a shell command in the user's visible interactive terminal, in that shell's current directory. The call returns when the command ends, with its output and exit code. Nothing runs in the background: a command that never ends holds the call until the user stops it.";
 
 /// Result of one command run by the terminal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallReply {
     /// Captured output (the end of it when truncated).
     pub output: String,
@@ -134,7 +135,7 @@ impl Output {
         let mut writer = _lock(&self.writer);
         let line = format!("{message}\n");
         if let Err(e) = writer.write_all(line.as_bytes()).and_then(|_| writer.flush()) {
-            eprintln!("opusdm-terminal: mcp: cannot write the answer: {e}");
+            opusdm_ipc::err_log!(TAG, "mcp: cannot write the answer: {e}");
         }
     }
 }
@@ -167,7 +168,9 @@ impl CallTable {
         loop {
             let handle = _lock(&self.threads).pop();
             let Some(handle) = handle else { return };
-            if handle.join().is_err() { eprintln!("opusdm-terminal: mcp: a call thread panicked"); }
+            if handle.join().is_err() {
+                opusdm_ipc::err_log!(TAG, "mcp: a call thread panicked");
+            }
         }
     }
 }
@@ -215,7 +218,9 @@ impl Server {
     /// Handle a notification: only `notifications/cancelled` does anything.
     fn _notification(&self, method: &str, params: &Value) {
         if method != "notifications/cancelled" { return _debug(&format!("notification {method}")); }
-        let Some(id) = params.get("requestId") else { return eprintln!("opusdm-terminal: mcp: cancelled without a requestId") };
+        let Some(id) = params.get("requestId") else {
+            return opusdm_ipc::err_log!(TAG, "mcp: cancelled without a requestId");
+        };
         if !self.calls._cancel(id) { _debug(&format!("cancelled {id}: not running")); }
     }
 
@@ -253,12 +258,26 @@ impl Server {
         let handle = std::thread::spawn(move || {
             let outcome = match hello_error {
                 Some(error) => Err(error),
-                None => relay.run(&command, token),
+                None => _run_guarded(relay.as_ref(), &command, token),
             };
             _lock(&calls.tokens).remove(&id.to_string());
             out.send(&_result(id, _tool_result(outcome)));
         });
-        _lock(&self.calls.threads).push(handle);
+        let mut threads = _lock(&self.calls.threads);
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(handle);
+    }
+}
+
+/// Run the call on the relay; a panic becomes an error outcome, so the
+/// request is always answered and its token removed.
+fn _run_guarded(relay: &dyn Relay, command: &str, token: CancelToken) -> Result<CallReply, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| relay.run(command, token))) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            opusdm_ipc::err_log!(TAG, "mcp: the relay panicked while running a call");
+            Err("internal error: the terminal relay panicked".to_string())
+        }
     }
 }
 
@@ -301,7 +320,11 @@ fn _serve<R: BufRead, W: Write + Send + 'static>(input: R, writer: W, relay: Arc
     for line in input.lines() {
         match line {
             Ok(line) => server.handle_line(&line),
-            Err(e) => { result = Err(format!("cannot read stdin: {e}")); break; }
+            Err(e) => {
+                opusdm_ipc::err_log!(TAG, "mcp: cannot read stdin: {e}");
+                result = Err(format!("cannot read stdin: {e}"));
+                break;
+            }
         }
     }
     server.calls().cancel_all();
@@ -314,7 +337,9 @@ fn _serve<R: BufRead, W: Write + Send + 'static>(input: R, writer: W, relay: Arc
 /// closes.
 pub fn run_helper(relay: Arc<dyn Relay>) -> Result<(), String> {
     let hello_error = relay.hello().err();
-    if let Some(error) = &hello_error { eprintln!("opusdm-terminal: mcp: hello failed: {error}"); }
+    if let Some(error) = &hello_error {
+        opusdm_ipc::err_log!(TAG, "mcp: hello failed: {error}");
+    }
     _serve(std::io::stdin().lock(), std::io::stdout(), relay, hello_error)
 }
 
@@ -587,5 +612,41 @@ mod tests {
         let answers = sink.lines();
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0]["result"]["content"][0]["text"], "cancelled");
+    }
+
+    /// Relay whose call panics.
+    struct PanickingRelay;
+
+    impl Relay for PanickingRelay {
+        fn hello(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _command: &str, _cancel: CancelToken) -> Result<CallReply, String> {
+            panic!("relay blew up");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_relay_still_answers_with_an_error_and_forgets_the_call() {
+        let sink = Sink::default();
+        let server = Server::new(Arc::new(PanickingRelay), None, Output::new(Box::new(sink.clone())));
+        server.handle_line(&call_line(3, "boom"));
+        server.calls().wait_all();
+        let answers = sink.lines();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["id"], json!(3));
+        assert_eq!(answers[0]["result"]["isError"], json!(true));
+        assert!(_lock(&server.calls().tokens).is_empty());
+    }
+
+    #[test]
+    fn finished_call_threads_are_reaped_while_the_session_goes_on() {
+        let relay = Arc::new(FakeRelay::new(reply("ok", false, 0)));
+        let (server, sink) = server_with(relay, None);
+        for id in 0..20u64 {
+            server.handle_line(&call_line(id, "true"));
+            while sink.lines().len() <= id as usize { std::thread::sleep(Duration::from_millis(2)); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(_lock(&server.calls().threads).len() <= 2, "finished threads were kept");
+        server.calls().wait_all();
     }
 }

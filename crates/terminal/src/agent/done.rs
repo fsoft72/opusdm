@@ -60,17 +60,7 @@ impl DoneListener {
     /// Bind the socket at `path` (mode 0600, a stale file is replaced) and
     /// start the accept thread.
     pub fn bind(path: &Path) -> Result<Self, String> {
-        _clear_stale(path)?;
-        let listener = UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
-        listener.set_nonblocking(true).map_err(|e| {
-            let _ = std::fs::remove_file(path);
-            format!("cannot set {} non blocking: {e}", path.display())
-        })?;
-        let inode = std::fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?.ino();
-        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-            let _ = std::fs::remove_file(path);
-            return Err(format!("cannot restrict {}: {e}", path.display()));
-        }
+        let (listener, inode) = bind_private(path)?;
         let (tx, rx) = async_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -116,6 +106,25 @@ impl Drop for DoneListener {
     }
 }
 
+/// Bind a private listening socket at `path`: a stale file is replaced, the
+/// file gets mode 0600 and the listener is non blocking. Returns the listener
+/// and the inode of the file created, so the owner can later remove it only
+/// if it is still the same file.
+pub(crate) fn bind_private(path: &Path) -> Result<(UnixListener, u64), String> {
+    _clear_stale(path)?;
+    let listener = UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+    listener.set_nonblocking(true).map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        format!("cannot set {} non blocking: {e}", path.display())
+    })?;
+    let inode = std::fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?.ino();
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("cannot restrict {}: {e}", path.display()));
+    }
+    Ok((listener, inode))
+}
+
 /// Make room at `path`: nothing there is fine, a dead socket file is removed,
 /// anything else (regular file, symlink, live socket) is refused.
 fn _clear_stale(path: &Path) -> Result<(), String> {
@@ -130,7 +139,7 @@ fn _clear_stale(path: &Path) -> Result<(), String> {
 }
 
 /// Wait up to `POLL_MS` for the listener to become readable.
-fn _wait_readable(listener: &UnixListener) {
+pub(crate) fn _wait_readable(listener: &UnixListener) {
     let mut fds = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: `fds` is one valid pollfd that lives for the whole call.
     unsafe { libc::poll(&mut fds, 1, POLL_MS) };

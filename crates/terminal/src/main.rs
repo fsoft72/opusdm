@@ -72,6 +72,26 @@ fn main() -> gtk::glib::ExitCode {
         };
     }
 
+    // The MCP server the agent's engine starts: no window, no GTK, JSON-RPC on
+    // stdio and the private socket to the running terminal.
+    if let Some(socket) = &options.agent_mcp {
+        let token = match std::env::var(agent::mcp_helper::TOKEN_ENV) {
+            Ok(token) if !token.is_empty() => token,
+            _ => {
+                opusdm_ipc::err_log!("opusdm-terminal", "--agent-mcp: {} is missing or empty", agent::mcp_helper::TOKEN_ENV);
+                return gtk::glib::ExitCode::FAILURE;
+            }
+        };
+        let relay = std::sync::Arc::new(agent::mcp_socket::SocketRelay { socket: socket.clone(), token });
+        return match agent::mcp_helper::run_helper(relay) {
+            Ok(()) => gtk::glib::ExitCode::SUCCESS,
+            Err(e) => {
+                opusdm_ipc::err_log!("opusdm-terminal", "--agent-mcp: {e}");
+                gtk::glib::ExitCode::FAILURE
+            }
+        };
+    }
+
     // Every launch is its own process with its own window, like the other
     // terminals started by `exec:` hotkeys.
     let app = gtk::Application::builder()
