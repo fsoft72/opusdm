@@ -148,7 +148,7 @@ The hello wait starts at `Ready`; that is right only if Claude Code spawns the s
 - [ ] **Step 2: Run** → FAIL.
 - [ ] **Step 3: Implement** as in Interfaces. The helper program is `format!("/proc/{}/exe", std::process::id())`.
 - [ ] **Step 4: Run** all `opusdm-terminal` tests + clippy → PASS.
-- [ ] **Step 5: Commit** `terminal: Claude Code runs its commands in the terminal through the MCP tool` (body: ownership as above; what happens when the session ends: socket removed, pending calls answered with an error, helper calls fail with an error).
+- [ ] **Step 5: Commit** `terminal: the agent runs its commands in the terminal through the MCP tool` (never write "Claude" in a commit message: the commit hook drops that line) (body: ownership as above; what happens when the session ends: socket removed, pending calls answered with an error, helper calls fail with an error).
 
 ### Task 5: GTK side: the fallback restart and its row
 
