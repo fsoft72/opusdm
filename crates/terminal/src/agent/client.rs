@@ -46,7 +46,7 @@ use agent_client_protocol::schema::v1::{
     KillTerminalRequest, McpServer, McpServerStdio, KillTerminalResponse, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
     ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TerminalExitStatus, TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
-    ToolCallStatus, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
+    ToolCallStatus, ToolCallUpdate, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{is_incoming_transport_closed, AcpAgent, AcpAgentConfig, Agent, ByteStreams, Client, ConnectionTo, Error as AcpError};
@@ -57,7 +57,7 @@ use futures::{select, AsyncRead, AsyncReadExt, FutureExt};
 
 use super::config::AgentConfig;
 use super::guard::{system_prompt_append, RUN_IN_TERMINAL_RULE};
-use super::mcp_helper::{CallReply, MCP_SERVER_NAME, TOKEN_ENV};
+use super::mcp_helper::{CallReply, MCP_SERVER_NAME, MCP_TOOL_FULL_NAME, TOKEN_ENV};
 use super::mcp_socket::{mcp_socket_path, new_token, CallHandler, McpListener};
 use super::slots::limit_output;
 use super::options::{map_config_options, ConfigOption};
@@ -818,7 +818,7 @@ impl SessionEnv {
     fn emit_call(&self, event: AgentEvent) -> bool {
         let current = _lock(&self.generation);
         if self.calls_closed.load(Ordering::SeqCst) {
-            opusdm_ipc::err_log!(TAG, "agent: a run_in_terminal call event came after the session ended, dropped");
+            opusdm_ipc::err_log!(TAG, "agent: the {} event of a run_in_terminal call came after the session ended, dropped", _event_name(&event));
             return false;
         }
         self._send_locked(*current, event)
@@ -977,6 +977,9 @@ const MAX_EXECUTE_CALLS: usize = 256;
 #[derive(Default)]
 pub struct ExecuteCalls {
     ids: std::collections::HashSet<String>,
+    /// The ids of the calls of our own `run_in_terminal` tool, with the
+    /// command last seen in their `raw_input` (see [`ExecuteCalls::run_call`]).
+    run_ids: HashMap<String, Option<String>>,
 }
 
 impl ExecuteCalls {
@@ -997,6 +1000,19 @@ impl ExecuteCalls {
             self.ids.remove(id);
         }
         resolved
+    }
+
+    /// Tells whether call `id` is a call of our `run_in_terminal` tool: true
+    /// when `meta` or `title` say so (see [`_is_run_in_terminal`]) or `id` was
+    /// seen as ours before. Then returns the command of the call: the one in
+    /// `raw_input` when it has one, else the one remembered for `id`. The
+    /// memory is bounded like the execute one (cleared when full).
+    pub fn run_call(&mut self, id: &str, meta: Option<&serde_json::Map<String, serde_json::Value>>, title: Option<&str>, raw_input: Option<&serde_json::Value>) -> Option<Option<String>> {
+        if !_is_run_in_terminal(meta, title) && !self.run_ids.contains_key(id) { return None; }
+        if self.run_ids.len() >= MAX_EXECUTE_CALLS && !self.run_ids.contains_key(id) { self.run_ids.clear(); }
+        let entry = self.run_ids.entry(id.to_string()).or_default();
+        if let Some(command) = raw_input.and_then(_run_command) { *entry = Some(command.to_string()); }
+        Some(entry.clone())
     }
 
     /// How many calls are remembered.
@@ -1051,12 +1067,66 @@ pub fn execute_command(kind: Option<ToolKind>, title: Option<&str>, raw_input: O
     Some(ServerCommand { text: title.to_string(), from_raw_input: false })
 }
 
+/// True when a tool call is one of our `run_in_terminal` tool: the adapter
+/// puts the full tool name in `_meta.claudeCode.toolName`, and a server that
+/// sends no meta may use the full name as the title.
+fn _is_run_in_terminal(meta: Option<&serde_json::Map<String, serde_json::Value>>, title: Option<&str>) -> bool {
+    let named = meta.and_then(|m| m.get("claudeCode")).and_then(|c| c.get("toolName")).and_then(|n| n.as_str());
+    named == Some(MCP_TOOL_FULL_NAME) || title == Some(MCP_TOOL_FULL_NAME)
+}
+
+/// A short name of an event for the logs of the refused call events.
+fn _event_name(event: &AgentEvent) -> &'static str {
+    match event {
+        AgentEvent::McpUnavailable { .. } => "McpUnavailable",
+        AgentEvent::Terminal(_) => "terminal",
+        _ => "other",
+    }
+}
+
+/// The string `command` (not blank) of the `raw_input` of our tool.
+fn _run_command(raw: &serde_json::Value) -> Option<&str> {
+    _string_field(raw, "command").filter(|c| !c.trim().is_empty())
+}
+
+/// The title of the sidebar row of a `run_in_terminal` call.
+fn _run_title(command: Option<&str>) -> String {
+    match command {
+        Some(command) => format!("Run in terminal: {command}"),
+        None => "Run in terminal".to_string(),
+    }
+}
+
+/// The event of a `run_in_terminal` tool call report of the adapter: none
+/// unless it failed (our own terminal row shows the command, its phases and
+/// buttons, so the adapter's row would be a duplicate); a failed one is a
+/// row titled with the command so a refused call is never invisible.
+fn _run_call_event(id: String, status: Option<ToolCallStatus>, command: Option<String>) -> Option<AgentEvent> {
+    if status != Some(ToolCallStatus::Failed) {
+        opusdm_ipc::debug_log!(TAG, "agent: tool call {id} of run_in_terminal folded into the terminal row");
+        return None;
+    }
+    Some(AgentEvent::ToolCall { id, title: _run_title(command.as_deref()), status: _status_name(ToolCallStatus::Failed), command: None })
+}
+
+/// The title of a permission request: for our `run_in_terminal` tool
+/// `Run in terminal: <command>` (when `raw_input.command` is a string), else
+/// the title of the adapter, else the default.
+fn _permission_title(call: &ToolCallUpdate, calls: &mut ExecuteCalls) -> String {
+    let title = call.fields.title.as_deref();
+    let ours = calls.run_call(&call.tool_call_id.to_string(), call.meta.as_ref(), title, call.fields.raw_input.as_ref());
+    if let Some(Some(command)) = ours { return _run_title(Some(&command)); }
+    title.map(str::to_string).unwrap_or_else(|| DEFAULT_PERMISSION_TITLE.to_string())
+}
+
 /// Maps a session update to an event; updates the sidebar does not show give `None`.
 fn _map_update(update: SessionUpdate, calls: &mut ExecuteCalls) -> Option<AgentEvent> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Text),
         SessionUpdate::AgentThoughtChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Thought),
         SessionUpdate::ToolCall(call) => {
+            let id = call.tool_call_id.to_string();
+            if let Some(command) = calls.run_call(&id, call.meta.as_ref(), Some(&call.title), call.raw_input.as_ref()) { return _run_call_event(id, Some(call.status), command); }
             let kind = calls.kind_for(&call.tool_call_id.to_string(), Some(call.kind), _is_ended(Some(call.status)));
             let command = execute_command(kind, Some(&call.title), call.raw_input.as_ref());
             Some(AgentEvent::ToolCall { id: call.tool_call_id.to_string(), title: call.title, status: _status_name(call.status), command })
@@ -1064,6 +1134,8 @@ fn _map_update(update: SessionUpdate, calls: &mut ExecuteCalls) -> Option<AgentE
         SessionUpdate::ConfigOptionUpdate(update) => Some(AgentEvent::ConfigOptions(map_config_options(&update.config_options))),
         SessionUpdate::ToolCallUpdate(update) => {
             let fields = update.fields;
+            let id = update.tool_call_id.to_string();
+            if let Some(command) = calls.run_call(&id, update.meta.as_ref(), fields.title.as_deref(), fields.raw_input.as_ref()) { return _run_call_event(id, fields.status, command); }
             let kind = calls.kind_for(&update.tool_call_id.to_string(), fields.kind, _is_ended(fields.status));
             let command = execute_command(kind, fields.title.as_deref(), fields.raw_input.as_ref());
             Some(AgentEvent::ToolCall {
@@ -1128,7 +1200,7 @@ async fn _connect(
                 let env = env.clone();
                 async move |req: RequestPermissionRequest, responder, cx| {
                     // Never await the user inside a handler: it would stop the connection.
-                    let title = req.tool_call.fields.title.clone().unwrap_or_else(|| DEFAULT_PERMISSION_TITLE.to_string());
+                    let title = _permission_title(&req.tool_call, &mut _lock(&env.execute_calls));
                     let options = req.options.iter().map(_permission_choice).collect();
                     let decision = env.open_permission(title, options);
                     cx.spawn(async move {
@@ -1733,5 +1805,95 @@ mod execute_command_tests {
     #[test]
     fn control_characters_are_returned_as_they_are() {
         assert_eq!(cmd(EXEC, None, Some(&json!({"command": "echo \u{7}x"}))), Some("echo \u{7}x".into()));
+    }
+
+    /// The `_meta` an adapter puts on the calls of `name`.
+    fn meta_of(name: &str) -> agent_client_protocol::schema::v1::Meta {
+        json!({"claudeCode": {"toolName": name}}).as_object().unwrap().clone()
+    }
+
+    /// A tool call update report of the adapter for `name`.
+    fn report(id: &str, name: &str, status: ToolCallStatus, raw: serde_json::Value) -> SessionUpdate {
+        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(status).raw_input(raw);
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.to_string(), fields).meta(meta_of(name)))
+    }
+
+    #[test]
+    fn run_in_terminal_tool_calls_are_folded_into_our_row() {
+        let mut calls = ExecuteCalls::default();
+        let raw = json!({"command": "ls"});
+        for status in [ToolCallStatus::Pending, ToolCallStatus::InProgress, ToolCallStatus::Completed] {
+            assert!(_map_update(report("t1", MCP_TOOL_FULL_NAME, status, raw.clone()), &mut calls).is_none(), "{status:?}");
+        }
+        // The first report, a ToolCall, with the title only.
+        let call = agent_client_protocol::schema::v1::ToolCall::new("t2".to_string(), MCP_TOOL_FULL_NAME).kind(ToolKind::Execute);
+        assert!(_map_update(SessionUpdate::ToolCall(call), &mut calls).is_none());
+        // An update that lost its meta still belongs to a remembered id.
+        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+        assert!(_map_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("t1".to_string(), fields)), &mut calls).is_none());
+    }
+
+    #[test]
+    fn a_failed_run_in_terminal_call_is_shown() {
+        let mut calls = ExecuteCalls::default();
+        assert!(_map_update(report("t1", MCP_TOOL_FULL_NAME, ToolCallStatus::InProgress, json!({"command": "make test"})), &mut calls).is_none());
+        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+        match _map_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("t1".to_string(), fields)), &mut calls) {
+            Some(AgentEvent::ToolCall { id, title, status, command }) => {
+                assert_eq!((id.as_str(), title.as_str(), status.as_str()), ("t1", "Run in terminal: make test", "failed"));
+                assert!(command.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        match _map_update(report("t9", MCP_TOOL_FULL_NAME, ToolCallStatus::Failed, json!({})), &mut calls) {
+            Some(AgentEvent::ToolCall { title, .. }) => assert_eq!(title, "Run in terminal"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_permission_title_shows_the_command() {
+        let mut calls = ExecuteCalls::default();
+        let fields = |raw: serde_json::Value| agent_client_protocol::schema::v1::ToolCallUpdateFields::new().title("adapter title").raw_input(raw);
+        let with_meta = ToolCallUpdate::new("p1".to_string(), fields(json!({"command": "ls -la"}))).meta(meta_of(MCP_TOOL_FULL_NAME));
+        assert_eq!(_permission_title(&with_meta, &mut calls), "Run in terminal: ls -la");
+        // Without meta: the id seen as ours before, and the full name as title.
+        let no_meta = ToolCallUpdate::new("p1".to_string(), fields(json!({"command": "pwd"})));
+        assert_eq!(_permission_title(&no_meta, &mut calls), "Run in terminal: pwd");
+        let by_title = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().title(MCP_TOOL_FULL_NAME).raw_input(json!({"command": "id"}));
+        assert_eq!(_permission_title(&ToolCallUpdate::new("p2".to_string(), by_title), &mut calls), "Run in terminal: id");
+        // No string command: the adapter's title.
+        let odd = ToolCallUpdate::new("p3".to_string(), fields(json!({"command": 5}))).meta(meta_of(MCP_TOOL_FULL_NAME));
+        assert_eq!(_permission_title(&odd, &mut calls), "adapter title");
+    }
+
+    #[test]
+    fn other_mcp_tools_are_shown_as_today() {
+        let mut calls = ExecuteCalls::default();
+        let other = "mcp__other__tool";
+        match _map_update(report("o1", other, ToolCallStatus::Pending, json!({"command": "ls"})), &mut calls) {
+            Some(AgentEvent::ToolCall { id, status, .. }) => assert_eq!((id.as_str(), status.as_str()), ("o1", "pending")),
+            other => panic!("{other:?}"),
+        }
+        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().title("Other").raw_input(json!({"command": "ls"}));
+        let plain = ToolCallUpdate::new("o2".to_string(), fields).meta(meta_of(other));
+        assert_eq!(_permission_title(&plain, &mut calls), "Other");
+        let none = ToolCallUpdate::new("o3".to_string(), agent_client_protocol::schema::v1::ToolCallUpdateFields::new());
+        assert_eq!(_permission_title(&none, &mut calls), DEFAULT_PERMISSION_TITLE);
+        // An execute row keeps its command and buttons.
+        let call = agent_client_protocol::schema::v1::ToolCall::new("e1".to_string(), "ls").kind(ToolKind::Execute).raw_input(json!({"command": "ls"}));
+        match _map_update(SessionUpdate::ToolCall(call), &mut calls) {
+            Some(AgentEvent::ToolCall { command: Some(c), .. }) => assert_eq!(c.text, "ls"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_remembered_run_calls_are_bounded() {
+        let mut calls = ExecuteCalls::default();
+        for n in 0..(MAX_EXECUTE_CALLS * 3) {
+            calls.run_call(&n.to_string(), Some(&meta_of(MCP_TOOL_FULL_NAME)), None, None);
+            assert!(calls.run_ids.len() <= MAX_EXECUTE_CALLS);
+        }
     }
 }
