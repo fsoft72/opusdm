@@ -1061,6 +1061,21 @@ split panes in the style of Terminator.
     (reading, editing, searching) are unchanged. This was NOT run with the real servers: it was
     written from the wire format of claude-agent-acp 0.113.0 and 0.73.0 and pi-acp 0.0.34 (read
     from their installed sources) and tested only with a mock server that sends those shapes.
+  - **Claude Code runs its commands in your terminal:** with the Claude Code server the agent
+    gets a tool, `run_in_terminal`, served by a small helper (`opusdm-terminal --agent-mcp`) that
+    talks to this window over a private socket in `$XDG_RUNTIME_DIR` (removed when the window
+    closes). The agent's own `Bash` tool is disabled, so its shell commands are typed at the
+    prompt of the target terminal, like the commands of any other agent that uses `terminal/create`,
+    with one row (with **copy** and **show**) per command. The permission question shows the
+    command (`Run in terminal: <command>`). pi and **Custom** servers are unchanged (no helper, no
+    socket). If the tool does not start, the sidebar restarts the session once without it and shows
+    an error row; the agent then falls back to its own `Bash` (in its hidden process). A prompt typed
+    before that restart is not sent again. Things to know: the permission option **don't ask
+    again** makes Claude Code write a project-wide allow rule to `.claude/settings.local.json`,
+    and that rule also bypasses your own `Bash(...)` rules; commands are not run in the background;
+    and a command that does not end (a server, `tail -f`) keeps the prompt of the pane busy until you
+    press **Stop** in the sidebar. This was NOT run with the real Claude Code in a live session: it
+    was tested with a mock and the real adapter's MCP startup was only probed.
   - **Permission questions:** the title of a permission question is shown as the server
     sent it (not monospace).
   - **Working directory:** the agent is told to work only in the directory of the active
