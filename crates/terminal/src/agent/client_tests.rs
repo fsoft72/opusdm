@@ -1220,7 +1220,9 @@ fn nothing_of_the_mcp_side_follows_disconnected() {
         let (socket, token, stop) = (socket.clone(), token.clone(), stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
-                let _ = crate::agent::mcp_socket::run_call(&socket, &token, "true", &CancelToken::new());
+                if crate::agent::mcp_socket::run_call(&socket, &token, "true", &CancelToken::new()).is_err() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         })
     }).collect();
@@ -1241,5 +1243,14 @@ fn nothing_of_the_mcp_side_follows_disconnected() {
     assert!(!socket.exists(), "the socket outlived Disconnected");
     if let Some(event) = try_next(&mcp.rig.handle, QUIET_WINDOW) { panic!("an event after Disconnected: {event:?}"); }
     stop.store(true, Ordering::SeqCst);
-    for caller in callers { caller.join().unwrap(); }
+    // Join through a channel so a stuck caller fails the test instead of hanging it.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    for caller in callers {
+        let done_tx = done_tx.clone();
+        std::thread::spawn(move || { done_tx.send(caller.join().is_ok()).ok(); });
+    }
+    for _ in 0..4 {
+        let joined = done_rx.recv_timeout(Duration::from_secs(10)).expect("a caller thread did not end within 10 s");
+        assert!(joined, "a caller thread panicked");
+    }
 }

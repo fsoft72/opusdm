@@ -1912,7 +1912,6 @@ mod execute_command_tests {
     #[test]
     fn an_ended_run_call_is_forgotten_and_a_running_one_survives() {
         let mut calls = ExecuteCalls::default();
-        let meta = meta_of(MCP_TOOL_FULL_NAME);
         assert!(_map_update(report("long", MCP_TOOL_FULL_NAME, ToolCallStatus::InProgress, json!({"command": "sleep 9"})), &mut calls).is_none());
         for n in 0..(MAX_EXECUTE_CALLS * 3) {
             let id = format!("c{n}");
@@ -1926,7 +1925,6 @@ mod execute_command_tests {
             other => panic!("{other:?}"),
         }
         assert!(calls.run_ids.is_empty());
-        let _ = meta;
     }
 
     #[test]

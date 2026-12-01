@@ -97,7 +97,8 @@ The owner picked A (2026-12-01).
    session ends (restart, server change, window close). Path under
    `$XDG_RUNTIME_DIR`, `opusdm-terminal-mcp-<pid>-<n>.sock` (`n` grows per
    session of the process), mode 0600, same checks as the done socket
-   (`done.rs`: path length, stale file replace, peer uid). A random token per
+   (`done.rs`: path length, stale file replace; neither socket checks the peer
+   uid: protection is mode 0600, the 0700 runtime directory and the token). A random token per
    session is required in every request, so a helper of an old session cannot
    run commands in a new one.
 2. **Helper mode** `opusdm-terminal --agent-mcp <socket>` (token in the
@@ -154,8 +155,12 @@ so the owner always sees what is approved.
 
 The adapter does not tell the client when Claude Code fails to start an MCP
 server (v1 path; `mcpStartupFailures` exists only in `dist/v2/reports.js`).
-So the helper sends a `hello` (with the token) on the socket as soon as it
-starts, before any call. If no valid `hello` arrives within a few seconds
+So the helper sends a `hello` (with the token) on the socket after it has
+answered the engine's first `tools/list` (only then is the tool known to be
+accepted; a hello at start-up would only prove the helper started, and a
+rejected server would never fall back). It sends it once; a failed hello is
+logged and every later call answers `isError`. The real engine asks for the
+list within milliseconds of `session/new`. If no valid `hello` arrives within a few seconds
 (constant, about 10 s) of the moment Claude Code is expected to start its MCP
 servers, the terminal:
 

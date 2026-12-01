@@ -79,8 +79,8 @@
 //! - `mcp-run2 <a> ;; <b>`: two calls at once; streams `mcp <command>:
 //!   <result text>` for each, in the order they end.
 //! - `mcp-cancel <command>`: sends a call, waits `MCP_CANCEL_AFTER_MS`, sends
-//!   `notifications/cancelled` for it, then streams `mcp cancelled: <the
-//!   answer text>`.
+//!   `notifications/cancelled` for it, then streams `mcp cancelled: no
+//!   answer, as MCP says` (a cancelled request is not answered).
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! The behaviour is chosen from the prompt text after the context blocks
@@ -283,6 +283,8 @@ async fn mcp_prompt(connection: &ConnectionTo<Client>, session_id: &SessionId, v
         if let Err(err) = client.send(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id, "reason": "mock cancel" } })) {
             return say(connection, session_id, &format!("mcp cancel failed: {err}"));
         }
+        // MCP: a cancelled request is not answered, so do not wait for it.
+        return say(connection, session_id, "mcp cancelled: no answer, as MCP says");
     }
     let mut waits: futures::stream::FuturesUnordered<_> = calls.into_iter().map(|(command, (_, answer))| async move { (command, answer.recv().await) }).collect();
     while let Some((command, answer)) = futures::StreamExt::next(&mut waits).await {
@@ -292,8 +294,7 @@ async fn mcp_prompt(connection: &ConnectionTo<Client>, session_id: &SessionId, v
         };
         let shown = match verb {
             "mcp-run2" => format!("mcp {command}: {text}"),
-            "mcp-cancel" => format!("mcp cancelled: {text}"),
-            _ => format!("mcp: {text}"),
+                        _ => format!("mcp: {text}"),
         };
         say(connection, session_id, &shown)?;
     }

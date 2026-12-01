@@ -20,8 +20,6 @@ pub const MCP_SERVER_NAME: &str = "opusdm-terminal";
 /// Name of the one tool.
 pub const MCP_TOOL_NAME: &str = "run_in_terminal";
 /// Name of the tool as the agent's engine shows it.
-// Used by the sidebar for the permission title and the tool row (Task 6).
-#[allow(dead_code)]
 pub const MCP_TOOL_FULL_NAME: &str = "mcp__opusdm-terminal__run_in_terminal";
 /// Environment variable holding the session token (kept out of argv).
 pub const TOKEN_ENV: &str = "OPUSDM_AGENT_MCP_TOKEN";
@@ -178,16 +176,18 @@ impl CallTable {
 /// One MCP session: the relay, the hello outcome and the calls in flight.
 pub struct Server {
     relay: Arc<dyn Relay>,
-    hello_error: Option<String>,
+    hello_sent: AtomicBool,
+    hello_error: Mutex<Option<String>>,
     calls: Arc<CallTable>,
     out: Output,
 }
 
 impl Server {
-    /// A server answering on `out`; `hello_error` is what the hello said
-    /// when it failed, answered by every later call.
-    pub fn new(relay: Arc<dyn Relay>, hello_error: Option<String>, out: Output) -> Self {
-        Self { relay, hello_error, calls: Arc::new(CallTable::default()), out }
+    /// A server answering on `out`. The hello is sent after the first
+    /// `tools/list` answer; when it fails, every later call answers with its
+    /// error.
+    pub fn new(relay: Arc<dyn Relay>, out: Output) -> Self {
+        Self { relay, hello_sent: AtomicBool::new(false), hello_error: Mutex::new(None), calls: Arc::new(CallTable::default()), out }
     }
 
     /// The calls in flight.
@@ -237,10 +237,22 @@ impl Server {
                 })));
             }
             "ping" => self.out.send(&_result(id, json!({}))),
-            "tools/list" => self.out.send(&_result(id, json!({ "tools": [_tool()] }))),
+            "tools/list" => {
+                self.out.send(&_result(id, json!({ "tools": [_tool()] })));
+                self._hello_once();
+            }
             "tools/call" => self._call(id, params),
             _ => self.out.send(&_error(id, METHOD_NOT_FOUND, &format!("method not found: {method}"))),
         }
+    }
+
+    /// Send the hello the first time only: the engine has accepted the tool
+    /// once it asked for the list. A failure is logged and kept for the calls.
+    fn _hello_once(&self) {
+        if self.hello_sent.swap(true, Ordering::SeqCst) { return; }
+        let Err(error) = self.relay.hello() else { return };
+        opusdm_ipc::err_log!(TAG, "mcp: hello failed: {error}");
+        *_lock(&self.hello_error) = Some(error);
     }
 
     /// Start a `tools/call` on its own thread.
@@ -254,13 +266,15 @@ impl Server {
         let command = command.to_string();
         let token = CancelToken::new();
         _lock(&self.calls.tokens).insert(id.to_string(), token.clone());
-        let (relay, hello_error, calls, out) = (self.relay.clone(), self.hello_error.clone(), self.calls.clone(), self.out.clone());
+        let (relay, hello_error, calls, out) = (self.relay.clone(), _lock(&self.hello_error).clone(), self.calls.clone(), self.out.clone());
+        let token_for_answer = token.clone();
         let handle = std::thread::spawn(move || {
             let outcome = match hello_error {
                 Some(error) => Err(error),
                 None => _run_guarded(relay.as_ref(), &command, token),
             };
             _lock(&calls.tokens).remove(&id.to_string());
+            if token_for_answer.is_cancelled() { return _debug(&format!("call {id} was cancelled: no answer")); }
             out.send(&_result(id, _tool_result(outcome)));
         });
         let mut threads = _lock(&self.calls.threads);
@@ -314,8 +328,8 @@ fn _error(id: Value, code: i64, message: &str) -> Value {
 
 /// Serve `input` line by line, writing answers to `writer`, until `input`
 /// ends; then cancel the calls still running and wait for their threads.
-fn _serve<R: BufRead, W: Write + Send + 'static>(input: R, writer: W, relay: Arc<dyn Relay>, hello_error: Option<String>) -> Result<(), String> {
-    let server = Server::new(relay, hello_error, Output::new(Box::new(writer)));
+fn _serve<R: BufRead, W: Write + Send + 'static>(input: R, writer: W, relay: Arc<dyn Relay>) -> Result<(), String> {
+    let server = Server::new(relay, Output::new(Box::new(writer)));
     let mut result = Ok(());
     for line in input.lines() {
         match line {
@@ -332,15 +346,11 @@ fn _serve<R: BufRead, W: Write + Send + 'static>(input: R, writer: W, relay: Arc
     result
 }
 
-/// Run the helper on stdin and stdout: send the hello first (a failure is
-/// written to stderr and answered by every call), then serve until stdin
-/// closes.
+/// Run the helper on stdin and stdout until stdin closes. The hello goes
+/// out after the first `tools/list` answer (a failure is written to stderr
+/// and answered by every call).
 pub fn run_helper(relay: Arc<dyn Relay>) -> Result<(), String> {
-    let hello_error = relay.hello().err();
-    if let Some(error) = &hello_error {
-        opusdm_ipc::err_log!(TAG, "mcp: hello failed: {error}");
-    }
-    _serve(std::io::stdin().lock(), std::io::stdout(), relay, hello_error)
+    _serve(std::io::stdin().lock(), std::io::stdout(), relay)
 }
 
 #[cfg(test)]
@@ -375,16 +385,21 @@ mod tests {
         tokens: Mutex<Vec<CancelToken>>,
         block: Option<Mutex<mpsc::Receiver<()>>>,
         started: Mutex<Option<mpsc::Sender<()>>>,
+        hellos: std::sync::atomic::AtomicUsize,
+        hello_result: Result<(), String>,
     }
 
     impl FakeRelay {
         fn new(reply: Result<CallReply, String>) -> Self {
-            Self { reply, commands: Mutex::default(), tokens: Mutex::default(), block: None, started: Mutex::new(None) }
+            Self { reply, commands: Mutex::default(), tokens: Mutex::default(), block: None, started: Mutex::new(None), hellos: Default::default(), hello_result: Ok(()) }
         }
     }
 
     impl Relay for FakeRelay {
-        fn hello(&self) -> Result<(), String> { Ok(()) }
+        fn hello(&self) -> Result<(), String> {
+            self.hellos.fetch_add(1, Ordering::SeqCst);
+            self.hello_result.clone()
+        }
         fn run(&self, command: &str, cancel: CancelToken) -> Result<CallReply, String> {
             _lock(&self.commands).push(command.to_string());
             _lock(&self.tokens).push(cancel);
@@ -398,14 +413,14 @@ mod tests {
         Ok(CallReply { output: output.into(), truncated, exit_code })
     }
 
-    fn server_with(relay: Arc<FakeRelay>, hello_error: Option<String>) -> (Server, Sink) {
+    fn server_with(relay: Arc<FakeRelay>) -> (Server, Sink) {
         let sink = Sink::default();
-        (Server::new(relay, hello_error, Output::new(Box::new(sink.clone()))), sink)
+        (Server::new(relay, Output::new(Box::new(sink.clone()))), sink)
     }
 
     /// Send the lines, wait for the calls and return the answers.
     fn talk(relay: Arc<FakeRelay>, lines: &[&str]) -> Vec<Value> {
-        let (server, sink) = server_with(relay, None);
+        let (server, sink) = server_with(relay);
         for line in lines { server.handle_line(line); }
         server.calls().wait_all();
         sink.lines()
@@ -487,19 +502,41 @@ mod tests {
         assert_eq!(answers[0]["result"]["content"][0]["text"], "no terminal");
     }
 
+    const LIST_LINE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+
     #[test]
-    fn a_failed_hello_answers_every_call_with_its_error_and_never_runs() {
+    fn no_hello_is_sent_before_tools_list() {
         let relay = Arc::new(FakeRelay::new(reply("", false, 0)));
-        let (server, sink) = server_with(relay.clone(), Some("bad token".into()));
+        let (server, _sink) = server_with(relay.clone());
+        server.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+        server.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert_eq!(relay.hellos.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn exactly_one_hello_follows_the_first_tools_list_and_it_is_answered_first() {
+        let relay = Arc::new(FakeRelay::new(reply("", false, 0)));
+        let (server, sink) = server_with(relay.clone());
+        server.handle_line(LIST_LINE);
+        assert_eq!(relay.hellos.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.lines().len(), 1);
+        server.handle_line(LIST_LINE);
+        assert_eq!(relay.hellos.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.lines().len(), 2);
+    }
+
+    #[test]
+    fn a_hello_that_fails_after_tools_list_answers_every_call_with_an_error() {
+        let mut relay = FakeRelay::new(reply("", false, 0));
+        relay.hello_result = Err("bad token".into());
+        let relay = Arc::new(relay);
+        let (server, sink) = server_with(relay.clone());
+        server.handle_line(LIST_LINE);
         server.handle_line(&call_line(1, "x"));
-        server.handle_line(&call_line(2, "y"));
         server.calls().wait_all();
         let answers = sink.lines();
-        assert_eq!(answers.len(), 2);
-        for answer in &answers {
-            assert_eq!(answer["result"]["isError"], json!(true));
-            assert_eq!(answer["result"]["content"][0]["text"], "bad token");
-        }
+        assert_eq!(answers[1]["result"]["isError"], json!(true));
+        assert_eq!(answers[1]["result"]["content"][0]["text"], "bad token");
         assert!(_lock(&relay.commands).is_empty());
     }
 
@@ -555,7 +592,7 @@ mod tests {
         relay.block = Some(Mutex::new(block));
         *_lock(&relay.started) = Some(started_tx);
         let relay = Arc::new(relay);
-        let (server, sink) = server_with(relay.clone(), None);
+        let (server, sink) = server_with(relay.clone());
         server.handle_line(&call_line(7, "sleep 100"));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let token = _lock(&relay.tokens)[0].clone();
@@ -564,9 +601,7 @@ mod tests {
         assert!(token.is_cancelled());
         release.send(()).unwrap();
         server.calls().wait_all();
-        let answers = sink.lines();
-        assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0]["id"], json!(7));
+        assert!(sink.lines().is_empty(), "a cancelled request must not be answered");
     }
 
     #[test]
@@ -604,14 +639,12 @@ mod tests {
         let sink = Sink::default();
         let thread = std::thread::spawn({
             let sink = sink.clone();
-            move || _serve(input, sink, relay, None)
+            move || _serve(input, sink, relay)
         });
         let token = started.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(thread.join().unwrap(), Ok(()));
         assert!(token.is_cancelled());
-        let answers = sink.lines();
-        assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0]["result"]["content"][0]["text"], "cancelled");
+        assert!(sink.lines().is_empty(), "a cancelled call must not be answered");
     }
 
     /// Relay whose call panics.
@@ -627,7 +660,7 @@ mod tests {
     #[test]
     fn a_panic_in_the_relay_still_answers_with_an_error_and_forgets_the_call() {
         let sink = Sink::default();
-        let server = Server::new(Arc::new(PanickingRelay), None, Output::new(Box::new(sink.clone())));
+        let server = Server::new(Arc::new(PanickingRelay), Output::new(Box::new(sink.clone())));
         server.handle_line(&call_line(3, "boom"));
         server.calls().wait_all();
         let answers = sink.lines();
@@ -640,7 +673,7 @@ mod tests {
     #[test]
     fn finished_call_threads_are_reaped_while_the_session_goes_on() {
         let relay = Arc::new(FakeRelay::new(reply("ok", false, 0)));
-        let (server, sink) = server_with(relay, None);
+        let (server, sink) = server_with(relay);
         for id in 0..20u64 {
             server.handle_line(&call_line(id, "true"));
             while sink.lines().len() <= id as usize { std::thread::sleep(Duration::from_millis(2)); }
