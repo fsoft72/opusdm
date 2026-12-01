@@ -374,6 +374,10 @@ fn _start(launch: ServerLaunch, cwd: PathBuf) -> AgentHandle {
 /// with `mcp`, the stdio MCP server of the helper and
 /// `_meta.claudeCode.options.disallowedTools = ["Bash"]` in the same
 /// `_meta`. No `_meta` at all when both are `None`.
+///
+/// The request carries the session token (in the MCP server's env): it must
+/// never be logged. The ACP crate's own `tracing` output is inert here (no
+/// subscriber is installed in the terminal and its `log` bridge is off).
 fn _new_session_request(cwd: PathBuf, append: Option<&str>, mcp: Option<&McpEntry>) -> NewSessionRequest {
     let mut request = NewSessionRequest::new(cwd);
     let mut meta = serde_json::Map::new();
@@ -452,6 +456,7 @@ fn _spawn_session(
             mcp_hello: AtomicBool::new(false),
             hello_timeout,
             ended: ended_rx,
+            calls_closed: AtomicBool::new(false),
             process: process.clone(),
             stop: stop_tx,
             receiver_gone: AtomicBool::new(false),
@@ -472,11 +477,8 @@ fn _spawn_session(
     let thread_env = env.clone();
     // The thread owns the listener and the `ended` sender for the whole
     // session; a failed spawn drops them with the closure (socket removed).
-    let spawned = std::thread::Builder::new().name(THREAD_NAME.to_string()).spawn(move || {
-        _session_thread(thread_env, program, args, inputs);
-        drop(listener);
-        drop(ended_tx);
-    });
+    let teardown = McpTeardown { listener, ended: ended_tx };
+    let spawned = std::thread::Builder::new().name(THREAD_NAME.to_string()).spawn(move || _session_thread(thread_env, program, args, inputs, teardown));
     if let Err(err) = spawned { env.fail(format!("Cannot start the agent thread: {err}")); }
     (commands_tx, process, root)
 }
@@ -505,12 +507,29 @@ fn _inputs(commands: async_channel::Receiver<AgentCommand>, stop: async_channel:
     futures::stream::select(commands.chain(closed), stop.map(|()| AgentCommand::Shutdown)).boxed().fuse()
 }
 
+/// What the session thread owns for the MCP tool and drops at the end of
+/// the session, before its last event.
+struct McpTeardown {
+    /// The socket of the session (`None` without MCP); dropping it stops the
+    /// accept thread and removes the socket file.
+    listener: Option<McpListener>,
+    /// Never sent to; dropping it closes `SessionEnv::ended`, which wakes
+    /// the `run_in_terminal` calls still waiting.
+    ended: async_channel::Sender<()>,
+}
+
 /// Body of the session thread: runs the session, then kills what is left
-/// of the server and reports the end.
-fn _session_thread(env: Arc<SessionEnv>, program: String, args: Vec<String>, inputs: Inputs) {
+/// of the server, ends the MCP side (no call may reach the sidebar any
+/// more, socket removed, waiting calls woken) and reports the end, so
+/// `Disconnected` stays the last event.
+fn _session_thread(env: Arc<SessionEnv>, program: String, args: Vec<String>, inputs: Inputs, teardown: McpTeardown) {
     let result = futures::executor::block_on(_run_session(&env, &program, args, inputs));
     env.process.release();
     env.broker.cancel_all();
+    env.close_calls();
+    let McpTeardown { listener, ended } = teardown;
+    drop(listener);
+    drop(ended);
     match result {
         Ok(()) => opusdm_ipc::debug_log!(TAG, "agent: session with {program} ended"),
         Err(message) if env.process.was_killed() => opusdm_ipc::err_log!(TAG, "agent: stopped session with {program} ended: {message}"),
@@ -764,8 +783,11 @@ struct SessionEnv {
     mcp_hello: AtomicBool,
     /// How long after `Ready` the hello may take.
     hello_timeout: Duration,
-    /// Closed when the session thread returns (never sent to).
+    /// Closed when the session thread ends (never sent to).
     ended: async_channel::Receiver<()>,
+    /// Set (under the generation lock) when the session ends: from then on
+    /// the `run_in_terminal` calls send nothing to the sidebar.
+    calls_closed: AtomicBool,
     /// The server process.
     process: ServerProcess,
     /// Stops the session when the events receiver is gone.
@@ -786,7 +808,33 @@ impl SessionEnv {
     /// is logged once and stops the session. Returns whether it was sent.
     fn emit(&self, event: AgentEvent) -> bool {
         let current = _lock(&self.generation);
-        if *current != self.session_generation {
+        self._send_locked(*current, event)
+    }
+
+    /// Like [`SessionEnv::emit`], for the events of a `run_in_terminal`
+    /// call: refused (logged) once [`SessionEnv::close_calls`] ran. The check
+    /// and the send happen under the generation lock, so no call event can
+    /// follow the session's last event.
+    fn emit_call(&self, event: AgentEvent) -> bool {
+        let current = _lock(&self.generation);
+        if self.calls_closed.load(Ordering::SeqCst) {
+            opusdm_ipc::err_log!(TAG, "agent: a run_in_terminal call event came after the session ended, dropped");
+            return false;
+        }
+        self._send_locked(*current, event)
+    }
+
+    /// Stops every later `run_in_terminal` call event (see
+    /// [`SessionEnv::emit_call`]).
+    fn close_calls(&self) {
+        let _current = _lock(&self.generation);
+        self.calls_closed.store(true, Ordering::SeqCst);
+    }
+
+    /// The send of `emit`, with `current` the generation read under the
+    /// lock the caller holds.
+    fn _send_locked(&self, current: u64, event: AgentEvent) -> bool {
+        if current != self.session_generation {
             opusdm_ipc::debug_log!(TAG, "agent: event of a replaced session dropped");
             return false;
         }
@@ -1395,7 +1443,7 @@ fn _hello_timed_out(weak: &Weak<SessionEnv>, timeout: Duration) {
     if env.mcp_hello.load(Ordering::SeqCst) { return opusdm_ipc::debug_log!(TAG, "agent: the MCP helper said hello in time"); }
     opusdm_ipc::err_log!(TAG, "agent: the MCP helper did not say hello within {}s of Ready", timeout.as_secs());
     let message = format!("The run in terminal tool did not start: {MCP_FALLBACK_NOTE}");
-    env.emit(AgentEvent::McpUnavailable { message, restart: true });
+    env.emit_call(AgentEvent::McpUnavailable { message, restart: true });
 }
 
 /// How a wait of a `run_in_terminal` call ended.
@@ -1468,7 +1516,7 @@ impl SessionCallHandler {
     fn _request<T>(&self, what: &str, make: impl FnOnce(async_channel::Sender<Result<T, String>>) -> TerminalRequest) -> Result<async_channel::Receiver<Result<T, String>>, String> {
         let env = self._env()?;
         let (reply, answer) = async_channel::bounded(1);
-        if env.emit(AgentEvent::Terminal(make(reply))) { return Ok(answer); }
+        if env.emit_call(AgentEvent::Terminal(make(reply))) { return Ok(answer); }
         opusdm_ipc::err_log!(TAG, "agent: the {what} request of a run_in_terminal call could not reach the sidebar");
         Err(format!("the terminal {what} request could not reach the sidebar"))
     }
@@ -1476,7 +1524,7 @@ impl SessionCallHandler {
     /// Sends a terminal request that has no reply; a failure is logged.
     fn _notify(&self, what: &str, request: TerminalRequest) {
         let Ok(env) = self._env() else { return };
-        if !env.emit(AgentEvent::Terminal(request)) { opusdm_ipc::err_log!(TAG, "agent: the {what} of a run_in_terminal call could not reach the sidebar"); }
+        if !env.emit_call(AgentEvent::Terminal(request)) { opusdm_ipc::err_log!(TAG, "agent: the {what} of a run_in_terminal call could not reach the sidebar"); }
     }
 
     /// Waits for the end of terminal `id`, then reads its output (cut to
@@ -1502,6 +1550,9 @@ impl SessionCallHandler {
     /// answer (or the session end) and interrupts and forgets the terminal.
     fn _cancel_pending_create(&self, created: &async_channel::Receiver<Result<u64, String>>, ended: &async_channel::Receiver<()>) -> String {
         opusdm_ipc::debug_log!(TAG, "agent: a run_in_terminal call was cancelled before its terminal existed");
+        // On purpose: the create answer is awaited (not dropped) so a terminal
+        // created after the cancel is still interrupted and forgotten. The
+        // wait is bounded by the session end (`ended`), never forever.
         match _wait_reply(created, None, ended, "create") {
             Wake::Reply(Ok(id)) => {
                 self._notify("kill", TerminalRequest::Kill { terminal_id: id });

@@ -199,8 +199,7 @@ impl McpClient {
     /// Writes `message` as one line.
     fn send(&self, message: &serde_json::Value) -> std::result::Result<(), String> {
         let mut stdin = self.stdin.lock().map_err(|_| "poisoned MCP stdin")?;
-        stdin.write_all(format!("{message}
-").as_bytes()).and_then(|()| stdin.flush()).map_err(|err| format!("cannot write to the MCP server: {err}"))
+        stdin.write_all(format!("{message}\n").as_bytes()).and_then(|()| stdin.flush()).map_err(|err| format!("cannot write to the MCP server: {err}"))
     }
 
     /// Sends request `method` and returns its id and the receiver of its answer.

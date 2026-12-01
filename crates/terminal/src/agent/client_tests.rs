@@ -814,7 +814,11 @@ fn the_options_of_a_replaced_session_are_never_seen() {
 
 /// Builds the terminal binary once: it is the MCP helper the mock spawns
 /// (`/proc/<pid>/exe` of the test process is the test harness, not the
-/// terminal). Cargo does nothing when it is fresh.
+/// terminal, and cargo sets `CARGO_BIN_EXE_<name>` only for integration
+/// tests). Like [`mock_path`], this runs a nested `cargo build` (of
+/// `--bin opusdm-terminal`, in the profile of the test binary) from inside
+/// the test run: cargo does nothing when it is fresh, and the first build
+/// only compiles the bin itself (the dependencies are shared with the test).
 static BUILD_TERMINAL: Once = Once::new();
 
 /// How long the MCP tests wait for the helper's hello.
@@ -1180,4 +1184,62 @@ fn a_call_blocked_when_the_session_ends_gets_an_error() {
     }
     let error = call.join().unwrap().unwrap_err();
     assert!(error.contains("the agent session ended"), "{error}");
+}
+
+#[test]
+fn a_truncated_flag_from_the_sidebar_reaches_the_tool_text() {
+    let mcp = mcp_ready(&[]);
+    let handle = &mcp.rig.handle;
+    send(handle, AgentCommand::Prompt("mcp-run tail log".into()));
+    match next_terminal(handle) {
+        TerminalRequest::Create { reply, .. } => reply.try_send(Ok(4)).unwrap(),
+        other => panic!("expected Create, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::WaitForExit { reply, .. } => reply.try_send(Ok(0)).unwrap(),
+        other => panic!("expected WaitForExit, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::Output { reply, .. } => reply.try_send(Ok(TerminalOutput { output: "last line".into(), truncated: true, exit_code: Some(0) })).unwrap(),
+        other => panic!("expected Output, got {other:?}"),
+    }
+    assert_eq!(wait_text(handle), "mcp: last line\n[output truncated: the start was lost]\n[exit code: 0]");
+    assert_eq!(wait_turn_end(handle), "EndTurn");
+}
+
+#[test]
+fn nothing_of_the_mcp_side_follows_disconnected() {
+    use crate::agent::mcp_helper::CancelToken;
+    let mcp = mcp_ready(&[]);
+    let request = session_new(&mcp.rig.handle);
+    let socket = PathBuf::from(request["mcpServers"][0]["args"][1].as_str().unwrap());
+    let token = request["mcpServers"][0]["env"][0]["value"].as_str().unwrap().to_string();
+    // Helper calls keep arriving during the whole teardown.
+    let stop = Arc::new(AtomicBool::new(false));
+    let callers: Vec<_> = (0..4).map(|_| {
+        let (socket, token, stop) = (socket.clone(), token.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let _ = crate::agent::mcp_socket::run_call(&socket, &token, "true", &CancelToken::new());
+            }
+        })
+    }).collect();
+    // Hold the replies so the calls block in the handler meanwhile.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        match next_terminal(&mcp.rig.handle) {
+            TerminalRequest::Create { reply, .. } => held.push(reply),
+            other => panic!("expected Create, got {other:?}"),
+        }
+    }
+    send(&mcp.rig.handle, AgentCommand::Shutdown);
+    wait_for(&mcp.rig.handle, "Disconnected", |event| match event {
+        AgentEvent::Status(AgentStatus::Disconnected) => Some(()),
+        _ => None,
+    });
+    // The socket is gone before Disconnected is sent.
+    assert!(!socket.exists(), "the socket outlived Disconnected");
+    if let Some(event) = try_next(&mcp.rig.handle, QUIET_WINDOW) { panic!("an event after Disconnected: {event:?}"); }
+    stop.store(true, Ordering::SeqCst);
+    for caller in callers { caller.join().unwrap(); }
 }
