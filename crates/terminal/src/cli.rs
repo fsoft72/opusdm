@@ -22,6 +22,9 @@ pub struct LaunchOptions {
     /// after its command: tell the terminal listening on SOCKET that command
     /// ID ended with exit code CODE, then exit without opening a window.
     pub agent_done: Option<(u64, PathBuf, i32)>,
+    /// Hidden helper form `--agent-mcp SOCKET`: serve the agent's MCP tool on
+    /// stdio and relay its calls to the terminal listening on SOCKET.
+    pub agent_mcp: Option<PathBuf>,
 }
 
 /// Parse the arguments after the program name.
@@ -49,6 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<LaunchOptions, String> {
                 let code = code.parse::<i32>().map_err(|_| format!("{arg}: bad exit code {code:?}"))?;
                 options.agent_done = Some((id, PathBuf::from(socket), code));
             }
+            "--agent-mcp" => options.agent_mcp = Some(PathBuf::from(value(arg)?)),
             "-x" | "--execute" => {
                 let rest = args[i + 1..].to_vec();
                 if rest.is_empty() { return Err(format!("{arg} needs a program")); }
@@ -113,6 +117,18 @@ mod tests {
         assert!(parse_args(&args(&["--agent-done", "1", "/s", "zz"])).is_err());
         assert!(parse_args(&args(&["--agent-done", "-1", "/s", "0"])).is_err());
         assert!(parse_args(&args(&["--agent-done", "1", "/s"])).is_err());
+    }
+
+    #[test]
+    fn agent_mcp_takes_a_socket_path() {
+        let options = parse_args(&args(&["--agent-mcp", "/run/x.sock"])).unwrap();
+        assert_eq!(options.agent_mcp, Some(PathBuf::from("/run/x.sock")));
+        assert!(parse_args(&[]).unwrap().agent_mcp.is_none());
+    }
+
+    #[test]
+    fn agent_mcp_without_a_value_is_an_error() {
+        assert!(parse_args(&args(&["--agent-mcp"])).is_err());
     }
 
     #[test]
