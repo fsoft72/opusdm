@@ -70,6 +70,17 @@
 //!   `config_option_update` with every option, as claude-agent-acp does in
 //!   `updateConfigOption` (pi-acp sends a `current_mode_update` first), then
 //!   streams `config updated` (needs `--config`).
+//! - `show-session-new`: streams `session-new: <json>`, the whole params of
+//!   the `session/new` received (`mcpServers`, `_meta`, ...).
+//! - `mcp-run <command>`: calls the `run_in_terminal` tool of the MCP server
+//!   started at `session/new` and streams `mcp: <result text>` (`mcp error:
+//!   <text>` for an `isError` result, `mcp rpc error: <error>` for a JSON-RPC
+//!   error, `no mcp client` without a server).
+//! - `mcp-run2 <a> ;; <b>`: two calls at once; streams `mcp <command>:
+//!   <result text>` for each, in the order they end.
+//! - `mcp-cancel <command>`: sends a call, waits `MCP_CANCEL_AFTER_MS`, sends
+//!   `notifications/cancelled` for it, then streams `mcp cancelled: <the
+//!   answer text>`.
 //! - anything else: streams `echo: <text>` and ends the turn.
 //!
 //! The behaviour is chosen from the prompt text after the context blocks
@@ -84,6 +95,12 @@
 //! before reading anything; `--linger` starts a `sleep` child (same process
 //! group) and keeps running after the client closed stdin, so only a kill
 //! ends it; other arguments are ignored (tests use them to tag the process).
+//!
+//! MCP client: when `session/new` carries a stdio entry in `mcpServers`, the
+//! mock starts it (command, args, env) before answering, as Claude Code
+//! does, and runs the MCP handshake as a client (`initialize`,
+//! `notifications/initialized`, `tools/list`). `--mcp-ignore` leaves the
+//! entry unused (no process, so no hello reaches the terminal).
 //!
 //! Config options (model and effort), off unless asked:
 //!
@@ -117,7 +134,172 @@ use agent_client_protocol::schema::v1::{
     TerminalOutputRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, ToolCallUpdateFields, WaitForTerminalExitRequest,
     WriteTextFileRequest,
 };
+use agent_client_protocol::schema::v1::McpServer;
 use agent_client_protocol::{Agent, ConnectionTo, Client, Result, Stdio};
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+
+/// Name of the tool the MCP helper of the terminal offers.
+const MCP_TOOL: &str = "run_in_terminal";
+/// MCP protocol version the mock client asks for.
+const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+/// How long `mcp-cancel` lets the call run before cancelling it.
+const MCP_CANCEL_AFTER_MS: u64 = 300;
+/// Separator of the two commands of `mcp-run2`.
+const MCP_RUN2_SEPARATOR: &str = " ;; ";
+
+/// The params of the last `session/new`, as JSON text, for `show-session-new`.
+static SESSION_NEW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The MCP client of the session, once its server answered the handshake.
+static MCP: std::sync::Mutex<Option<Arc<McpClient>>> = std::sync::Mutex::new(None);
+
+/// A minimal MCP client over the stdio of a server process.
+struct McpClient {
+    /// The server's stdin (one JSON line per message).
+    stdin: std::sync::Mutex<std::process::ChildStdin>,
+    /// Requests waiting for their answer, by id.
+    pending: std::sync::Mutex<std::collections::HashMap<u64, async_channel::Sender<serde_json::Value>>>,
+    /// Id of the next request.
+    next_id: std::sync::atomic::AtomicU64,
+    /// The server process (kept, never waited for: the group kill ends it).
+    _child: std::process::Child,
+}
+
+impl McpClient {
+    /// Starts the server of `entry` and a reader thread for its answers.
+    fn start(command: &std::path::Path, args: &[String], env: &[(String, String)]) -> std::result::Result<Arc<McpClient>, String> {
+        let mut child = std::process::Command::new(command)
+            .args(args)
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("cannot start the MCP server {}: {err}", command.display()))?;
+        let stdin = child.stdin.take().ok_or("no stdin for the MCP server")?;
+        let stdout = child.stdout.take().ok_or("no stdout for the MCP server")?;
+        let client = Arc::new(McpClient { stdin: std::sync::Mutex::new(stdin), pending: Default::default(), next_id: std::sync::atomic::AtomicU64::new(1), _child: child });
+        let reader = client.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    eprintln!("mock agent: bad MCP line: {line}");
+                    continue;
+                };
+                let Some(id) = message.get("id").and_then(serde_json::Value::as_u64) else { continue };
+                let waiter = reader.pending.lock().ok().and_then(|mut pending| pending.remove(&id));
+                if let Some(waiter) = waiter { let _ = waiter.try_send(message); }
+            }
+            eprintln!("mock agent: the MCP server closed its output");
+        });
+        Ok(client)
+    }
+
+    /// Writes `message` as one line.
+    fn send(&self, message: &serde_json::Value) -> std::result::Result<(), String> {
+        let mut stdin = self.stdin.lock().map_err(|_| "poisoned MCP stdin")?;
+        stdin.write_all(format!("{message}
+").as_bytes()).and_then(|()| stdin.flush()).map_err(|err| format!("cannot write to the MCP server: {err}"))
+    }
+
+    /// Sends request `method` and returns its id and the receiver of its answer.
+    fn request(&self, method: &str, params: serde_json::Value) -> std::result::Result<(u64, async_channel::Receiver<serde_json::Value>), String> {
+        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = async_channel::bounded(1);
+        self.pending.lock().map_err(|_| "poisoned MCP table")?.insert(id, tx);
+        self.send(&serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        Ok((id, rx))
+    }
+
+    /// The MCP handshake: `initialize`, `notifications/initialized`, `tools/list`.
+    fn handshake(&self) -> std::result::Result<(), String> {
+        let params = serde_json::json!({ "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": { "name": "mock-acp-agent", "version": "1" } });
+        let (_, answer) = self.request("initialize", params)?;
+        answer.recv_blocking().map_err(|_| "no answer to initialize")?;
+        self.send(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+        let (_, answer) = self.request("tools/list", serde_json::json!({}))?;
+        let tools = answer.recv_blocking().map_err(|_| "no answer to tools/list")?;
+        let listed = tools.pointer("/result/tools").and_then(serde_json::Value::as_array).is_some_and(|tools| tools.iter().any(|t| t["name"] == MCP_TOOL));
+        if !listed { return Err(format!("the MCP server does not list {MCP_TOOL}: {tools}")); }
+        Ok(())
+    }
+
+    /// Calls the tool with `command`; returns the request id and the answer receiver.
+    fn call(&self, command: &str) -> std::result::Result<(u64, async_channel::Receiver<serde_json::Value>), String> {
+        self.request("tools/call", serde_json::json!({ "name": MCP_TOOL, "arguments": { "command": command } }))
+    }
+}
+
+/// The text the mock streams for the answer of a `tools/call`.
+fn mcp_answer_text(answer: &serde_json::Value) -> String {
+    if let Some(error) = answer.get("error") { return format!("rpc error: {error}"); }
+    let text = answer.pointer("/result/content/0/text").and_then(serde_json::Value::as_str).unwrap_or("<no text>");
+    if answer.pointer("/result/isError") == Some(&serde_json::Value::Bool(true)) { return format!("error: {text}"); }
+    text.to_string()
+}
+
+/// The MCP client of the session, if any.
+fn mcp_client() -> Option<Arc<McpClient>> {
+    MCP.lock().ok().and_then(|client| client.clone())
+}
+
+/// Starts the first stdio MCP server of `servers` (unless `--mcp-ignore`)
+/// and runs the handshake; returns a receiver that closes when it is done,
+/// `None` when nothing was started. Runs on a thread of its own, so the
+/// connection is not blocked.
+fn start_mcp(servers: &[McpServer]) -> Option<async_channel::Receiver<()>> {
+    if std::env::args().any(|arg| arg == "--mcp-ignore") { return None; }
+    let stdio = servers.iter().find_map(|server| match server { McpServer::Stdio(stdio) => Some(stdio.clone()), _ => None })?;
+    let (done_tx, done) = async_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        let env: Vec<(String, String)> = stdio.env.iter().map(|var| (var.name.clone(), var.value.clone())).collect();
+        let started = McpClient::start(&stdio.command, &stdio.args, &env).and_then(|client| client.handshake().map(|()| client));
+        match started {
+            Ok(client) => match MCP.lock() {
+                Ok(mut slot) => *slot = Some(client),
+                Err(_) => eprintln!("mock agent: cannot store the MCP client"),
+            },
+            Err(err) => eprintln!("mock agent: MCP start failed: {err}"),
+        }
+        drop(done_tx);
+    });
+    Some(done)
+}
+
+/// The `mcp-run`, `mcp-run2` and `mcp-cancel` behaviours.
+async fn mcp_prompt(connection: &ConnectionTo<Client>, session_id: &SessionId, verb: &str, line: &str) -> Result<()> {
+    let Some(client) = mcp_client() else { return say(connection, session_id, "no mcp client") };
+    let commands: Vec<&str> = if verb == "mcp-run2" { line.split(MCP_RUN2_SEPARATOR).collect() } else { vec![line] };
+    let mut calls = Vec::new();
+    for command in &commands {
+        match client.call(command) {
+            Ok(call) => calls.push((command.to_string(), call)),
+            Err(err) => return say(connection, session_id, &format!("mcp call failed: {err}")),
+        }
+    }
+    if verb == "mcp-cancel" {
+        pause(MCP_CANCEL_AFTER_MS).await;
+        let id = calls[0].1 .0;
+        if let Err(err) = client.send(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id, "reason": "mock cancel" } })) {
+            return say(connection, session_id, &format!("mcp cancel failed: {err}"));
+        }
+    }
+    let mut waits: futures::stream::FuturesUnordered<_> = calls.into_iter().map(|(command, (_, answer))| async move { (command, answer.recv().await) }).collect();
+    while let Some((command, answer)) = futures::StreamExt::next(&mut waits).await {
+        let text = match answer {
+            Ok(answer) => mcp_answer_text(&answer),
+            Err(_) => "the MCP server never answered".to_string(),
+        };
+        let shown = match verb {
+            "mcp-run2" => format!("mcp {command}: {text}"),
+            "mcp-cancel" => format!("mcp cancelled: {text}"),
+            _ => format!("mcp: {text}"),
+        };
+        say(connection, session_id, &shown)?;
+    }
+    Ok(())
+}
 
 /// Exit code of `--exit-at-start`.
 const START_FAILURE_CODE: i32 = 2;
@@ -824,6 +1006,11 @@ async fn run_prompt(connection: ConnectionTo<Client>, req: PromptRequest, cancel
             say(&connection, &session_id, "config updated")?;
         }
         "echo-prompt" => say(&connection, &session_id, &format!("prompt{{{{{{{full}}}}}}}"))?,
+        "show-session-new" => {
+            let params = SESSION_NEW.lock().map(|params| params.clone()).unwrap_or_else(|_| Some("poisoned".to_string()));
+            say(&connection, &session_id, &format!("session-new: {}", params.unwrap_or_else(|| "null".to_string())))?;
+        }
+        "mcp-run" | "mcp-run2" | "mcp-cancel" => mcp_prompt(&connection, &session_id, verb, &rest.join(" ")).await?,
         "show-meta" => {
             let meta = SESSION_META.lock().map(|meta| meta.clone()).unwrap_or_else(|_| Some("poisoned".to_string()));
             say(&connection, &session_id, &format!("meta: {}", meta.unwrap_or_else(|| "null".to_string())))?;
@@ -893,11 +1080,19 @@ fn main() -> Result<()> {
                         Ok(mut slot) => *slot = meta,
                         Err(_) => eprintln!("mock agent: cannot record the session meta"),
                     }
+                    let params = serde_json::to_string(&req).unwrap_or_else(|err| format!("\"cannot encode: {err}\""));
+                    match SESSION_NEW.lock() {
+                        Ok(mut slot) => *slot = Some(params),
+                        Err(_) => eprintln!("mock agent: cannot record the session/new params"),
+                    }
+                    let mcp_done = start_mcp(&req.mcp_servers);
                     let has_config = CONFIG.lock().map(|config| config.is_some()).unwrap_or(false);
                     let response = if has_config { NewSessionResponse::new("mock-session").config_options(current_options()) } else { NewSessionResponse::new("mock-session") };
-                    if start_delay_ms == 0 { return responder.respond(response); }
+                    if start_delay_ms == 0 && mcp_done.is_none() { return responder.respond(response); }
+                    // As Claude Code, the MCP server is started before the answer.
                     cx.spawn(async move {
-                        pause(start_delay_ms).await;
+                        if let Some(done) = mcp_done { let _ = done.recv().await; }
+                        if start_delay_ms > 0 { pause(start_delay_ms).await; }
                         responder.respond(response)
                     })
                 },

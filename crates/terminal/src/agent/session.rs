@@ -649,7 +649,9 @@ impl Session {
         self.sidebar.append_note("Restarting the agent");
         opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
         *self.prompt_context.borrow_mut() = PromptContext::new(config.server);
-        handle.restart(&config, cwd);
+        // A manual Restart (or a server change) tries the run_in_terminal
+        // MCP tool again.
+        handle.restart(&config, cwd, true);
     }
 
     /// Move the file root of the agent to the active shell directory `dir`
@@ -752,6 +754,9 @@ impl Session {
                 self.sidebar.append_error(&message);
             }
             AgentEvent::Terminal(request) => self._on_terminal(request),
+            // Shown (and the restart without MCP done) by the sidebar wiring
+            // that comes next; for now it is only logged.
+            AgentEvent::McpUnavailable { message, restart } => opusdm_ipc::err_log!(TAG, "agent: run_in_terminal unavailable (restart {restart}), not shown yet: {message}"),
         }
     }
 

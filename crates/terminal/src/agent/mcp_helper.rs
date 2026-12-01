@@ -20,7 +20,7 @@ pub const MCP_SERVER_NAME: &str = "opusdm-terminal";
 /// Name of the one tool.
 pub const MCP_TOOL_NAME: &str = "run_in_terminal";
 /// Name of the tool as the agent's engine shows it.
-// Used by the session wiring of Task 4 (permission and display of the tool).
+// Used by the sidebar for the permission title and the tool row (Task 6).
 #[allow(dead_code)]
 pub const MCP_TOOL_FULL_NAME: &str = "mcp__opusdm-terminal__run_in_terminal";
 /// Environment variable holding the session token (kept out of argv).

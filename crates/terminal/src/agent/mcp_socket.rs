@@ -35,8 +35,6 @@ const TOKEN_BYTES: usize = 16;
 const TAG: &str = "opusdm-terminal";
 
 /// What the terminal does with the calls that come through the socket.
-// Used by the session wiring of Task 4 (the terminal side of the socket).
-#[allow(dead_code)]
 pub trait CallHandler: Send + Sync + 'static {
     /// The helper started and said hello with the right token.
     fn hello(&self);
@@ -47,8 +45,6 @@ pub trait CallHandler: Send + Sync + 'static {
 
 /// Socket path for the terminal `pid` and the session `generation` under
 /// `runtime_dir`. Fails when the path would not fit a Unix socket address.
-// Used by the session wiring of Task 4.
-#[allow(dead_code)]
 pub fn mcp_socket_path(runtime_dir: &Path, pid: u32, generation: u64) -> Result<PathBuf, String> {
     let path = runtime_dir.join(format!("opusdm-terminal-mcp-{pid}-{generation}.sock"));
     let len = path.as_os_str().len();
@@ -60,8 +56,6 @@ pub fn mcp_socket_path(runtime_dir: &Path, pid: u32, generation: u64) -> Result<
 
 /// A new session token: 32 hex characters read from `/dev/urandom`. There is
 /// no fallback: when the random source cannot be read this is an error.
-// Used by the session wiring of Task 4.
-#[allow(dead_code)]
 pub fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; TOKEN_BYTES];
     let mut file = std::fs::File::open("/dev/urandom").map_err(|e| format!("cannot open /dev/urandom: {e}"))?;
@@ -83,8 +77,6 @@ fn _same_token(a: &str, b: &str) -> bool {
 /// thread and removes the socket file if it is still the one created here.
 /// Connection threads already running are detached: each owns only its stream
 /// and an `Arc` of the handler.
-// Used by the session wiring of Task 4.
-#[allow(dead_code)]
 pub struct McpListener {
     /// Socket file, removed on drop if it is still the one created at bind.
     path: PathBuf,
@@ -98,7 +90,6 @@ pub struct McpListener {
     thread: Option<JoinHandle<()>>,
 }
 
-#[allow(dead_code)] // Task 4 builds the listener.
 impl McpListener {
     /// Bind the socket at `path` (mode 0600, a stale file is replaced) and
     /// start the accept thread; calls are checked against `token` and given

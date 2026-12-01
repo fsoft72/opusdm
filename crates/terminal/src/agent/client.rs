@@ -21,18 +21,29 @@
 //! request (the lock is never held across an `await`). Each session has
 //! its own root, created at its start directory; a restart replaces it.
 //!
+//! MCP "run in terminal" (Claude Code only, see `agent::mcp_helper` and
+//! `agent::mcp_socket`): `_spawn_session` binds an [`McpListener`] for the
+//! session and MOVES it into the session thread, which drops it when the
+//! session ends (end, restart, window close): the socket file goes away then.
+//! The listener's handler ([`SessionCallHandler`]) holds only a
+//! `Weak<SessionEnv>` (no cycle). Its calls block a detached connection
+//! thread each; they end with the session too, because the session thread
+//! closes the `ended` channel when it returns. The hello wait is a small
+//! detached thread holding a `Weak<SessionEnv>`; it ends when `_serve`
+//! returns (its guard is dropped) or when it fires.
+//!
 //! Mirrors lapce `goldenide-proxy/src/agent/session.rs` and `process.rs`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities, InitializeRequest,
-    KillTerminalRequest, KillTerminalResponse, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
+    CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse, EnvVariable, FileSystemCapabilities, InitializeRequest,
+    KillTerminalRequest, McpServer, McpServerStdio, KillTerminalResponse, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest, ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest,
     ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TerminalExitStatus, TerminalId, TerminalOutputRequest, TerminalOutputResponse, TextContent,
     ToolCallStatus, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
@@ -45,7 +56,10 @@ use futures::stream::{BoxStream, StreamExt};
 use futures::{select, AsyncRead, AsyncReadExt, FutureExt};
 
 use super::config::AgentConfig;
-use super::guard::system_prompt_append;
+use super::guard::{system_prompt_append, RUN_IN_TERMINAL_RULE};
+use super::mcp_helper::{CallReply, MCP_SERVER_NAME, TOKEN_ENV};
+use super::mcp_socket::{mcp_socket_path, new_token, CallHandler, McpListener};
+use super::slots::limit_output;
 use super::options::{map_config_options, ConfigOption};
 
 /// The commands a session reads: the GTK side's commands and the internal stop.
@@ -75,6 +89,26 @@ const BUSY_MESSAGE: &str = "The agent is still answering: wait for the turn to e
 const CONFIG_BUSY_MESSAGE: &str = "The model and the effort can be changed only while the agent is ready and idle";
 /// Name of the session thread.
 const THREAD_NAME: &str = "opusdm-agent";
+/// How long after `Ready` the MCP helper has to say hello before the
+/// session reports `McpUnavailable { restart: true }`.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+/// The `output_byte_limit` of the terminal a `run_in_terminal` call creates.
+pub const MCP_OUTPUT_LIMIT: u64 = 30_000;
+/// The flag that starts the terminal binary as the MCP helper.
+const AGENT_MCP_FLAG: &str = "--agent-mcp";
+/// The tool of Claude Code that `run_in_terminal` replaces.
+const DISALLOWED_TOOL: &str = "Bash";
+/// Name of the hello wait thread.
+const HELLO_THREAD_NAME: &str = "opusdm-agent-hello";
+/// Error of a `run_in_terminal` call whose session is gone.
+const SESSION_ENDED: &str = "the agent session ended";
+/// Error of a `run_in_terminal` call the helper cancelled.
+const CALL_CANCELLED: &str = "cancelled";
+/// What the sidebar says when the tool cannot be offered.
+const MCP_FALLBACK_NOTE: &str = "commands run in the agent's own process";
+/// Source of the socket generations: one per MCP session of the process
+/// (every window has its own handle, so the handle generation is not unique).
+static MCP_SOCKET_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Connection state of the agent server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +196,13 @@ pub enum AgentEvent {
     ConfigError(String),
     /// A terminal request for the bridge.
     Terminal(TerminalRequest),
+    /// The `run_in_terminal` MCP tool is not available in this session;
+    /// `message` is for the user. `restart: false`: the socket could not be
+    /// set up, the session already runs without MCP (commands run in the
+    /// agent's own process). `restart: true`: the helper did not say hello
+    /// within the hello timeout after `Ready`; the GTK side should restart
+    /// the session without MCP. Sent at most once per session.
+    McpUnavailable { message: String, restart: bool },
 }
 
 /// What the GTK side tells the client thread.
@@ -218,8 +259,10 @@ impl AgentHandle {
 
     /// Replaces the session: the old one is silenced at once and its server
     /// killed, a new one starts with `config` in `cwd` and sends its events
-    /// (beginning with `Starting`) on the same channel.
-    pub fn restart(&mut self, config: &AgentConfig, cwd: PathBuf) {
+    /// (beginning with `Starting`) on the same channel. `mcp_allowed: false`
+    /// starts it without the `run_in_terminal` tool (the fallback after a
+    /// missing hello).
+    pub fn restart(&mut self, config: &AgentConfig, cwd: PathBuf, mcp_allowed: bool) {
         let next = {
             let mut current = _lock(&self.generation);
             *current += 1;
@@ -229,7 +272,7 @@ impl AgentHandle {
             opusdm_ipc::debug_log!(TAG, "agent: the replaced session had already ended");
         }
         self.process.kill();
-        let (commands, process, root) = _spawn_session(_launch(config), cwd, self.events_tx.clone(), self.generation.clone(), next);
+        let (commands, process, root) = _spawn_session(_launch(config, mcp_allowed), cwd, self.events_tx.clone(), self.generation.clone(), next);
         self.commands = commands;
         self.process = process;
         self.root = root;
@@ -248,12 +291,13 @@ impl Drop for AgentHandle {
 /// Starts a session with the server of `config`, in the ACP session
 /// directory `cwd`. For Claude Code, `session/new` carries the working
 /// directory rule in `_meta.systemPrompt.append` (see
-/// [`system_prompt_append`]); the other servers get no `_meta`. Never
+/// [`system_prompt_append`]) and the `run_in_terminal` MCP server; the
+/// other servers get no `_meta` and no MCP server. Never
 /// panics: a server that cannot start (or an empty `Custom` command, which
 /// spawns nothing) is reported as `Error` followed by
 /// `Status(Disconnected)` on the events channel, and logged.
 pub fn start(config: &AgentConfig, cwd: PathBuf) -> AgentHandle {
-    _start(_launch(config), cwd)
+    _start(_launch(config, true), cwd)
 }
 
 /// What a session spawns and tells the server at `session/new`.
@@ -265,13 +309,55 @@ struct ServerLaunch {
     /// Text for `_meta.systemPrompt.append` of `session/new` (see
     /// [`system_prompt_append`]); `None` sends no `_meta`.
     system_prompt_append: Option<&'static str>,
+    /// Offer the `run_in_terminal` MCP tool (Claude Code only).
+    mcp: bool,
+    /// How long after `Ready` the MCP helper has to say hello.
+    hello_timeout: Duration,
+    /// Directory of the MCP socket (`$XDG_RUNTIME_DIR`); `None` falls back
+    /// to no MCP. Read only when `mcp` is on.
+    runtime_dir: Option<PathBuf>,
+    /// The program Claude Code starts as the MCP helper: the binary of the
+    /// running terminal (`/proc/<pid>/exe`, so the helper is always the same
+    /// version as the terminal, even after the file was replaced).
+    helper_program: String,
 }
 
 /// The launch of the server chosen in `config`: the one place that maps a
-/// config to what is spawned and to the system prompt append.
-fn _launch(config: &AgentConfig) -> ServerLaunch {
+/// config to what is spawned, to the system prompt append and to the MCP
+/// tool (on only when `mcp_allowed` and the server is Claude Code).
+fn _launch(config: &AgentConfig, mcp_allowed: bool) -> ServerLaunch {
     let (program, args) = config.resolved();
-    ServerLaunch { program, args, system_prompt_append: system_prompt_append(config.server) }
+    let mcp = mcp_allowed && config.server == super::config::AgentServer::ClaudeCode;
+    let runtime_dir = if mcp { std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from) } else { None };
+    ServerLaunch {
+        program,
+        args,
+        system_prompt_append: system_prompt_append(config.server),
+        mcp,
+        hello_timeout: HELLO_TIMEOUT,
+        runtime_dir,
+        helper_program: format!("/proc/{}/exe", std::process::id()),
+    }
+}
+
+/// The MCP server entry of `session/new`: the helper program, its socket
+/// and the session token (sent in the environment, never in argv).
+#[derive(Debug, Clone)]
+struct McpEntry {
+    /// The helper program (see [`ServerLaunch::helper_program`]).
+    program: String,
+    /// The socket of the session's [`McpListener`].
+    socket: PathBuf,
+    /// The token of the session.
+    token: String,
+}
+
+/// The system prompt append of a session: `base` alone, or with
+/// [`RUN_IN_TERMINAL_RULE`] after a space when the MCP tool is offered.
+fn _system_prompt_text(base: Option<&str>, mcp: bool) -> Option<String> {
+    let base = base?;
+    if !mcp { return Some(base.to_string()); }
+    Some(format!("{base} {RUN_IN_TERMINAL_RULE}"))
 }
 
 /// Starts the first session of a new handle with `launch` in `cwd`.
@@ -284,15 +370,23 @@ fn _start(launch: ServerLaunch, cwd: PathBuf) -> AgentHandle {
 
 /// The `session/new` request in `cwd`: with `append` as
 /// `_meta.systemPrompt.append` (the object form, which `claude-agent-acp`
-/// adds to its standard system prompt; the string form would replace it),
-/// with no `_meta` at all when `append` is `None`.
-fn _new_session_request(cwd: PathBuf, append: Option<&str>) -> NewSessionRequest {
-    let request = NewSessionRequest::new(cwd);
-    let Some(append) = append else { return request };
-    let mut system_prompt = serde_json::Map::new();
-    system_prompt.insert("append".to_string(), serde_json::Value::String(append.to_string()));
+/// adds to its standard system prompt; the string form would replace it);
+/// with `mcp`, the stdio MCP server of the helper and
+/// `_meta.claudeCode.options.disallowedTools = ["Bash"]` in the same
+/// `_meta`. No `_meta` at all when both are `None`.
+fn _new_session_request(cwd: PathBuf, append: Option<&str>, mcp: Option<&McpEntry>) -> NewSessionRequest {
+    let mut request = NewSessionRequest::new(cwd);
     let mut meta = serde_json::Map::new();
-    meta.insert("systemPrompt".to_string(), serde_json::Value::Object(system_prompt));
+    if let Some(append) = append {
+        meta.insert("systemPrompt".to_string(), serde_json::json!({ "append": append }));
+    }
+    if let Some(entry) = mcp {
+        let args = vec![AGENT_MCP_FLAG.to_string(), entry.socket.to_string_lossy().to_string()];
+        let server = McpServerStdio::new(MCP_SERVER_NAME, entry.program.clone()).args(args).env(vec![EnvVariable::new(TOKEN_ENV, entry.token.clone())]);
+        request = request.mcp_servers(vec![McpServer::Stdio(server)]);
+        meta.insert("claudeCode".to_string(), serde_json::json!({ "options": { "disallowedTools": [DISALLOWED_TOOL] } }));
+    }
+    if meta.is_empty() { return request; }
     request.meta(meta)
 }
 
@@ -320,35 +414,85 @@ fn _spawn_session(
     generation: Arc<Mutex<u64>>,
     session_generation: u64,
 ) -> (async_channel::Sender<AgentCommand>, ServerProcess, FileRoot) {
-    let ServerLaunch { program, args, system_prompt_append } = launch;
+    let ServerLaunch { program, args, system_prompt_append, mcp, hello_timeout, runtime_dir, helper_program } = launch;
     let (commands_tx, commands_rx) = async_channel::unbounded();
     let (stop_tx, stop_rx) = async_channel::unbounded();
+    // Closed (never sent to) when the session thread returns: it wakes the
+    // `run_in_terminal` calls still waiting.
+    let (ended_tx, ended_rx) = async_channel::bounded::<()>(1);
     let process = ServerProcess::default();
     let root = FileRoot::new(cwd.clone());
-    let env = Arc::new(SessionEnv {
-        events,
-        generation,
-        session_generation,
-        broker: PermissionBroker::default(),
-        cwd,
-        root: root.clone(),
-        system_prompt_append,
-        process: process.clone(),
-        stop: stop_tx,
-        receiver_gone: AtomicBool::new(false),
-        execute_calls: Mutex::new(ExecuteCalls::default()),
-        config_options: Mutex::new(Vec::new()),
+    let want_mcp = mcp && !program.trim().is_empty();
+    let mut listener: Option<McpListener> = None;
+    let mut mcp_error: Option<String> = None;
+    let env = Arc::new_cyclic(|weak: &Weak<SessionEnv>| {
+        let entry = if want_mcp {
+            match _bind_mcp(runtime_dir.as_deref(), helper_program, weak.clone()) {
+                Ok((bound, entry)) => {
+                    listener = Some(bound);
+                    Some(entry)
+                }
+                Err(message) => {
+                    mcp_error = Some(message);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        SessionEnv {
+            events,
+            generation,
+            session_generation,
+            broker: PermissionBroker::default(),
+            cwd,
+            root: root.clone(),
+            system_prompt_append: _system_prompt_text(system_prompt_append, entry.is_some()),
+            mcp: entry,
+            mcp_hello: AtomicBool::new(false),
+            hello_timeout,
+            ended: ended_rx,
+            process: process.clone(),
+            stop: stop_tx,
+            receiver_gone: AtomicBool::new(false),
+            execute_calls: Mutex::new(ExecuteCalls::default()),
+            config_options: Mutex::new(Vec::new()),
+        }
     });
     if program.trim().is_empty() {
         env.fail("The agent server command is empty: choose a server or set the command in Preferences".to_string());
         return (commands_tx, process, root);
     }
     env.emit(AgentEvent::Status(AgentStatus::Starting));
+    if let Some(error) = mcp_error {
+        opusdm_ipc::err_log!(TAG, "agent: the run_in_terminal tool cannot be offered, the session starts without it: {error}");
+        env.emit(AgentEvent::McpUnavailable { message: format!("The run in terminal tool could not start ({error}): {MCP_FALLBACK_NOTE}"), restart: false });
+    }
     let inputs = _inputs(commands_rx, stop_rx);
     let thread_env = env.clone();
-    let spawned = std::thread::Builder::new().name(THREAD_NAME.to_string()).spawn(move || _session_thread(thread_env, program, args, inputs));
+    // The thread owns the listener and the `ended` sender for the whole
+    // session; a failed spawn drops them with the closure (socket removed).
+    let spawned = std::thread::Builder::new().name(THREAD_NAME.to_string()).spawn(move || {
+        _session_thread(thread_env, program, args, inputs);
+        drop(listener);
+        drop(ended_tx);
+    });
     if let Err(err) = spawned { env.fail(format!("Cannot start the agent thread: {err}")); }
     (commands_tx, process, root)
+}
+
+/// Binds the MCP socket of a new session under `runtime_dir`, with a new
+/// token and a [`SessionCallHandler`] holding `env`. Returns the listener
+/// (owned by the session thread) and the entry for `session/new`.
+fn _bind_mcp(runtime_dir: Option<&std::path::Path>, helper_program: String, env: Weak<SessionEnv>) -> Result<(McpListener, McpEntry), String> {
+    let Some(runtime_dir) = runtime_dir else { return Err("XDG_RUNTIME_DIR is not set".to_string()) };
+    let generation = MCP_SOCKET_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let path = mcp_socket_path(runtime_dir, std::process::id(), generation)?;
+    let token = new_token()?;
+    let listener = McpListener::bind(path, token, Arc::new(SessionCallHandler { env }))?;
+    let entry = McpEntry { program: helper_program, socket: listener.path().to_path_buf(), token: listener.token().to_string() };
+    opusdm_ipc::debug_log!(TAG, "agent: MCP socket bound at {}", entry.socket.display());
+    Ok((listener, entry))
 }
 
 /// Merges the commands of the GTK side with the internal stop signal. A
@@ -612,7 +756,16 @@ struct SessionEnv {
     /// directory, read at every request.
     root: FileRoot,
     /// Sent as `_meta.systemPrompt.append` of `session/new`, if any.
-    system_prompt_append: Option<&'static str>,
+    system_prompt_append: Option<String>,
+    /// The MCP server sent in `session/new`; `None` when the tool is not
+    /// offered (another server, or the socket could not be set up).
+    mcp: Option<McpEntry>,
+    /// Set when the MCP helper said hello with the right token.
+    mcp_hello: AtomicBool,
+    /// How long after `Ready` the hello may take.
+    hello_timeout: Duration,
+    /// Closed when the session thread returns (never sent to).
+    ended: async_channel::Receiver<()>,
     /// The server process.
     process: ServerProcess,
     /// Stops the session when the events receiver is gone.
@@ -1126,7 +1279,7 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
     let cwd = env.cwd.clone();
     let handshake = async {
         connection.send_request(InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities)).block_task().await?;
-        let session = connection.send_request(_new_session_request(cwd, env.system_prompt_append)).block_task().await?;
+        let session = connection.send_request(_new_session_request(cwd, env.system_prompt_append.as_deref(), env.mcp.as_ref())).block_task().await?;
         Ok::<_, AcpError>((session.session_id, session.config_options))
     }
     .fuse();
@@ -1149,6 +1302,8 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
         }
     };
     env.emit(AgentEvent::Status(AgentStatus::Ready));
+    // Dropped when this function returns, which ends the hello wait.
+    let _hello_guard = if env.mcp.is_some() { _start_hello_wait(env) } else { None };
     match config_options {
         Some(options) => env.emit_options(map_config_options(&options)),
         None => opusdm_ipc::debug_log!(TAG, "agent: the server offers no config options"),
@@ -1202,6 +1357,211 @@ async fn _serve(connection: &ConnectionTo<Agent>, env: &Arc<SessionEnv>, inputs:
                 opusdm_ipc::err_log!(TAG, "agent: prompt failed: {err}");
                 env.emit(AgentEvent::Error(format!("The agent failed the prompt: {err}")));
                 env.emit(AgentEvent::TurnEnded(FAILED_STOP_REASON.to_string()));
+            }
+        }
+    }
+}
+
+/// Starts the hello wait of an MCP session: a detached thread that holds
+/// only a `Weak<SessionEnv>`. When `hello_timeout` passes without a hello,
+/// it logs and sends `McpUnavailable { restart: true }` once. Returns its
+/// guard: dropping it (the end of `_serve`) ends the thread at once. A
+/// thread that cannot start is logged and the wait is skipped.
+fn _start_hello_wait(env: &Arc<SessionEnv>) -> Option<std::sync::mpsc::Sender<()>> {
+    let (guard, stopped) = std::sync::mpsc::channel::<()>();
+    let weak = Arc::downgrade(env);
+    let timeout = env.hello_timeout;
+    let spawned = std::thread::Builder::new().name(HELLO_THREAD_NAME.to_string()).spawn(move || {
+        if stopped.recv_timeout(timeout) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            return opusdm_ipc::debug_log!(TAG, "agent: the session ended during the MCP hello wait");
+        }
+        _hello_timed_out(&weak, timeout);
+    });
+    match spawned {
+        Ok(_) => Some(guard),
+        Err(err) => {
+            opusdm_ipc::err_log!(TAG, "agent: cannot start the MCP hello wait, a missing hello will not be noticed: {err}");
+            None
+        }
+    }
+}
+
+/// The end of the hello wait: reports a missing hello of the session in
+/// `weak` (a session gone meanwhile is logged).
+fn _hello_timed_out(weak: &Weak<SessionEnv>, timeout: Duration) {
+    let Some(env) = weak.upgrade() else {
+        return opusdm_ipc::err_log!(TAG, "agent: the session was gone at the end of the MCP hello wait");
+    };
+    if env.mcp_hello.load(Ordering::SeqCst) { return opusdm_ipc::debug_log!(TAG, "agent: the MCP helper said hello in time"); }
+    opusdm_ipc::err_log!(TAG, "agent: the MCP helper did not say hello within {}s of Ready", timeout.as_secs());
+    let message = format!("The run in terminal tool did not start: {MCP_FALLBACK_NOTE}");
+    env.emit(AgentEvent::McpUnavailable { message, restart: true });
+}
+
+/// How a wait of a `run_in_terminal` call ended.
+enum Wake<T> {
+    /// The GTK side answered (an error when it refused or dropped the request).
+    Reply(Result<T, String>),
+    /// The helper cancelled the call (closed its connection).
+    Cancelled,
+    /// The session thread ended.
+    Ended,
+}
+
+/// Blocks until `answer` gets a reply, `cancelled` fires (when given) or
+/// the session ends. A closed `answer` (the sidebar dropped the request) is
+/// an error reply, logged.
+fn _wait_reply<T>(answer: &async_channel::Receiver<Result<T, String>>, cancelled: Option<&async_channel::Receiver<()>>, ended: &async_channel::Receiver<()>, what: &str) -> Wake<T> {
+    futures::executor::block_on(async {
+        let reply = answer.recv().fuse();
+        let cancel = match cancelled {
+            Some(cancelled) => cancelled.recv().map(|_| ()).boxed(),
+            None => futures::future::pending::<()>().boxed(),
+        }
+        .fuse();
+        let end = ended.recv().fuse();
+        futures::pin_mut!(reply, cancel, end);
+        select! {
+            res = reply => match res {
+                Ok(res) => Wake::Reply(res),
+                Err(_) => {
+                    opusdm_ipc::err_log!(TAG, "agent: the sidebar dropped the {what} request of a run_in_terminal call");
+                    Wake::Reply(Err(format!("the sidebar dropped the terminal {what} request")))
+                }
+            },
+            () = cancel => Wake::Cancelled,
+            _ = end => Wake::Ended,
+        }
+    })
+}
+
+/// Why a `run_in_terminal` call stopped after its terminal was created.
+enum Stop {
+    /// The helper cancelled the call.
+    Cancelled,
+    /// The session ended.
+    Ended,
+    /// A request failed; the message goes back to the helper.
+    Failed(String),
+}
+
+/// The terminal side of the MCP socket for one session: runs the calls
+/// through the same terminal requests as `terminal/create` (so the sidebar
+/// runs them on the same path). Holds only a `Weak<SessionEnv>`: the
+/// listener owns it, the session thread owns the listener.
+struct SessionCallHandler {
+    /// The session, gone once its thread ended.
+    env: Weak<SessionEnv>,
+}
+
+impl SessionCallHandler {
+    /// The session, or the logged error of a call whose session is gone.
+    fn _env(&self) -> Result<Arc<SessionEnv>, String> {
+        self.env.upgrade().ok_or_else(|| {
+            opusdm_ipc::err_log!(TAG, "agent: a run_in_terminal call came for a session that is gone");
+            SESSION_ENDED.to_string()
+        })
+    }
+
+    /// Sends a terminal request built by `make` and returns the receiver
+    /// of its reply. The `Arc` of the session is not kept while waiting.
+    fn _request<T>(&self, what: &str, make: impl FnOnce(async_channel::Sender<Result<T, String>>) -> TerminalRequest) -> Result<async_channel::Receiver<Result<T, String>>, String> {
+        let env = self._env()?;
+        let (reply, answer) = async_channel::bounded(1);
+        if env.emit(AgentEvent::Terminal(make(reply))) { return Ok(answer); }
+        opusdm_ipc::err_log!(TAG, "agent: the {what} request of a run_in_terminal call could not reach the sidebar");
+        Err(format!("the terminal {what} request could not reach the sidebar"))
+    }
+
+    /// Sends a terminal request that has no reply; a failure is logged.
+    fn _notify(&self, what: &str, request: TerminalRequest) {
+        let Ok(env) = self._env() else { return };
+        if !env.emit(AgentEvent::Terminal(request)) { opusdm_ipc::err_log!(TAG, "agent: the {what} of a run_in_terminal call could not reach the sidebar"); }
+    }
+
+    /// Waits for the end of terminal `id`, then reads its output (cut to
+    /// [`MCP_OUTPUT_LIMIT`]): the reply of the call.
+    fn _drive(&self, id: u64, cancelled: &async_channel::Receiver<()>, ended: &async_channel::Receiver<()>) -> Result<CallReply, Stop> {
+        let wait = self._request("wait", |reply| TerminalRequest::WaitForExit { terminal_id: id, reply }).map_err(Stop::Failed)?;
+        let exit_code = match _wait_reply(&wait, Some(cancelled), ended, "wait") {
+            Wake::Reply(res) => res.map_err(Stop::Failed)?,
+            Wake::Cancelled => return Err(Stop::Cancelled),
+            Wake::Ended => return Err(Stop::Ended),
+        };
+        let output = self._request("output", |reply| TerminalRequest::Output { terminal_id: id, reply }).map_err(Stop::Failed)?;
+        let out = match _wait_reply(&output, Some(cancelled), ended, "output") {
+            Wake::Reply(res) => res.map_err(Stop::Failed)?,
+            Wake::Cancelled => return Err(Stop::Cancelled),
+            Wake::Ended => return Err(Stop::Ended),
+        };
+        let out = limit_output(out, Some(MCP_OUTPUT_LIMIT));
+        Ok(CallReply { output: out.output, truncated: out.truncated, exit_code })
+    }
+
+    /// A cancel that came before the create was answered: waits for the
+    /// answer (or the session end) and interrupts and forgets the terminal.
+    fn _cancel_pending_create(&self, created: &async_channel::Receiver<Result<u64, String>>, ended: &async_channel::Receiver<()>) -> String {
+        opusdm_ipc::debug_log!(TAG, "agent: a run_in_terminal call was cancelled before its terminal existed");
+        match _wait_reply(created, None, ended, "create") {
+            Wake::Reply(Ok(id)) => {
+                self._notify("kill", TerminalRequest::Kill { terminal_id: id });
+                self._notify("release", TerminalRequest::Release { terminal_id: id });
+            }
+            Wake::Reply(Err(message)) => opusdm_ipc::debug_log!(TAG, "agent: the cancelled call's terminal was refused: {message}"),
+            Wake::Cancelled | Wake::Ended => opusdm_ipc::err_log!(TAG, "agent: the session ended before the cancelled call's terminal existed"),
+        }
+        CALL_CANCELLED.to_string()
+    }
+}
+
+impl CallHandler for SessionCallHandler {
+    /// The helper started: records the hello (a session gone is logged).
+    fn hello(&self) {
+        let Ok(env) = self._env() else { return };
+        opusdm_ipc::debug_log!(TAG, "agent: the MCP helper said hello");
+        env.mcp_hello.store(true, Ordering::SeqCst);
+    }
+
+    /// Runs `command` in the target terminal: `Create` (with
+    /// [`MCP_OUTPUT_LIMIT`]), `WaitForExit`, `Output`, `Release`. A cancel
+    /// sends `Kill` and `Release` and returns `Err("cancelled")`; the end of
+    /// the session returns `Err("the agent session ended")`. Every error is
+    /// logged. Blocks the calling connection thread.
+    fn run(&self, command: String, cancelled: async_channel::Receiver<()>) -> Result<CallReply, String> {
+        let ended = self._env()?.ended.clone();
+        opusdm_ipc::debug_log!(TAG, "agent: run_in_terminal call ({} bytes)", command.len());
+        let created = self._request("create", |reply| TerminalRequest::Create { command, cwd: None, output_byte_limit: Some(MCP_OUTPUT_LIMIT), reply })?;
+        let id = match _wait_reply(&created, Some(&cancelled), &ended, "create") {
+            Wake::Reply(Ok(id)) => id,
+            Wake::Reply(Err(message)) => {
+                opusdm_ipc::err_log!(TAG, "agent: a run_in_terminal call was refused: {message}");
+                return Err(message);
+            }
+            Wake::Cancelled => return Err(self._cancel_pending_create(&created, &ended)),
+            Wake::Ended => {
+                opusdm_ipc::err_log!(TAG, "agent: the session ended while a run_in_terminal call waited for its terminal");
+                return Err(SESSION_ENDED.to_string());
+            }
+        };
+        match self._drive(id, &cancelled, &ended) {
+            Ok(reply) => {
+                self._notify("release", TerminalRequest::Release { terminal_id: id });
+                Ok(reply)
+            }
+            Err(Stop::Cancelled) => {
+                opusdm_ipc::debug_log!(TAG, "agent: run_in_terminal call on terminal {id} cancelled, interrupting it");
+                self._notify("kill", TerminalRequest::Kill { terminal_id: id });
+                self._notify("release", TerminalRequest::Release { terminal_id: id });
+                Err(CALL_CANCELLED.to_string())
+            }
+            Err(Stop::Ended) => {
+                opusdm_ipc::err_log!(TAG, "agent: the session ended while the run_in_terminal call on terminal {id} ran");
+                Err(SESSION_ENDED.to_string())
+            }
+            Err(Stop::Failed(message)) => {
+                opusdm_ipc::err_log!(TAG, "agent: the run_in_terminal call on terminal {id} failed: {message}");
+                self._notify("release", TerminalRequest::Release { terminal_id: id });
+                Err(message)
             }
         }
     }

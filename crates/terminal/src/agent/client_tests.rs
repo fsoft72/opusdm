@@ -443,7 +443,7 @@ fn a_replaced_session_stays_silent() {
     let old_pid = rig.handle.server_pid().unwrap();
     send(&rig.handle, AgentCommand::Prompt("slow".into()));
     assert_eq!(wait_text(&rig.handle), "slow");
-    rig.handle.restart(&mock_config(&["--tag-new"]), rig.cwd.path().to_path_buf());
+    rig.handle.restart(&mock_config(&["--tag-new"]), rig.cwd.path().to_path_buf(), true);
     wait_for(&rig.handle, "Starting", |event| match event {
         AgentEvent::Status(AgentStatus::Starting) => Some(()),
         other => panic!("the old session spoke after the restart: {other:?}"),
@@ -491,7 +491,7 @@ fn a_prompt_during_a_turn_is_an_error_event() {
 /// the program swapped for the mock: the real presets run `npx`) and waits
 /// for Ready.
 fn mock_for_server(server: AgentServer, cwd: &Path) -> AgentHandle {
-    let mut launch = _launch(&AgentConfig { server, ..Default::default() });
+    let mut launch = _launch(&AgentConfig { server, ..Default::default() }, false);
     launch.program = mock_path().to_string_lossy().to_string();
     launch.args = Vec::new();
     let handle = _start(launch, cwd.to_path_buf());
@@ -802,7 +802,7 @@ fn the_options_of_a_replaced_session_are_never_seen() {
     let mut rig = Rig::ready(&["--config", "claude", "--set-delay-ms", "1500"]);
     wait_options(&rig.handle);
     send(&rig.handle, set_config("effort", "max"));
-    rig.handle.restart(&mock_config(&["--config", "pi"]), rig.cwd.path().to_path_buf());
+    rig.handle.restart(&mock_config(&["--config", "pi"]), rig.cwd.path().to_path_buf(), true);
     wait_for(&rig.handle, "Starting", |event| match event {
         AgentEvent::Status(AgentStatus::Starting) => Some(()),
         other => panic!("the old session spoke after the restart: {other:?}"),
@@ -810,4 +810,374 @@ fn the_options_of_a_replaced_session_are_never_seen() {
     wait_ready(&rig.handle);
     assert_eq!(currents(&wait_options(&rig.handle))[1], ("thought_level".to_string(), "medium".to_string()));
     if let Some(event) = try_next(&rig.handle, QUIET_WINDOW) { panic!("unexpected event after the restart: {event:?}"); }
+}
+
+/// Builds the terminal binary once: it is the MCP helper the mock spawns
+/// (`/proc/<pid>/exe` of the test process is the test harness, not the
+/// terminal). Cargo does nothing when it is fresh.
+static BUILD_TERMINAL: Once = Once::new();
+
+/// How long the MCP tests wait for the helper's hello.
+const TEST_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Path of the `opusdm-terminal` binary, built on demand.
+fn terminal_path() -> PathBuf {
+    let binary = _profile_dir().join("opusdm-terminal");
+    BUILD_TERMINAL.call_once(|| {
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.args(["build", "--bin", "opusdm-terminal", "-p", "opusdm-terminal"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+        let profile = _profile_dir().file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+        if profile != "debug" { build.args(["--profile", &profile]); }
+        let status = build.status().expect("cannot run cargo to build the terminal");
+        assert!(status.success(), "building the terminal failed");
+    });
+    assert!(binary.exists(), "terminal binary missing at {}", binary.display());
+    binary
+}
+
+/// A short private runtime directory (the socket path must stay under 108
+/// bytes; never the owner's `$XDG_RUNTIME_DIR`).
+fn runtime_dir() -> tempfile::TempDir {
+    tempfile::Builder::new().prefix("rt").tempdir_in("/tmp").unwrap()
+}
+
+/// The Claude Code launch with MCP on, the mock as the server (with
+/// `args`) and `runtime_dir` as the runtime directory.
+fn mcp_launch(args: &[&str], runtime_dir: Option<PathBuf>) -> ServerLaunch {
+    let mut launch = _launch(&AgentConfig { server: AgentServer::ClaudeCode, ..Default::default() }, false);
+    launch.program = mock_path().to_string_lossy().to_string();
+    launch.args = args.iter().map(|arg| arg.to_string()).collect();
+    launch.mcp = true;
+    launch.runtime_dir = runtime_dir;
+    launch.helper_program = terminal_path().to_string_lossy().to_string();
+    launch.hello_timeout = TEST_HELLO_TIMEOUT;
+    launch
+}
+
+/// A session with MCP on, checked dead at the end like [`Rig`].
+struct McpRig {
+    rig: Rig,
+    /// The runtime directory of the socket (removed after the rig).
+    _runtime: tempfile::TempDir,
+    /// The events read before Ready.
+    early: Vec<AgentEvent>,
+}
+
+impl Drop for McpRig {
+    /// Ends the session and waits until its listener removed the socket,
+    /// before the runtime directory goes (so the removal is the session's).
+    fn drop(&mut self) {
+        let _ = self.rig.handle.commands.try_send(AgentCommand::Shutdown);
+        let has_socket = || std::fs::read_dir(self._runtime.path()).map(|entries| entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "sock"))).unwrap_or(false);
+        if eventually(KILL_TIMEOUT, || !has_socket()) { return; }
+        if std::thread::panicking() {
+            eprintln!("the MCP socket survived a failing test");
+            return;
+        }
+        panic!("the MCP socket survived the session");
+    }
+}
+
+/// Reads the events up to `Ready` (an `Error` fails the test) and returns
+/// those before it.
+fn events_until_ready(handle: &AgentHandle) -> Vec<AgentEvent> {
+    let mut early = Vec::new();
+    wait_for(handle, "Ready", |event| match event {
+        AgentEvent::Status(AgentStatus::Ready) => Some(()),
+        AgentEvent::Error(message) => panic!("error before Ready: {message}"),
+        other => {
+            early.push(other);
+            None
+        }
+    });
+    early
+}
+
+/// Starts the mock with MCP on and waits for Ready.
+fn mcp_ready(args: &[&str]) -> McpRig {
+    let runtime = runtime_dir();
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = _start(mcp_launch(args, Some(runtime.path().to_path_buf())), cwd.path().to_path_buf());
+    let early = events_until_ready(&handle);
+    McpRig { rig: Rig { handle, cwd }, _runtime: runtime, early }
+}
+
+/// The `session/new` params the mock received, as JSON.
+fn session_new(handle: &AgentHandle) -> serde_json::Value {
+    send(handle, AgentCommand::Prompt("show-session-new".into()));
+    let text = wait_text(handle);
+    wait_turn_end(handle);
+    let json = text.strip_prefix("session-new: ").unwrap_or_else(|| panic!("not a session/new record: {text}"));
+    serde_json::from_str(json).unwrap()
+}
+
+/// The next terminal request, skipping the other events.
+fn next_terminal(handle: &AgentHandle) -> TerminalRequest {
+    wait_for(handle, "a terminal request", |event| match event { AgentEvent::Terminal(request) => Some(request), _ => None })
+}
+
+/// True for an `McpUnavailable` event.
+fn is_mcp_unavailable(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::McpUnavailable { .. })
+}
+
+#[test]
+fn claude_code_session_new_carries_the_mcp_server_and_disallows_bash() {
+    use crate::agent::guard::{RUN_IN_TERMINAL_RULE, WORK_DIR_RULE};
+    let entry = McpEntry { program: "/proc/42/exe".into(), socket: PathBuf::from("/run/user/1000/opusdm-terminal-mcp-42-0.sock"), token: "abc".into() };
+    let append = _system_prompt_text(Some(WORK_DIR_RULE), true).unwrap();
+    let request = serde_json::to_value(_new_session_request(PathBuf::from("/w"), Some(&append), Some(&entry))).unwrap();
+    let server = &request["mcpServers"][0];
+    assert_eq!(server["name"], "opusdm-terminal");
+    assert_eq!(server["command"], "/proc/42/exe");
+    assert_eq!(server["args"], serde_json::json!(["--agent-mcp", "/run/user/1000/opusdm-terminal-mcp-42-0.sock"]));
+    assert_eq!(server["env"], serde_json::json!([{ "name": "OPUSDM_AGENT_MCP_TOKEN", "value": "abc" }]));
+    assert_eq!(request["_meta"]["claudeCode"]["options"]["disallowedTools"], serde_json::json!(["Bash"]));
+    let text = request["_meta"]["systemPrompt"]["append"].as_str().unwrap();
+    assert_eq!(text, format!("{WORK_DIR_RULE} {RUN_IN_TERMINAL_RULE}"));
+    // Without MCP the append is the rule alone, as today.
+    assert_eq!(_system_prompt_text(Some(WORK_DIR_RULE), false).as_deref(), Some(WORK_DIR_RULE));
+    assert_eq!(_system_prompt_text(None, false), None);
+}
+
+#[test]
+fn pi_and_custom_session_new_is_unchanged() {
+    for server in [AgentServer::Pi, AgentServer::Custom] {
+        let launch = _launch(&AgentConfig { server, ..Default::default() }, true);
+        assert!(!launch.mcp, "{server:?}");
+        let request = serde_json::to_value(_new_session_request(PathBuf::from("/w"), launch.system_prompt_append, None)).unwrap();
+        assert_eq!(request, serde_json::to_value(NewSessionRequest::new(PathBuf::from("/w"))).unwrap(), "{server:?}");
+    }
+    assert!(_launch(&AgentConfig { server: AgentServer::ClaudeCode, ..Default::default() }, true).mcp);
+    assert!(!_launch(&AgentConfig { server: AgentServer::ClaudeCode, ..Default::default() }, false).mcp);
+}
+
+#[test]
+fn the_mcp_session_new_names_the_helper_and_the_socket() {
+    let mcp = mcp_ready(&[]);
+    let request = session_new(&mcp.rig.handle);
+    let server = &request["mcpServers"][0];
+    assert_eq!(server["name"], "opusdm-terminal");
+    assert_eq!(server["args"][0], "--agent-mcp");
+    let socket = PathBuf::from(server["args"][1].as_str().unwrap());
+    assert!(socket.starts_with(mcp._runtime.path()), "{}", socket.display());
+    assert_eq!(request["_meta"]["claudeCode"]["options"]["disallowedTools"], serde_json::json!(["Bash"]));
+    assert!(request["_meta"]["systemPrompt"]["append"].as_str().unwrap().ends_with(crate::agent::guard::RUN_IN_TERMINAL_RULE));
+    assert!(!mcp.early.iter().any(is_mcp_unavailable), "{:?}", mcp.early);
+}
+
+#[test]
+fn an_mcp_run_goes_through_create_wait_output_release() {
+    let mcp = mcp_ready(&[]);
+    let handle = &mcp.rig.handle;
+    send(handle, AgentCommand::Prompt("mcp-run echo hi".into()));
+    match next_terminal(handle) {
+        TerminalRequest::Create { command, cwd, output_byte_limit, reply } => {
+            assert_eq!(command, "echo hi");
+            assert_eq!(cwd, None);
+            assert_eq!(output_byte_limit, Some(30_000));
+            reply.try_send(Ok(5)).unwrap();
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::WaitForExit { terminal_id: 5, reply } => reply.try_send(Ok(0)).unwrap(),
+        other => panic!("expected WaitForExit 5, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::Output { terminal_id: 5, reply } => reply.try_send(Ok(TerminalOutput { output: "hi".into(), truncated: false, exit_code: Some(0) })).unwrap(),
+        other => panic!("expected Output 5, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::Release { terminal_id: 5 } => {}
+        other => panic!("expected Release 5, got {other:?}"),
+    }
+    let text = wait_text(handle);
+    assert!(text.contains("hi") && text.contains("[exit code: 0]"), "{text}");
+    assert_eq!(wait_turn_end(handle), "EndTurn");
+}
+
+#[test]
+fn two_parallel_calls_get_their_own_answers() {
+    let mcp = mcp_ready(&[]);
+    let handle = &mcp.rig.handle;
+    send(handle, AgentCommand::Prompt("mcp-run2 echo a ;; echo b".into()));
+    let mut creates = Vec::new();
+    while creates.len() < 2 {
+        match next_terminal(handle) {
+            TerminalRequest::Create { command, reply, .. } => creates.push((command, reply)),
+            other => panic!("expected Create, got {other:?}"),
+        }
+    }
+    // Answered in reverse order: "echo a" is 11, "echo b" is 12.
+    for (command, reply) in creates.into_iter().rev() {
+        let id = if command == "echo a" { 11 } else { 12 };
+        reply.try_send(Ok(id)).unwrap();
+    }
+    let mut released = Vec::new();
+    while released.len() < 2 {
+        match next_terminal(handle) {
+            TerminalRequest::WaitForExit { terminal_id, reply } => reply.try_send(Ok(terminal_id as i32 - 10)).unwrap(),
+            TerminalRequest::Output { terminal_id, reply } => {
+                let output = if terminal_id == 11 { "out-a" } else { "out-b" };
+                reply.try_send(Ok(TerminalOutput { output: output.into(), truncated: false, exit_code: Some(terminal_id as i32 - 10) })).unwrap();
+            }
+            TerminalRequest::Release { terminal_id } => released.push(terminal_id),
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+    released.sort();
+    assert_eq!(released, [11, 12]);
+    let mut texts = vec![wait_text(handle), wait_text(handle)];
+    texts.sort();
+    assert_eq!(texts, ["mcp echo a: out-a\n[exit code: 1]", "mcp echo b: out-b\n[exit code: 2]"]);
+    assert_eq!(wait_turn_end(handle), "EndTurn");
+}
+
+#[test]
+fn a_huge_output_is_cut_to_the_limit() {
+    let mcp = mcp_ready(&[]);
+    let handle = &mcp.rig.handle;
+    send(handle, AgentCommand::Prompt("mcp-run cat big".into()));
+    match next_terminal(handle) {
+        TerminalRequest::Create { output_byte_limit, reply, .. } => {
+            assert_eq!(output_byte_limit, Some(MCP_OUTPUT_LIMIT));
+            reply.try_send(Ok(3)).unwrap();
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::WaitForExit { reply, .. } => reply.try_send(Ok(0)).unwrap(),
+        other => panic!("expected WaitForExit, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::Output { reply, .. } => reply.try_send(Ok(TerminalOutput { output: "x".repeat(100_000), truncated: false, exit_code: Some(0) })).unwrap(),
+        other => panic!("expected Output, got {other:?}"),
+    }
+    let text = wait_text(handle);
+    let tool_text = text.strip_prefix("mcp: ").unwrap_or_else(|| panic!("not a tool result: {}", &text[..80.min(text.len())]));
+    assert!(tool_text.len() <= MCP_OUTPUT_LIMIT as usize + 100, "{} bytes", tool_text.len());
+    assert!(tool_text.contains("[output truncated"), "the cut is not said");
+    assert_eq!(wait_turn_end(handle), "EndTurn");
+}
+
+#[test]
+fn a_cancelled_call_kills_and_releases_its_terminal() {
+    let mcp = mcp_ready(&[]);
+    let handle = &mcp.rig.handle;
+    send(handle, AgentCommand::Prompt("mcp-cancel sleep 9".into()));
+    match next_terminal(handle) {
+        TerminalRequest::Create { command, reply, .. } => {
+            assert_eq!(command, "sleep 9");
+            reply.try_send(Ok(6)).unwrap();
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+    // Never answered: the command runs until the cancel.
+    let _wait = match next_terminal(handle) {
+        TerminalRequest::WaitForExit { terminal_id: 6, reply } => reply,
+        other => panic!("expected WaitForExit 6, got {other:?}"),
+    };
+    match next_terminal(handle) {
+        TerminalRequest::Kill { terminal_id: 6 } => {}
+        other => panic!("expected Kill 6, got {other:?}"),
+    }
+    match next_terminal(handle) {
+        TerminalRequest::Release { terminal_id: 6 } => {}
+        other => panic!("expected Release 6, got {other:?}"),
+    }
+    let text = wait_text(handle);
+    assert!(text.starts_with("mcp cancelled"), "{text}");
+    assert_eq!(wait_turn_end(handle), "EndTurn");
+}
+
+#[test]
+fn no_hello_restarts_without_mcp_once() {
+    let started = Instant::now();
+    let mcp = mcp_ready(&["--mcp-ignore"]);
+    let handle = &mcp.rig.handle;
+    assert!(!mcp.early.iter().any(is_mcp_unavailable), "{:?}", mcp.early);
+    let (message, restart) = wait_for(handle, "McpUnavailable", |event| match event {
+        AgentEvent::McpUnavailable { message, restart } => Some((message, restart)),
+        _ => None,
+    });
+    assert!(restart, "{message}");
+    assert!(!message.is_empty());
+    assert!(started.elapsed() < TEST_HELLO_TIMEOUT + Duration::from_secs(5), "{:?}", started.elapsed());
+    let deadline = Instant::now() + QUIET_WINDOW;
+    while let Some(event) = try_next(handle, deadline.saturating_duration_since(Instant::now())) {
+        assert!(!is_mcp_unavailable(&event), "a second McpUnavailable: {event:?}");
+    }
+}
+
+#[test]
+fn a_hello_in_time_sends_no_mcp_unavailable() {
+    let mcp = mcp_ready(&[]);
+    let deadline = Instant::now() + TEST_HELLO_TIMEOUT + QUIET_WINDOW;
+    while let Some(event) = try_next(&mcp.rig.handle, deadline.saturating_duration_since(Instant::now())) {
+        assert!(!is_mcp_unavailable(&event), "the hello came, yet: {event:?}");
+    }
+}
+
+#[test]
+fn the_socket_is_removed_when_the_session_ends() {
+    let mcp = mcp_ready(&[]);
+    let request = session_new(&mcp.rig.handle);
+    let socket = PathBuf::from(request["mcpServers"][0]["args"][1].as_str().unwrap());
+    assert!(socket.exists(), "{}", socket.display());
+    drop(mcp);
+    assert!(eventually(KILL_TIMEOUT, || !socket.exists()), "the socket {} survived the session", socket.display());
+}
+
+#[test]
+fn a_bind_failure_falls_back_without_mcp() {
+    let runtime = runtime_dir();
+    let long = runtime.path().join("d".repeat(120));
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = _start(mcp_launch(&[], Some(long)), cwd.path().to_path_buf());
+    let early = events_until_ready(&handle);
+    let unavailable: Vec<_> = early.iter().filter_map(|event| match event { AgentEvent::McpUnavailable { restart, .. } => Some(*restart), _ => None }).collect();
+    assert_eq!(unavailable, [false], "{early:?}");
+    let rig = Rig { handle, cwd };
+    let request = session_new(&rig.handle);
+    assert_eq!(request["mcpServers"], serde_json::json!([]));
+    assert_eq!(request["_meta"], serde_json::json!({ "systemPrompt": { "append": crate::agent::guard::WORK_DIR_RULE } }));
+}
+
+#[test]
+fn no_runtime_dir_falls_back_without_mcp() {
+    let cwd = tempfile::tempdir().unwrap();
+    let handle = _start(mcp_launch(&[], None), cwd.path().to_path_buf());
+    let early = events_until_ready(&handle);
+    assert!(early.iter().any(|event| matches!(event, AgentEvent::McpUnavailable { restart: false, .. })), "{early:?}");
+    let rig = Rig { handle, cwd };
+    assert_eq!(session_new(&rig.handle)["mcpServers"], serde_json::json!([]));
+}
+
+#[test]
+fn a_call_blocked_when_the_session_ends_gets_an_error() {
+    use crate::agent::mcp_helper::CancelToken;
+    let mcp = mcp_ready(&[]);
+    let request = session_new(&mcp.rig.handle);
+    let socket = PathBuf::from(request["mcpServers"][0]["args"][1].as_str().unwrap());
+    let token = request["mcpServers"][0]["env"][0]["value"].as_str().unwrap().to_string();
+    // The test is the helper here: a call straight on the socket.
+    let call = std::thread::spawn(move || crate::agent::mcp_socket::run_call(&socket, &token, "sleep 9", &CancelToken::new()));
+    match next_terminal(&mcp.rig.handle) {
+        TerminalRequest::Create { reply, .. } => reply.try_send(Ok(7)).unwrap(),
+        other => panic!("expected Create, got {other:?}"),
+    }
+    // Never answered: the call blocks until the session ends.
+    let _wait = match next_terminal(&mcp.rig.handle) {
+        TerminalRequest::WaitForExit { terminal_id: 7, reply } => reply,
+        other => panic!("expected WaitForExit 7, got {other:?}"),
+    };
+    send(&mcp.rig.handle, AgentCommand::Shutdown);
+    let deadline = Instant::now() + KILL_TIMEOUT;
+    while !call.is_finished() {
+        assert!(Instant::now() < deadline, "the call outlived its session");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let error = call.join().unwrap().unwrap_err();
+    assert!(error.contains("the agent session ended"), "{error}");
 }

@@ -26,6 +26,11 @@ use std::path::{Path, PathBuf};
 /// The rule given to the agent, word for word as agreed with the owner.
 pub const WORK_DIR_RULE: &str = "Work ONLY inside the active shell directory given in the context. Do not read, write or run anything outside it. If a task needs a path outside it (including .., ~, /etc or any absolute path outside), stop and ask the user first.";
 
+/// The rule added (after a space) to [`WORK_DIR_RULE`] in the system prompt
+/// append of a Claude Code session that offers the `run_in_terminal` MCP
+/// tool, word for word as in the plan.
+pub const RUN_IN_TERMINAL_RULE: &str = "Run every shell command with the run_in_terminal tool: it types the command in the user's visible shell, in that shell's current directory, and returns its output and exit code when it ends. Never start background processes.";
+
 /// First line of the rule block prepended to the first prompt.
 pub const RULE_BLOCK_START: &str = "[OpusDM rules]";
 
@@ -163,6 +168,14 @@ mod tests {
         assert_eq!(
             WORK_DIR_RULE,
             "Work ONLY inside the active shell directory given in the context. Do not read, write or run anything outside it. If a task needs a path outside it (including .., ~, /etc or any absolute path outside), stop and ask the user first."
+        );
+    }
+
+    #[test]
+    fn the_run_in_terminal_rule_is_the_planned_one() {
+        assert_eq!(
+            RUN_IN_TERMINAL_RULE,
+            "Run every shell command with the run_in_terminal tool: it types the command in the user's visible shell, in that shell's current directory, and returns its output and exit code when it ends. Never start background processes."
         );
     }
 
