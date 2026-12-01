@@ -1015,6 +1015,11 @@ impl ExecuteCalls {
         Some(entry.clone())
     }
 
+    /// Forgets call `id` of our tool (and its command) once it ended.
+    pub fn forget_run(&mut self, id: &str) {
+        self.run_ids.remove(id);
+    }
+
     /// How many calls are remembered.
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -1126,7 +1131,10 @@ fn _map_update(update: SessionUpdate, calls: &mut ExecuteCalls) -> Option<AgentE
         SessionUpdate::AgentThoughtChunk(chunk) => _block_text(chunk.content).map(AgentEvent::Thought),
         SessionUpdate::ToolCall(call) => {
             let id = call.tool_call_id.to_string();
-            if let Some(command) = calls.run_call(&id, call.meta.as_ref(), Some(&call.title), call.raw_input.as_ref()) { return _run_call_event(id, Some(call.status), command); }
+            if let Some(command) = calls.run_call(&id, call.meta.as_ref(), Some(&call.title), call.raw_input.as_ref()) {
+                if _is_ended(Some(call.status)) { calls.forget_run(&id); }
+                return _run_call_event(id, Some(call.status), command);
+            }
             let kind = calls.kind_for(&call.tool_call_id.to_string(), Some(call.kind), _is_ended(Some(call.status)));
             let command = execute_command(kind, Some(&call.title), call.raw_input.as_ref());
             Some(AgentEvent::ToolCall { id: call.tool_call_id.to_string(), title: call.title, status: _status_name(call.status), command })
@@ -1135,7 +1143,10 @@ fn _map_update(update: SessionUpdate, calls: &mut ExecuteCalls) -> Option<AgentE
         SessionUpdate::ToolCallUpdate(update) => {
             let fields = update.fields;
             let id = update.tool_call_id.to_string();
-            if let Some(command) = calls.run_call(&id, update.meta.as_ref(), fields.title.as_deref(), fields.raw_input.as_ref()) { return _run_call_event(id, fields.status, command); }
+            if let Some(command) = calls.run_call(&id, update.meta.as_ref(), fields.title.as_deref(), fields.raw_input.as_ref()) {
+                if _is_ended(fields.status) { calls.forget_run(&id); }
+                return _run_call_event(id, fields.status, command);
+            }
             let kind = calls.kind_for(&update.tool_call_id.to_string(), fields.kind, _is_ended(fields.status));
             let command = execute_command(kind, fields.title.as_deref(), fields.raw_input.as_ref());
             Some(AgentEvent::ToolCall {
@@ -1822,15 +1833,16 @@ mod execute_command_tests {
     fn run_in_terminal_tool_calls_are_folded_into_our_row() {
         let mut calls = ExecuteCalls::default();
         let raw = json!({"command": "ls"});
-        for status in [ToolCallStatus::Pending, ToolCallStatus::InProgress, ToolCallStatus::Completed] {
+        for status in [ToolCallStatus::Pending, ToolCallStatus::InProgress] {
             assert!(_map_update(report("t1", MCP_TOOL_FULL_NAME, status, raw.clone()), &mut calls).is_none(), "{status:?}");
         }
         // The first report, a ToolCall, with the title only.
         let call = agent_client_protocol::schema::v1::ToolCall::new("t2".to_string(), MCP_TOOL_FULL_NAME).kind(ToolKind::Execute);
         assert!(_map_update(SessionUpdate::ToolCall(call), &mut calls).is_none());
         // An update that lost its meta still belongs to a remembered id.
-        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
         assert!(_map_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("t1".to_string(), fields)), &mut calls).is_none());
+        assert!(_map_update(report("t1", MCP_TOOL_FULL_NAME, ToolCallStatus::Completed, raw), &mut calls).is_none());
     }
 
     #[test]
@@ -1894,6 +1906,36 @@ mod execute_command_tests {
         for n in 0..(MAX_EXECUTE_CALLS * 3) {
             calls.run_call(&n.to_string(), Some(&meta_of(MCP_TOOL_FULL_NAME)), None, None);
             assert!(calls.run_ids.len() <= MAX_EXECUTE_CALLS);
+        }
+    }
+
+    #[test]
+    fn an_ended_run_call_is_forgotten_and_a_running_one_survives() {
+        let mut calls = ExecuteCalls::default();
+        let meta = meta_of(MCP_TOOL_FULL_NAME);
+        assert!(_map_update(report("long", MCP_TOOL_FULL_NAME, ToolCallStatus::InProgress, json!({"command": "sleep 9"})), &mut calls).is_none());
+        for n in 0..(MAX_EXECUTE_CALLS * 3) {
+            let id = format!("c{n}");
+            assert!(_map_update(report(&id, MCP_TOOL_FULL_NAME, ToolCallStatus::Completed, json!({"command": "ls"})), &mut calls).is_none());
+            assert!(calls.run_call(&id, None, None, None).is_none(), "{id} must be forgotten");
+        }
+        assert_eq!(calls.run_ids.len(), 1);
+        let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+        match _map_update(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("long".to_string(), fields)), &mut calls) {
+            Some(AgentEvent::ToolCall { title, .. }) => assert_eq!(title, "Run in terminal: sleep 9"),
+            other => panic!("{other:?}"),
+        }
+        assert!(calls.run_ids.is_empty());
+        let _ = meta;
+    }
+
+    #[test]
+    fn a_huge_or_control_character_command_passes_through_the_permission_title() {
+        let mut calls = ExecuteCalls::default();
+        for command in ["x".repeat(100_000), "echo \u{7}\u{1b}[31m\nx".to_string()] {
+            let fields = agent_client_protocol::schema::v1::ToolCallUpdateFields::new().raw_input(json!({"command": command}));
+            let call = ToolCallUpdate::new("h".to_string(), fields).meta(meta_of(MCP_TOOL_FULL_NAME));
+            assert_eq!(_permission_title(&call, &mut calls), format!("Run in terminal: {command}"));
         }
     }
 }
