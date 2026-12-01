@@ -64,8 +64,9 @@ pub fn new_terminal(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[S
         term.connect_child_exited(move |t, _| crate::layout::close_pane(&shared, t));
     }
 
+    crate::agent::exec::attach(&term);
     let argv = command.map(<[String]>::to_vec).unwrap_or_else(|| vec![detect_user_shell()]);
-    spawn(&term, cwd, &argv);
+    spawn(&term, cwd, &argv, command.is_none());
     term
 }
 
@@ -98,7 +99,9 @@ fn apply_theme(term: &vte4::Terminal, theme: &TerminalTheme) {
 }
 
 /// Start `argv` in `term`. A failure is logged and written into the terminal.
-fn spawn(term: &vte4::Terminal, cwd: Option<&Path>, argv: &[String]) {
+/// When `is_shell` (the user's shell, not a given command) its pid is
+/// recorded for the agent bridge.
+fn spawn(term: &vte4::Terminal, cwd: Option<&Path>, argv: &[String], is_shell: bool) {
     let cwd = cwd.map(|p| p.to_string_lossy().into_owned());
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let program = argv.first().cloned().unwrap_or_default();
@@ -112,10 +115,14 @@ fn spawn(term: &vte4::Terminal, cwd: Option<&Path>, argv: &[String]) {
         || {},
         -1,
         None::<&gio::Cancellable>,
-        move |result| {
-            let Err(e) = result else { return };
-            opusdm_ipc::err_log!("opusdm-terminal", "cannot start {program}: {e}");
-            failed_term.feed(format!("opusdm-terminal: cannot start {program}: {e}\r\n").as_bytes());
+        move |result| match result {
+            Ok(pid) => {
+                if is_shell { crate::agent::exec::set_shell(&failed_term, pid.0, &program); }
+            }
+            Err(e) => {
+                opusdm_ipc::err_log!("opusdm-terminal", "cannot start {program}: {e}");
+                failed_term.feed(format!("opusdm-terminal: cannot start {program}: {e}\r\n").as_bytes());
+            }
         },
     );
 }
@@ -211,6 +218,7 @@ fn show_context_menu(shared: &Rc<Shared>, term: &vte4::Terminal, has_link: bool,
     menu.append_section(None, &section(&[Action::SplitHorizontal, Action::SplitVertical, Action::NewTab, Action::NewWindow]));
     menu.append_section(None, &section(&[Action::ZoomIn, Action::ZoomOut, Action::ZoomReset]));
     menu.append_section(None, &section(&[Action::Export, Action::ResetClear]));
+    menu.append_section(None, &section(&[Action::ToggleAgent]));
     // A section of its own: a separator line above and below Preferences.
     menu.append_section(None, &section(&[Action::Preferences]));
     menu.append_section(None, &section(&[Action::ClosePane]));

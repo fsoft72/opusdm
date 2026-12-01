@@ -967,7 +967,7 @@ split panes in the style of Terminator.
   directory of the shell).
 - **Other keys:** `Ctrl+Shift+C` / `Ctrl+Shift+V` copy and paste, `Ctrl+Shift+A` select all,
   `Ctrl++` / `Ctrl+-` / `Ctrl+0` zoom, `Ctrl+Shift+G` reset and clear, `Ctrl+,` Preferences.
-- **Preferences** (right-click menu or `Ctrl+,`), three tabs:
+- **Preferences** (right-click menu or `Ctrl+,`), four tabs:
   - **General:** font, cursor shape and blinking, bold in bright colours, audible bell and
     **Scrollback lines** (default 2000, **0 = unlimited**).
   - **Theme:** the theme selector and its colours: text, background, cursor, text under the
@@ -982,10 +982,175 @@ split panes in the style of Terminator.
     needs Ctrl, Alt or Super, otherwise it would be taken away from the shell). The field can also
     be typed in GTK syntax such as `<Ctrl><Shift>e`; empty disables the hotkey. Saving refuses an
     invalid hotkey and two actions on the same keys.
+  - **Agent:** which server the AI agent sidebar starts (see **AI agent** below): **Claude Code**,
+    **pi** or **Custom**. **Command** and **Arguments** can be edited only for **Custom**
+    (arguments are separated by spaces, quotes are not interpreted); for the other two they show
+    what runs, for example `npx -y @agentclientprotocol/claude-agent-acp@latest`.
 
   The options of **General** and **Theme** are previewed at once on all open terminals of that window's
   process, so a theme or a font can be tried before deciding. **Save** keeps them and writes
   `~/.config/opusdm/terminal.json`; **Cancel** (or closing the window) puts the saved ones back.
+- **AI agent:** `Ctrl+Shift+Y` (or **Toggle AI Agent** in the right-click menu; the key can be
+  changed under **Hotkeys**) opens a sidebar on the right of the window where you chat with an AI
+  coding agent that speaks the Agent Client Protocol (ACP). It is off until you open it: a window
+  that never opens the sidebar starts nothing.
+  - **Width:** the column has a fixed width (380 px at first) that never changes by itself: not
+    when you open and close it, not when the answers get long. Drag its left edge (a thin strip
+    that highlights under the pointer) to make it wider or narrower, between 200 and 1200 px; the
+    new width (the one you see, so never more than the window shows) is saved in `terminal.json` (`agent.sidebar_width`, the other options are left as they are) and used at the next run. It is
+    limited only when the window is too narrow to show it (the terminal keeps at least 200 px,
+    and the column never gets narrower than 200 px): the saved width is not changed then, and it
+    is back in full when the window is wide enough again. A window cannot be made narrower than
+    the column plus a few pixels: narrow the column first.
+  - **Server:** chosen in **Preferences > Agent**: **Claude Code** (default) or **pi**, both started
+    with `npx`, so they need **Node.js** and a network connection at the first start, or
+    **Custom**, any ACP server you give as a command and arguments. A change applies the next
+    time the agent is started: after an error or when the server ended, press **Restart** in the
+    sidebar to start it again with the new choice. A running session is never restarted by saving
+    Preferences.
+  - **Model and effort:** under the status line, two dropdowns choose the model and the effort
+    (thinking level) of the session. They show only what the server offers through ACP (its
+    `configOptions` of category `model` and `thought_level`): a server that offers neither shows
+    no dropdown, and one that offers only the model shows only that one (Claude Code drops the
+    effort for a model without effort levels, so the effort dropdown may come and go when you
+    change the model). The names are the server's own (for example "Default (recommended)",
+    "Opus", "High" for Claude Code, "anthropic/Claude Sonnet 4.5" or "Thinking: medium" for pi);
+    the tooltip repeats the name with its description. They can be used only while the agent is
+    ready and not answering: while the server starts they are hidden, and while an answer runs they
+    are disabled. Picking a value asks the server to change it; the dropdown then shows what the
+    server answers. When the server refuses, an error row says why and the dropdown goes back to
+    the value in use (the session goes on). The last value you picked (once the server shows it in
+    use) is saved in `terminal.json` (`agent.model` and `agent.effort`, only these fields are
+    written, the width and the other options are left as they are) and applied again at the next
+    start or Restart, when the server offers it and the agent is idle; a saved value the server
+    does not offer (for example a Claude model after switching to pi) is ignored and the server's
+    default stays. A change made by the server itself (for example a `/model` command) is shown
+    but not saved. The dropdowns share the row and are cut with `...`, so they never widen the
+    column; the list opens at its natural width. This was NOT run with the real servers: it was
+    written from the sources of claude-agent-acp 0.113.0 and 0.73.0 and pi-acp 0.0.35 and tested
+    only with a mock server that sends their shapes.
+  - **It works in your terminal:** the agent uses the terminal of this window that had the focus
+    last (else the first one of the current tab). Its commands are typed at your prompt and run
+    there, visibly, in your own shell, so `cd`, variables and aliases persist like commands you
+    typed yourself. Each one appears in the sidebar as a `$ command` row with its state and exit
+    code. The command is drawn in a monospace font (a command of several lines shows its first
+    line and `...`). Two small buttons sit at the right of the row: **copy** puts the whole
+    command, exactly as the agent sent it, in the clipboard (the button says "copied" for a
+    second), and **show** opens a popup with the whole command in a monospace font (it scrolls
+    when long; Escape or a click outside closes it). The buttons never widen the column: a long
+    command is cut with `...` in the row. A command the terminal refuses (too long, or with a
+    control character) gets only an error row, with no buttons; when a command fails, the error
+    row shows it in a monospace font.
+  - **Commands the agent runs by itself:** real servers (Claude Code and pi through their ACP
+    adapters) usually do not ask this terminal to run commands: they run their shell commands in
+    their own hidden process and only announce them in the sidebar as ordinary tool rows. The rows
+    of those commands get the same monospace font and the same **copy** and **show** buttons as
+    soon as the command is known (the first row of Claude Code says only "Terminal", and pi's says
+    only "bash", until the real command arrives; the buttons then appear on that same row, once).
+    While the server may still be writing the command (pi sends it in the title, piece by piece),
+    **copy** stays disabled with the tooltip "The command is still being written"; it works when
+    the command is final (the call completed, or the server sent the command as the call's
+    input). These commands run in the agent's own process, NOT in your terminal: you do not see
+    them typed at your prompt, and your shell's `cd`, variables and aliases are not involved. Only
+    an agent that asks this terminal to run a command (the ACP `terminal/create` request) runs it
+    in the active shell, as described above. The server's own commands are not checked by this
+    terminal, so **copy** is also disabled (tooltip "The command contains control characters and
+    cannot be copied") for a command with control characters (an escape sequence, a carriage
+    return, a bell and the like; tab and newline are fine), and **show** displays such a command
+    with each of those characters replaced by a visible replacement mark. Other tool rows
+    (reading, editing, searching) are unchanged. This was NOT run with the real servers: it was
+    written from the wire format of claude-agent-acp 0.113.0 and 0.73.0 and pi-acp 0.0.34 (read
+    from their installed sources) and tested only with a mock server that sends those shapes.
+  - **Claude Code runs its commands in your terminal:** with the Claude Code server the agent
+    gets a tool, `run_in_terminal`, served by a small helper (`opusdm-terminal --agent-mcp`) that
+    talks to this window over a private socket in `$XDG_RUNTIME_DIR` (removed when the window
+    closes). The agent's own `Bash` tool is disabled, so its shell commands are typed at the
+    prompt of the target terminal, like the commands of any other agent that uses `terminal/create`,
+    with one row (with **copy** and **show**) per command. The permission question shows the
+    command (`Run in terminal: <command>`). pi and **Custom** servers are unchanged (no helper, no
+    socket). If the tool does not start, the sidebar restarts the session once without it and shows
+    an error row; the agent then falls back to its own `Bash` (in its hidden process). A prompt typed
+    before that restart is not sent again. Things to know: the permission option **don't ask
+    again** makes Claude Code write a project-wide allow rule to `.claude/settings.local.json`,
+    and that rule also bypasses your own `Bash(...)` rules; commands are not run in the background;
+    and a command that does not end (a server, `tail -f`) keeps the prompt of the pane busy until you
+    press **Stop** in the sidebar. This was NOT run with the real Claude Code in a live session: it
+    was tested with a mock and the real adapter's MCP startup was only probed.
+  - **Permission questions:** the title of a permission question is shown as the server
+    sent it (not monospace).
+  - **Working directory:** the agent is told to work only in the directory of the active
+    shell (the terminal it uses) and to stop and ask you before it reads, writes or runs anything
+    outside it (`..`, `~`, `/etc` or any other path outside). With **Claude Code** the rule is
+    added to its system prompt (the standard Claude Code prompt is kept); with **pi** and
+    **Custom** servers it is sent, as a block marked `[OpusDM rules]`, in front of the first
+    message of each session (again after **Restart**). Before a message, a line
+    `Active shell directory: <path>` tells the agent where the shell is, on the first message and
+    whenever the directory changed since the last one (`unknown` when it cannot be read, or when
+    the directory name holds a control character such as a newline). None of this is shown in
+    the chat: the chat shows only what you typed. This is an instruction to the model, not an
+    enforcement: a model can ignore it, and the permission question stays the real guard. How
+    the real Claude Code and pi servers follow it has not been checked yet.
+    The agent's own file reads and writes (the ACP file tools) follow the same directory: they
+    work only inside the directory of the active shell. The directory they use is updated when
+    you send a prompt and when a command of the agent ends, so a `cd` run by the agent is
+    followed within the same turn, and a `cd` you type yourself is followed at the next of those
+    two moments (not while a turn runs without either). A file outside it is refused, and the
+    agent is told the current directory and to ask you before working outside it. So after a
+    `cd` into a subdirectory, files of the parent directory are no longer reachable by these
+    tools (on purpose). When the directory is not known, or its name holds a control character,
+    the last directory is kept (never anything wider). The other side of this: a `cd /` or
+    `cd ~` (typed by you, or an agent command you approved) opens these file tools to the whole
+    filesystem or the whole home folder with no further question; the permission question for
+    that `cd` is the only guard. Shell commands run in your shell, where you see them; the
+    permission question for commands stays the real guard. The real Claude Code and pi servers
+    were not checked with these ACP file tools: Claude Code may use its own file tools instead,
+    and those do not go through this directory check at all.
+  - **Answers:** the agent's answers are rendered as Markdown, like in the viewer (headings,
+    bold, italic, code with colours, tables, lists, quotes, links), updated while they stream.
+    You can select their text with the mouse and copy it with Ctrl+C or the right-click menu. A long code
+    line or a wide table scrolls sideways inside its answer instead of widening the sidebar.
+    A very long answer (over 256 KiB) is no longer redrawn while it streams: the text shown so
+    far stays, and the whole answer appears when it ends.
+    Pictures are never loaded: only their description is shown, as `[image: ...]`. HTML tags
+    are dropped, never interpreted. A link shows its target when the pointer rests on it, and
+    opens on a click only for `http`, `https` and `mailto` (through the default handler of the
+    desktop); a `mailto` link that asks to attach a file (`?attach=`) and any other link do
+    nothing and are logged. The agent's reasoning, your messages
+    and the tool rows stay plain text.
+  - **Send / Stop:** one button next to the input. When no answer runs it reads **Send** and does exactly what Enter does (it is active only when the input holds some text); while an answer runs it reads **Stop**.
+  - **Stop** (the button while an answer runs) ends the agent's current turn: the sidebar asks the server to cancel (ACP
+    `session/cancel`). It does not touch the terminal itself: a command still running gets Ctrl+C
+    only if the server then asks to kill it. If it does not, the
+    command keeps running in front of you and you can press Ctrl+C yourself.
+  - **Permission:** whether you are asked before a command runs or a file is written is decided by
+    the server, not by the terminal. When the server asks, the sidebar shows its options (such as
+    **Allow** and **Reject**) plus **Allow always for this session** (which answers its later
+    questions with "allow" until the agent is restarted) and **Deny** when the server offers no
+    refusal. A server set to allow everything, or with its own allow-list (for example the
+    permission settings of Claude Code), types its commands with no question: you only see the
+    `$ command` row appear. To run with a stricter mode, configure the server itself (for
+    **Custom**, through its command and arguments).
+  - **Files:** the agent may read and write only inside the directory it was started in (the
+    directory of the target terminal at start), and only regular UTF-8 text files of at most
+    8 MiB. FIFOs, devices, directories and larger files are refused with an error; a symbolic
+    link is followed for reading only when it stays inside that directory, and never written
+    through.
+  - **Limits:**
+    - the shell must be bash, zsh or fish style, with a line editor;
+    - the output of full-screen programs (`vim`, `top`, ...) is not captured;
+    - a command with control characters (other than tab and newline) or bidirectional override
+      characters is refused;
+    - the agent waits up to 60 seconds for a free prompt (not busy, nothing typed on the line);
+    - a command that continues on a second line (an open quote, a trailing backslash, the `>`
+      continuation prompt) is not detected as finished.
+  - **Logs:** the terminal writes problems, always, and traces when `OPUSDM_DEBUG=1`, as
+    `[opusdm-terminal:PID] ...` lines on its standard error, wherever that goes for the way the
+    terminal was started. Errors also appear in the sidebar. A command normally shows up in the
+    log only as its length and first 40 characters, and prompts are normally not logged. On a few
+    rare error paths (the session already gone when an event or a sidebar action arrives, nobody
+    reading the sidebar output) the whole text of that event or action, which can hold a prompt,
+    a command or agent text, is written to standard error; with `OPUSDM_DEBUG=1` an event of a
+    replaced session is also traced whole.
 - **Themes:** separate from the Lister and desktop themes. Built in: OpusDM Dark (default), Tango
   Dark, Tango Light, Solarized Dark, Solarized Light, Dracula, Gruvbox Dark, Nord, One Dark and
   Classic Amiga. Add your own as one JSON file per theme in `~/.config/opusdm/terminal-themes/`

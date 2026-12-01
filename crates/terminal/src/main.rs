@@ -3,6 +3,7 @@
 //! scrollback and drop of files from a Lister or the desktop.
 
 mod actions;
+mod agent;
 mod cli;
 mod config;
 mod layout;
@@ -18,12 +19,27 @@ mod window;
 use gtk4 as gtk;
 use gtk::prelude::*;
 
-/// Style of the panes: the focused one of a split tab gets an outline.
+/// Style of the panes (the focused one of a split tab gets an outline) and
+/// of the agent sidebar.
 const TERMINAL_CSS: &str = "
 .term-pane { border: 1px solid transparent; }
 .term-pane.focused { border-color: #3daee9; }
 window.opusdm-terminal notebook > header tab { padding: 2px 6px; min-height: 0; }
 window.opusdm-terminal notebook > header tab button { min-height: 0; min-width: 0; padding: 0; }
+.agent-sidebar-handle { background: transparent; }
+.agent-sidebar-handle:hover, .agent-sidebar-handle.dragging { background: alpha(#3daee9, 0.35); }
+.agent-sidebar { border-left: 1px solid alpha(currentColor, 0.25); padding: 6px; }
+.agent-sidebar .agent-conversation { padding: 4px; }
+.agent-sidebar .agent-user { background: alpha(#3daee9, 0.15); border-radius: 4px; padding: 4px 6px; }
+.agent-sidebar .agent-error { color: #e74c3c; }
+.agent-sidebar .agent-waiting { font-style: italic; opacity: 0.8; }
+.agent-sidebar .agent-permission { border: 1px solid alpha(#f39c12, 0.6); border-radius: 4px; padding: 4px 6px; }
+.agent-sidebar .agent-input { padding: 4px; }
+.agent-sidebar .agent-thought { opacity: 0.7; font-style: italic; }
+.agent-sidebar .agent-note { opacity: 0.8; font-size: smaller; }
+.agent-sidebar .agent-command, .agent-command { font-family: monospace; }
+.agent-sidebar button.agent-command-button { min-height: 0; min-width: 0; padding: 0 4px; font-size: smaller; }
+.agent-sidebar textview.agent-markdown, .agent-sidebar textview.agent-markdown > text { background: transparent; }
 ";
 
 /// Load the shared OpusDM look (theme mode, fonts) plus the terminal style.
@@ -43,6 +59,37 @@ fn main() -> gtk::glib::ExitCode {
     if options.help {
         println!("{}", cli::USAGE);
         return gtk::glib::ExitCode::SUCCESS;
+    }
+
+    // The helper typed by the agent: no window, no GTK, just the socket.
+    if let Some((id, socket, code)) = &options.agent_done {
+        return match agent::done::send_done(socket, *id, *code) {
+            Ok(()) => gtk::glib::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("opusdm-terminal: {e}");
+                gtk::glib::ExitCode::FAILURE
+            }
+        };
+    }
+
+    // The MCP server the agent's engine starts: no window, no GTK, JSON-RPC on
+    // stdio and the private socket to the running terminal.
+    if let Some(socket) = &options.agent_mcp {
+        let token = match std::env::var(agent::mcp_helper::TOKEN_ENV) {
+            Ok(token) if !token.is_empty() => token,
+            _ => {
+                opusdm_ipc::err_log!("opusdm-terminal", "--agent-mcp: {} is missing or empty", agent::mcp_helper::TOKEN_ENV);
+                return gtk::glib::ExitCode::FAILURE;
+            }
+        };
+        let relay = std::sync::Arc::new(agent::mcp_socket::SocketRelay { socket: socket.clone(), token });
+        return match agent::mcp_helper::run_helper(relay) {
+            Ok(()) => gtk::glib::ExitCode::SUCCESS,
+            Err(e) => {
+                opusdm_ipc::err_log!("opusdm-terminal", "--agent-mcp: {e}");
+                gtk::glib::ExitCode::FAILURE
+            }
+        };
     }
 
     // Every launch is its own process with its own window, like the other
