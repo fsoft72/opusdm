@@ -161,7 +161,7 @@ accepted; a hello at start-up would only prove the helper started, and a
 rejected server would never fall back). It sends it once; a failed hello is
 logged and every later call answers `isError`. The real engine asks for the
 list within milliseconds of `session/new`. If no valid `hello` arrives within a few seconds
-(constant, about 10 s) of the moment Claude Code is expected to start its MCP
+(constant `HELLO_TIMEOUT`, 15 s) of the moment Claude Code is expected to start its MCP
 servers, the terminal:
 
 1. `err_log!`s it and shows an error row in the sidebar ("the run in
