@@ -110,6 +110,32 @@ const TURN_CHECK_ITERATIONS: u32 = 100;
 /// Log tag of this module.
 const TAG: &str = "opusdm-terminal";
 
+/// Whether this sidebar session already fell back to running without the
+/// run in terminal MCP tool. The automatic restart happens once; a manual
+/// Restart tries the tool again.
+#[derive(Debug, Default)]
+pub struct McpFallback {
+    /// True after the automatic restart without MCP.
+    off: bool,
+}
+
+impl McpFallback {
+    /// The helper never said hello. True: restart without MCP now (the
+    /// first time only).
+    pub fn on_missing(&mut self) -> bool {
+        if self.off { return false; }
+        self.off = true;
+        true
+    }
+
+    /// The owner restarted the agent: re-arm the fallback and return the
+    /// `mcp_allowed` value for the restart (always true).
+    pub fn manual_restart(&mut self) -> bool {
+        self.off = false;
+        true
+    }
+}
+
 /// What a permission answer sends back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
@@ -377,6 +403,8 @@ pub struct Session {
     /// The owner's pick waiting for the server: saved once the options show
     /// it in use, dropped on a `ConfigError` or a new session.
     pending_pick: RefCell<Option<(OptionKind, String)>>,
+    /// Whether the session already fell back to running without MCP.
+    mcp_fallback: RefCell<McpFallback>,
     /// Clones of the receivers of the two loops, closed by `shutdown`.
     events_rx: async_channel::Receiver<AgentEvent>,
     output_rx: async_channel::Receiver<SidebarOutput>,
@@ -419,6 +447,7 @@ pub fn start(shared: &Rc<Shared>, window: &gtk::ApplicationWindow, sidebar: &Rc<
         config_options: RefCell::new(Vec::new()),
         restore: RefCell::new(Restore::default()),
         pending_pick: RefCell::new(None),
+        mcp_fallback: RefCell::new(McpFallback::default()),
         events_rx: events_rx.clone(),
         output_rx: output_rx.clone(),
         closed: Cell::new(false),
@@ -562,7 +591,10 @@ impl Session {
                 }
                 self._send(AgentCommand::Cancel);
             }
-            SidebarOutput::Restart => self._restart(),
+            SidebarOutput::Restart => {
+                let mcp_allowed = self.mcp_fallback.borrow_mut().manual_restart();
+                self._restart(mcp_allowed, "Restarting the agent");
+            }
             SidebarOutput::Permission { id, key } => self._answer_permission(id, &key),
             SidebarOutput::SetConfig { config_id, value } => self._pick_config(config_id, value),
         }
@@ -634,7 +666,9 @@ impl Session {
     }
 
     /// Replace the session with a new one (same window, new server).
-    fn _restart(&self) {
+    /// `mcp_allowed` false starts it without the run in terminal tool;
+    /// `note` is the row that tells the owner.
+    fn _restart(&self, mcp_allowed: bool, note: &str) {
         let config = self.shared.config().agent;
         let cwd = _start_cwd(&self.sidebar);
         let mut handle = self.handle.borrow_mut();
@@ -646,12 +680,10 @@ impl Session {
         self.flow.borrow_mut().restarting(!config.resolved().0.trim().is_empty());
         self._end_turn_ui();
         self._forget_slots("the agent was restarted");
-        self.sidebar.append_note("Restarting the agent");
+        self.sidebar.append_note(note);
         opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
         *self.prompt_context.borrow_mut() = PromptContext::new(config.server);
-        // A manual Restart (or a server change) tries the run_in_terminal
-        // MCP tool again.
-        handle.restart(&config, cwd, true);
+        handle.restart(&config, cwd, mcp_allowed);
     }
 
     /// Move the file root of the agent to the active shell directory `dir`
@@ -754,10 +786,28 @@ impl Session {
                 self.sidebar.append_error(&message);
             }
             AgentEvent::Terminal(request) => self._on_terminal(request),
-            // Shown (and the restart without MCP done) by the sidebar wiring
-            // that comes next; for now it is only logged.
-            AgentEvent::McpUnavailable { message, restart } => opusdm_ipc::err_log!(TAG, "agent: run_in_terminal unavailable (restart {restart}), not shown yet: {message}"),
+            AgentEvent::McpUnavailable { message, restart } => self._on_mcp_unavailable(&message, restart),
         }
+    }
+
+    /// The run in terminal tool is not available. `restart` false: the
+    /// session already runs without it, only tell the owner. `restart`
+    /// true: the helper never said hello, so this session has no working
+    /// command tool; restart it without MCP, once per sidebar session.
+    /// A prompt typed before this point is not re-sent: the prompt state is
+    /// reset like a manual restart and the error row tells the owner.
+    fn _on_mcp_unavailable(&self, message: &str, restart: bool) {
+        opusdm_ipc::err_log!(TAG, "agent: run_in_terminal unavailable (restart {restart}): {message}");
+        if !restart {
+            self.sidebar.append_error(message);
+            return;
+        }
+        if !self.mcp_fallback.borrow_mut().on_missing() {
+            opusdm_ipc::err_log!(TAG, "agent: run_in_terminal missing again after the fallback restart, not restarting a second time");
+            return;
+        }
+        self.sidebar.append_error(message);
+        self._restart(false, "Restarting the agent without the run in terminal tool");
     }
 
     /// A status change: a new session or a disconnection ends what was
@@ -1035,6 +1085,16 @@ mod tests {
         assert_eq!(keys, ["ok", ALLOW_ALWAYS_KEY, DENY_KEY]);
         let keys: Vec<String> = permission_buttons(&[choice("no", "Reject", false)]).into_iter().map(|b| b.key).collect();
         assert_eq!(keys, ["no"]);
+    }
+
+    #[test]
+    fn the_fallback_happens_once_and_a_manual_restart_rearms_it() {
+        let mut fallback = McpFallback::default();
+        assert!(fallback.on_missing(), "the first missing helper restarts the session");
+        assert!(!fallback.on_missing(), "never a second automatic restart");
+        assert!(fallback.manual_restart(), "a manual restart allows MCP again");
+        assert!(fallback.on_missing(), "after a manual restart the fallback is armed again");
+        assert!(!fallback.on_missing());
     }
 
     #[test]
