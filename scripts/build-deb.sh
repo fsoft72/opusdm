@@ -120,7 +120,7 @@ Architecture: $ARCH
 Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
 Installed-Size: $INSTALLED_SIZE
 Depends: $SHLIBS
-Recommends: openbox, picom, wlr-randr, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Recommends: openbox, picom, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
 Homepage: https://github.com/fsoft72/opusdm
 Description: OpusDM desktop environment and file manager
  OpusDM is a desktop made of a hub, the Lister file manager, a panel and a

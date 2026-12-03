@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{allocator::dmabuf::Dmabuf, renderer::utils::with_renderer_surface_state},
-    delegate_output, delegate_seat,
+    delegate_fractional_scale, delegate_output, delegate_seat, delegate_viewporter,
     desktop::{layer_map_for_output, utils::send_frames_surface_tree, PopupManager, Space, Window},
     input::{
         keyboard::{KeyboardHandle, Keycode},
@@ -25,7 +25,9 @@ use smithay::{
     utils::{IsAlive, Logical, Point, Serial, SERIAL_COUNTER},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
+        compositor::with_states,
         dmabuf::{DmabufState, ImportNotifier},
+        fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState},
         foreign_toplevel_list::ForeignToplevelHandle,
         output::{OutputHandler, OutputManagerState},
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
@@ -34,6 +36,7 @@ use smithay::{
             xdg::{decoration::XdgDecorationState, XdgShellState},
         },
         shm::ShmState,
+        viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
         xwayland_shell::XWaylandShellState,
     },
@@ -276,6 +279,12 @@ pub struct State {
     pub xdg_activation_state: XdgActivationState,
     /// `zxdg_decoration_manager_v1`: server side decorations (see `decor`).
     pub xdg_decoration_state: XdgDecorationState,
+    /// The `wp_viewporter` global (crop and scale of a client buffer; the
+    /// renderer reads the viewport of every surface). Owned for the whole run.
+    pub viewporter_state: ViewporterState,
+    /// The `wp_fractional_scale_manager_v1` global. Owned for the whole run;
+    /// the preferred scale of a surface is stored in the surface itself.
+    pub fractional_scale_state: FractionalScaleManagerState,
     /// Colours and metrics of the frame of the decorated windows, read once
     /// at startup from OpusDMTheme (`DecorTheme::load`).
     pub decor_theme: DecorTheme,
@@ -450,6 +459,8 @@ impl State {
         let layer_shell_state = WlrLayerShellState::new::<State>(display);
         let xdg_activation_state = XdgActivationState::new::<State>(display);
         let xdg_decoration_state = XdgDecorationState::new::<State>(display);
+        let viewporter_state = ViewporterState::new::<State>(display);
+        let fractional_scale_state = FractionalScaleManagerState::new::<State>(display);
         let shm_state = ShmState::new::<State>(display, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<State>(display);
         let mut seat_state = SeatState::new();
@@ -482,6 +493,8 @@ impl State {
             layer_shell_state,
             xdg_activation_state,
             xdg_decoration_state,
+            viewporter_state,
+            fractional_scale_state,
             decor_theme: DecorTheme::load(),
             title_layout: TitleLayout::parse(&CompositorConfig::default().title_layout),
             frame_pointer: FramePointer::default(),
@@ -958,6 +971,7 @@ impl State {
         }
         self.usable_area_changed(&before);
         self.drop_retired_output_globals();
+        self.refresh_preferred_scales();
         let hidden = self.hidden_layers.len();
         self.hidden_layers.retain(|h| h.layer.alive());
         if self.hidden_layers.len() != hidden {
@@ -1087,6 +1101,21 @@ impl OutputHandler for State {
 }
 
 delegate_output!(State);
+delegate_viewporter!(State);
+
+impl FractionalScaleHandler for State {
+    /// A client asked for the fractional scale of `surface`: it gets the
+    /// scale of the primary output at once (the compositor sets scale 1 on
+    /// every output for now, so this is 1.0). The surface keeps the value,
+    /// so nothing is lost when the client's object is created late.
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.outputs.primary().current_scale().fractional_scale();
+        opusdm_ipc::debug_log!(LOG_TAG, "fractional scale: surface gets preferred scale {scale}");
+        with_states(&surface, |states| with_fractional_scale(states, |fractional| fractional.set_preferred_scale(scale)));
+    }
+}
+
+delegate_fractional_scale!(State);
 
 #[cfg(test)]
 mod tests {

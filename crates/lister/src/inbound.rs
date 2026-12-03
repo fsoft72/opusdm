@@ -146,6 +146,7 @@ impl Ui {
         self.report_cache();
         self.update_status();
         opusdm_ui::apply_theme_mode(self.hub.settings.borrow().appearance.theme_mode);
+        opusdm_ui::apply_title_height(self.hub.settings.borrow().appearance.title_height_px());
         self.update_css_for_colors();
         self.view.icon_field.set_icon_set(self.hub.settings.borrow().theme.icon_set.clone());
         // Auto-refresh may have just been switched on or off.

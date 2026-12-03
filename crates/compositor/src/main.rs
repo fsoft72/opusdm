@@ -20,6 +20,7 @@ mod menu;
 mod opacity;
 mod outputs;
 mod protocols;
+mod scale;
 mod selection;
 mod shell;
 mod snap;

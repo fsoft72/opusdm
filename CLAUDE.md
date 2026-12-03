@@ -61,4 +61,4 @@ build passed, clippy passed. The bug was found by the user, a day later.
 ## Project conventions
 
 - Keep `CHANGES.md` updated for every change (what was NOT verified too).
-- Commit only the files you changed; never push.
+- Commit only the files you changed, and always `git push` right after every commit.

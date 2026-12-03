@@ -33,7 +33,7 @@ pub use reference_picker::{browsed_line, function_dropdown, selected_function, R
 pub use requester::{branded_markup, list_lines, requester, requester_branded, requester_entry, requester_entry_selecting, requester_list, requester_rich, LIST_MAX_NAMES};
 pub use screen::{list_monitors, MonitorRect, watch_layout, watch_monitors, watch_screen_size};
 pub use shell::DialogShell;
-pub use theme_mode::{app_css, apply_theme_mode, chrome_css, install_app_css, ACCENT_COLOR_NAME};
+pub use theme_mode::{app_css, apply_theme_mode, chrome_css, install_app_css, title_bar_css, ACCENT_COLOR_NAME, apply_title_height};
 pub use version::VERSION;
 pub use window_icon::set_app_window_icon;
 pub use x11::{retry_after_map, with_x11, x11_window_id, wrapped_desktop, x11_sync, X11Error, PLACEMENT_RETRY_MS, X11};

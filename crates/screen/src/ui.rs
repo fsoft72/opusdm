@@ -28,7 +28,8 @@ const SNAP_SCREEN_PX: f64 = 12.0;
 /// Tag of the log lines.
 const APP_TAG: &str = "opusdm-screen";
 /// Scales offered in the Scale list (the current one is added when missing).
-const SCALES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// 0.50 / 0.67 / 0.75 / 0.80 make things look 200% / 150% / 133% / 125% as large.
+const SCALES: [f64; 8] = [0.5, 1.0 / 1.5, 0.75, 0.8, 1.0, 1.25, 1.5, 2.0];
 /// Text of the Rate list entry that lets `xrandr` choose.
 const AUTO_RATE: &str = "Automatic";
 /// What a worker task reports when it panicked.
@@ -44,7 +45,7 @@ struct Drag {
 struct Ui {
     window: gtk::ApplicationWindow,
     session: RefCell<Session<SharedBackend>>,
-    /// Set while `xrandr` or `wlr-randr` runs on a worker thread: every
+    /// Set while the backend runs on a worker thread: every
     /// control waits.
     busy: Cell<bool>,
     /// The user closed the window while a layout was pending or a command
@@ -153,9 +154,10 @@ fn rate_text(rate: f64) -> String {
     format!("{rate:.2} Hz")
 }
 
-/// The text of a scale.
+/// The text of a scale: the factor and how large things look with it
+/// (0.80x is 125%, 2.00x is 50%).
 fn scale_text(scale: f64) -> String {
-    format!("{scale:.2}x")
+    format!("{scale:.2}x ({:.0}%)", 100.0 / scale)
 }
 
 /// Build and show the Screens window on `session`.
@@ -216,7 +218,7 @@ fn build(app: &gtk::Application, session: Session<SharedBackend>) {
     root.append(&ui.area);
 
     // Panel of the selected monitor.
-    ui.scale.set_tooltip_text(Some("Pixels drawn per screen pixel: 2.00x makes everything look smaller, 0.50x larger"));
+    ui.scale.set_tooltip_text(Some("Pixels drawn per screen pixel: 2.00x (50%) makes everything look smaller, 0.50x (200%) larger. On the native session only 1.00x down to 0.25x (100% to 400%) are used"));
     ui.primary.set_tooltip_text(Some("The monitor that gets the panel and new windows"));
     let panel = gtk::Box::new(gtk::Orientation::Vertical, SPACING);
     panel.append(&labeled("Monitor", &ui.pick));
@@ -783,4 +785,25 @@ fn centered_text(cr: &gtk::cairo::Context, text: &str, cx: f64, y: f64, size: f6
     let Ok(extents) = cr.text_extents(text) else { return };
     cr.move_to(cx - extents.width() / 2.0 - extents.x_bearing(), y);
     let _ = cr.show_text(text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scale_is_shown_with_how_large_things_look() {
+        assert_eq!(scale_text(1.0), "1.00x (100%)");
+        assert_eq!(scale_text(0.8), "0.80x (125%)");
+        assert_eq!(scale_text(1.0 / 1.5), "0.67x (150%)");
+        assert_eq!(scale_text(0.5), "0.50x (200%)");
+        assert_eq!(scale_text(2.0), "2.00x (50%)");
+    }
+
+    #[test]
+    fn the_scale_list_has_the_common_larger_sizes() {
+        for wanted in [0.8, 1.0 / 1.5, 0.5] {
+            assert!(SCALES.iter().any(|s| same_rate(*s, wanted)), "{wanted} is in the list");
+        }
+    }
 }

@@ -128,7 +128,7 @@ gdk4-x11).
   (and for `run-native.sh`). Panel, dock and desktop use `gtk4-layer-shell`;
   where layer-shell is missing they stay plain windows.
 - System packages are installed by hand:
-  `sudo apt install libgtk4-layer-shell-dev wlr-randr`.
+  `sudo apt install libgtk4-layer-shell-dev`.
 
 ## Code inventory update (2026-10-10)
 
@@ -141,7 +141,7 @@ New X11 code since the analysis:
 | `crates/hub/src/tray_start.rs` | Minimize + close the first window of a tray app | foreign-toplevel `close` |
 | `crates/hub/src/fullscreen.rs` | Is the desktop covered? | foreign-toplevel `fullscreen` state |
 | `crates/hub/src/screen_hotplug.rs` | RandR events -> reapply `screens.json` | GDK monitor list changes |
-| `crates/screen` | `xrandr` backend | `wlr-randr` backend |
+| `crates/screen` | `xrandr` backend | the native compositor's IPC (`wlr-randr` backend removed 2026-12-03) |
 | `crates/input-config` | `xinput`/`xset` backend | not portable (compositor config), message |
 | `crates/shot/src/capture.rs` | `GetImage` on the root | `grim` (wlr-screencopy), portal fallback |
 | `crates/snap` | Edge snapping of other windows | impossible for a client; the compositor snaps natively. Off on Wayland |
@@ -175,8 +175,9 @@ Each step is one or more commits; X11 is tested after each one.
 ## What works where (2026-10-10)
 
 One binary, chosen at run time (`opusdm_ipc::session`). Build and run time
-need `libgtk4-layer-shell` (on X11 too); `wlr-randr` is needed on other Wayland compositors
-for the screen settings.
+need `libgtk4-layer-shell` (on X11 too). Since 2026-12-03 the GlobalShortcuts portal
+hotkeys and the `wlr-randr` screen backend are gone: OpusDM supports only X11 and its
+native session.
 
 | Feature | X11 | Native compositor | KDE Plasma | GNOME |
 |---|---|---|---|---|
@@ -184,7 +185,7 @@ for the screen settings.
 | Borderless button banks (saved position) | EWMH | layer shell, Alt+drag | layer shell, Alt+drag | plain windows |
 | Tasklist, pager, desktop switch | EWMH | the compositor's private IPC (windows with pid, geometry and desktop, move to desktop) | no (KDE protocols) | no |
 | Full screen pause, Start in Tray | EWMH | the compositor's private IPC | no | no |
-| Global hotkeys | `XGrabKey` | the compositor's private IPC (`hotkeys/set`) | GlobalShortcuts portal | GlobalShortcuts portal |
+| Global hotkeys | `XGrabKey` | the compositor's private IPC (`hotkeys/set`) | no | no |
 | Screen settings, hot plug | `xrandr` | the compositor's IPC (`crates/screen` `Kind::Native`) | no | no |
 | Input settings | `xinput`, `setxkbmap`, `xset` | the native compositor (IPC) | no | no |
 | Screenshots | `GetImage` | wlr-screencopy | no | no |
@@ -193,6 +194,7 @@ for the screen settings.
 | Launch focus | startup notification | not needed (the compositor focuses new windows) | - | - |
 | Number of virtual desktops | EWMH | compositor config | - | - |
 | Window opacity (picom) | yes | no | no | no |
+| Fractional scale (`wp_fractional_scale`, `wp_viewporter`) | no (`xrandr --scale`) | yes, per output (Wayland scale 1 to 4) | compositor's own | compositor's own |
 
 Known gaps on other Wayland compositors (generic wlroots path via foreign-toplevel,
 ext-workspace and `wlr-randr`, unsupported; not the native compositor, which
@@ -203,6 +205,25 @@ screen window on another workspace also pauses the background.
 
 Testing: `./run-native.sh` (the native compositor in a window); `crates/wayland/examples/watch.rs` prints the windows and
 workspaces, `examples/screenshot.rs` saves every output.
+
+## Fractional scale (native compositor)
+
+The compositor serves `wp_fractional_scale_manager_v1` and `wp_viewporter`. The
+scale of an output is the `scale` of its monitor in the layout (`screens.json`,
+`outputs/apply`), which is the `xrandr --scale` factor: Wayland scale 1.5 is
+`0.6667` there (1/1.5), 2 is `0.5`. Allowed: Wayland scale 1 to 4 (anything else
+is logged and scale 1 is used). The logical size of the output is its mode
+divided by the scale (rounded up): 1920x1080 at 1.5 is 1280x720, and windows,
+panel, dock and the pointer live in logical pixels. Clients are told the
+scale of their output in 1/120 (`preferred_scale`, kept up to date by
+`State::refresh`); clients that only know integer scales get the rounded up
+`wl_output` scale and are scaled down. The compositor drawn parts (title
+bars, menus, switcher) are drawn at the largest output scale rounded up, so
+they stay sharp. Screen captures (screenshots and screen sharing) are
+at the logical size of the output. `layout::FRACTIONAL_SCALE_DRAWN` switches
+the feature off (a scale is then refused as before). The Settings screen
+window lists 0.5 and 0.75 (Wayland 2 and 1.33) and any other value already in
+the layout; there is no 1.5 entry in its list yet.
 
 ## Native compositor (opusdm-compositor)
 

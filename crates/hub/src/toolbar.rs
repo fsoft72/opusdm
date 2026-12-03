@@ -221,6 +221,7 @@ fn build_ui(
     let initial_settings = config.settings;
     crate::background::install(&initial_settings.theme.background);
     opusdm_ui::apply_theme_mode(initial_settings.appearance.theme_mode);
+    opusdm_ui::apply_title_height(initial_settings.appearance.title_height_px());
     // Before the panel is attached: its bars read the look when built.
     opusdm_panel::set_hub_look(&initial_settings.hub);
 
@@ -276,7 +277,6 @@ fn build_ui(
     if let Some(d) = display.as_ref() {
         let (app, widgets) = (app.clone(), widgets.clone());
         opusdm_ui::watch_monitors(d, move |rects| {
-            crate::screen_hotplug::monitors_changed();
             reconcile_desktop_windows(&app, &widgets, rects);
         });
     }
@@ -479,7 +479,10 @@ fn apply_event(widgets: &Rc<Widgets>, ev: HubEvent) {
         HubEvent::OpenBankManager => open_bank_manager(widgets),
         HubEvent::LeftOutAdd(paths) => update_leftout(widgets, |left| left.add(&paths)),
         HubEvent::LeftOutRemove(paths) => update_leftout(widgets, |left| left.remove(&paths)),
-        HubEvent::AppearanceChanged(appearance) => opusdm_ui::apply_theme_mode(appearance.theme_mode),
+        HubEvent::AppearanceChanged(appearance) => {
+            opusdm_ui::apply_theme_mode(appearance.theme_mode);
+            opusdm_ui::apply_title_height(appearance.title_height_px());
+        }
         HubEvent::DesktopSettingsChanged(ds) => apply_desktop_settings(widgets, ds),
         HubEvent::JobUpdate { job_id, current_file, files_done, files_total, file_bytes_done, file_bytes_total } => {
             widgets.progress_window.update(job_id, &current_file, files_done, files_total, file_bytes_done, file_bytes_total);

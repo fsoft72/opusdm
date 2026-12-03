@@ -85,6 +85,8 @@ struct Frame {
     damage: OutputDamageTracker,
     /// Size `damage` was built for.
     damage_size: Size<i32, Physical>,
+    /// Output scale `damage` was built for.
+    damage_scale: f64,
     /// Cursor last applied to the host window.
     host_cursor: Option<HostCursor>,
     /// Rate limit of the frame error logs.
@@ -131,6 +133,7 @@ pub fn run(args: &Args, xwayland: bool) -> Result<(), String> {
     let mut frame = Frame {
         damage: OutputDamageTracker::new(size, f64::from(DRAW_SCALE), RENDER_TRANSFORM),
         damage_size: size,
+        damage_scale: f64::from(DRAW_SCALE),
         backend,
         host_cursor: None,
         errors: ErrorThrottle::default(),
@@ -368,9 +371,11 @@ fn _render(frame: &mut Frame, state: &mut State) {
         frame.host_cursor = Some(host_cursor);
     }
     let size = frame.backend.window_size();
-    if size != frame.damage_size {
-        frame.damage = OutputDamageTracker::new(size, f64::from(DRAW_SCALE), RENDER_TRANSFORM);
+    let scale = state.outputs.primary().current_scale().fractional_scale();
+    if size != frame.damage_size || scale != frame.damage_scale {
+        frame.damage = OutputDamageTracker::new(size, scale, RENDER_TRANSFORM);
         frame.damage_size = size;
+        frame.damage_scale = scale;
     }
     let Frame { backend, damage, errors, presented, scene, capture_arrow, .. } = frame;
     let parts = scene.parts(state, errors);
@@ -427,8 +432,9 @@ fn _render_window(
             }
         };
         let output = state.outputs.primary();
-        let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, output, errors);
-        elements.extend(scene_elements(renderer, state, output, parts, errors));
+        let scale = output.current_scale().fractional_scale();
+        let mut elements: Vec<SceneElement<GlesRenderer>> = cursor_elements(renderer, state, output, errors, scale);
+        elements.extend(scene_elements(renderer, state, output, parts, errors, scale));
         match damage.render_output(renderer, &mut framebuffer, age, &elements, CLEAR_COLOR) {
             Ok(result) => result.damage.cloned(),
             Err(e) => {

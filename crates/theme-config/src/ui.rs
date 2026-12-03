@@ -311,6 +311,9 @@ pub struct AppearanceSection {
     type_indicators: gtk::CheckButton,
     monospace_list: gtk::CheckButton,
     theme_window: gtk::CheckButton,
+    /// Not edited here (a preference of the Desktop tab): kept so a theme
+    /// draft round-trips it untouched.
+    title_height: u32,
 }
 
 impl AppearanceSection {
@@ -329,7 +332,7 @@ impl AppearanceSection {
             root.append(c);
         }
 
-        Self { root, type_indicators, monospace_list, theme_window }
+        Self { root, type_indicators, monospace_list, theme_window, title_height: initial.title_height }
     }
 
     /// The appearance the checkboxes describe. `theme_mode` is supplied by the
@@ -340,6 +343,7 @@ impl AppearanceSection {
             monospace_list: self.monospace_list.is_active(),
             theme_window: self.theme_window.is_active(),
             theme_mode,
+            title_height: self.title_height,
         }
     }
 }
@@ -349,12 +353,13 @@ impl AppearanceSection {
 pub struct ThemeModeSection {
     pub root: gtk::Box,
     dropdown: gtk::DropDown,
+    title_height: gtk::SpinButton,
 }
 
 impl ThemeModeSection {
-    pub fn new(initial: opusdm_ipc::ThemeMode) -> Self {
+    pub fn new(initial: opusdm_ipc::ThemeMode, initial_title_height: u32) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let heading = opusdm_ui::section_heading("LIGHT / DARK");
+        let heading = opusdm_ui::section_heading("LIGHT / DARK, TITLE BAR");
         root.append(&heading);
 
         let dropdown = gtk::DropDown::from_strings(&["Light", "Dark"]);
@@ -368,7 +373,30 @@ impl ThemeModeSection {
         row.append(&dropdown);
         root.append(&row);
 
-        Self { root, dropdown }
+        let (lo, hi) = opusdm_ipc::TITLE_HEIGHT_RANGE;
+        let title_height = gtk::SpinButton::with_range(f64::from(lo), f64::from(hi), 1.0);
+        title_height.set_value(f64::from(initial_title_height.clamp(lo, hi)));
+        title_height.set_tooltip_text(Some("Height of the title bar of the OpusDM windows, in pixels"));
+        let height_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let height_name = gtk::Label::new(Some("Title bar (px)"));
+        height_name.set_xalign(0.0);
+        height_name.set_size_request(90, -1);
+        height_row.append(&height_name);
+        height_row.append(&title_height);
+        root.append(&height_row);
+
+        Self { root, dropdown, title_height }
+    }
+
+    /// Call `f` with the new title bar height whenever the spin button
+    /// changes, so the settings window itself can preview it live.
+    pub fn connect_title_height_changed(&self, f: impl Fn(u32) + 'static) {
+        self.title_height.connect_value_changed(move |spin| f(spin.value_as_int().max(0) as u32));
+    }
+
+    /// The title bar height the spin button shows, in pixels.
+    pub fn title_height(&self) -> u32 {
+        self.title_height.value_as_int().max(0) as u32
     }
 
     /// Call `f` with the new mode whenever the drop-down changes, so the
@@ -525,7 +553,7 @@ mod tests {
         if gtk::init().is_err() {
             return;
         }
-        let s = ThemeModeSection::new(ThemeMode::Light);
+        let s = ThemeModeSection::new(ThemeMode::Light, 24);
         assert_eq!(s.value(), ThemeMode::Light);
         s.set_mode_for_test(ThemeMode::Dark);
         assert_eq!(s.value(), ThemeMode::Dark);

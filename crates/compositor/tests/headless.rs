@@ -2978,6 +2978,22 @@ fn the_clipboard_goes_to_the_client_that_takes_the_keyboard() {
 }
 
 #[test]
+fn the_viewporter_global_is_advertised() {
+    let comp = Compositor::start();
+    let a = TestClient::new(&comp);
+    assert!(a.has_global("wp_viewporter"), "wp_viewporter is advertised");
+}
+
+#[test]
+fn a_surface_gets_the_preferred_scale_of_its_output() {
+    let comp = Compositor::start();
+    let mut a = TestClient::new(&comp);
+    assert!(a.has_global("wp_fractional_scale_manager_v1"), "wp_fractional_scale_manager_v1 is advertised");
+    let wa = a.map_toplevel((400, 300));
+    assert_eq!(a.preferred_scale(&wa), Some(120), "scale 1 is 120 / 120");
+}
+
+#[test]
 fn the_primary_selection_goes_to_the_client_that_takes_the_keyboard() {
     let comp = Compositor::start();
     let mut a = TestClient::new(&comp);
@@ -3780,6 +3796,33 @@ fn a_bad_layout_returns_errors_and_keeps_an_output_on() {
     let mut c = TestClient::new(&comp);
     let w = c.map_toplevel((400, 300));
     assert!(c.wait_frame(&w, Duration::from_secs(2)), "still drawing");
+}
+
+#[test]
+fn an_output_at_scale_one_and_a_half_has_a_smaller_logical_size_and_clients_are_told() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    assert_eq!(c.preferred_scale(&w), Some(120));
+    let scaled = edited_layout(&comp, "HEADLESS-1", |m| m["scale"] = json!(1.0 / 1.5));
+    let reply = ipc_request(&comp, "outputs/apply", json!({"layout": scaled}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    let outputs = debug_outputs(&comp, json!({}))["outputs"].as_array().cloned().expect("outputs");
+    assert_eq!(json_rect(&outputs[0]["rect"]), (0, 0, 1280, 720), "1920x1080 at 1.5 is 1280x720 logical: {outputs:?}");
+    c.roundtrip();
+    assert_eq!(c.preferred_scale(&w), Some(180), "the window is told 1.5 (180 / 120)");
+    assert_eq!(layout_config(&comp, "HEADLESS-1")["mode"], json!([1920, 1080]), "the mode is unchanged");
+}
+
+#[test]
+fn a_scale_outside_one_to_four_is_refused_and_scale_one_is_used() {
+    let comp = Compositor::start();
+    for bad in [2.0, 0.2] {
+        let layout = edited_layout(&comp, "HEADLESS-1", |m| m["scale"] = json!(bad));
+        let reply = ipc_request(&comp, "outputs/apply", json!({"layout": layout}));
+        assert!(reply["errors"].as_array().is_some_and(|e| e.len() == 1), "{reply}");
+        assert_eq!(layout_config(&comp, "HEADLESS-1")["scale"], json!(1.0));
+    }
 }
 
 #[test]
