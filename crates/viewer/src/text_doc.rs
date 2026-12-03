@@ -1,7 +1,8 @@
 //! What the text documents (Markdown and source) share: the search marks, the
-//! syntax colour tags and the dark / light look.
+//! syntax colour tags (made by `opusdm_markdown::tags`) and the dark / light look.
 
-use crate::highlight::Category;
+pub use opusdm_markdown::tags::create_syntax_tags;
+use opusdm_markdown::tags::color_syntax_tags;
 use gtk4 as gtk;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -24,25 +25,6 @@ pub trait TextDoc {
     fn label(&self) -> String;
     /// Give the keyboard focus to the text.
     fn focus(&self);
-}
-
-/// Create the `syn-*` tags of every `Category`, light coloured. Call before
-/// `create_match_tags`, so the search marks win over the colours.
-pub fn create_syntax_tags(buffer: &gtk::TextBuffer) {
-    for category in Category::ALL {
-        buffer.create_tag(Some(category.tag_name()), &[]);
-    }
-    color_syntax_tags(buffer, false);
-}
-
-/// Give the `syn-*` tags the colours of a dark or a light page.
-pub fn color_syntax_tags(buffer: &gtk::TextBuffer, dark: bool) {
-    let colors = if dark { &crate::highlight::DARK_COLORS } else { &crate::highlight::LIGHT_COLORS };
-    let table = buffer.tag_table();
-    for (category, color) in colors {
-        let Some(tag) = table.lookup(category.tag_name()) else { continue };
-        tag.set_foreground(Some(color));
-    }
 }
 
 /// Create the tags of the search marks; created last, they win over the others.
