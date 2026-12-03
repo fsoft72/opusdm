@@ -51,6 +51,7 @@ fn build_editor_only(app: &gtk::Application) {
     let IconSetId::Custom(active_slug) = &settings.theme.icon_set;
     opusdm_ui::register_theme_fonts(active_slug);
     opusdm_ui::apply_theme_mode(settings.appearance.theme_mode);
+    opusdm_ui::apply_title_height(settings.appearance.title_height_px());
     let provider = gtk::CssProvider::new();
     provider.load_from_data(&format!("{}{}", opusdm_ui::chrome_css(settings.appearance.theme_mode), opusdm_ui::ui_look_css(&settings)));
     gtk::style_context_add_provider_for_display(
@@ -83,7 +84,7 @@ impl Sections {
     fn read(&self) -> (opusdm_ipc::Settings, opusdm_ipc::DesktopSettings) {
         let prefs = opusdm_ipc::Settings {
             theme: opusdm_ipc::Theme { background: self.bg.read(), ..Default::default() },
-            appearance: opusdm_ipc::Appearance { theme_mode: self.theme_mode.value(), ..Default::default() },
+            appearance: opusdm_ipc::Appearance { theme_mode: self.theme_mode.value(), title_height: self.theme_mode.title_height(), ..Default::default() },
             behavior: self.behavior.read(),
             ..Default::default()
         };
@@ -227,7 +228,8 @@ fn build_desktop_page(
     look_css: &str,
 ) -> DesktopTab {
     let page = page_box();
-    let theme_mode = Rc::new(ui::ThemeModeSection::new(settings.appearance.theme_mode));
+    let theme_mode = Rc::new(ui::ThemeModeSection::new(settings.appearance.theme_mode, settings.appearance.title_height));
+    theme_mode.connect_title_height_changed(opusdm_ui::apply_title_height);
     {
         let chrome = chrome.clone();
         let look_css = look_css.to_string();
@@ -332,6 +334,7 @@ fn build_window(app: &gtk::Application) {
     opusdm_ui::register_theme_fonts(active_slug);
     let look_css = opusdm_ui::ui_look_css(&settings_data);
     opusdm_ui::apply_theme_mode(settings_data.appearance.theme_mode);
+    opusdm_ui::apply_title_height(settings_data.appearance.title_height_px());
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)

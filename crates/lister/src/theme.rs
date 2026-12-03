@@ -339,6 +339,7 @@ mod tests {
                 monospace_list: true,
                 theme_window: true,
                 theme_mode: opusdm_ipc::ThemeMode::default(),
+                title_height: opusdm_ipc::DEFAULT_TITLE_HEIGHT,
             },
             behavior: Default::default(),
             fonts: opusdm_ipc::look::Fonts {

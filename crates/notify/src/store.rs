@@ -67,12 +67,15 @@ pub struct Store {
     /// Oldest first.
     open: Vec<Open>,
     config: Config,
+    /// The screen is locked (the hub said so): every notification goes to
+    /// the history, critical ones too, and no popup is shown. Not saved.
+    locked: bool,
 }
 
 impl Store {
     /// An empty store with `config`.
     pub fn new(config: Config) -> Self {
-        Store { last_id: 0, open: Vec::new(), config }
+        Store { last_id: 0, open: Vec::new(), config, locked: false }
     }
 
     /// The settings.
@@ -82,6 +85,9 @@ impl Store {
 
     /// Where `n` goes under the current settings.
     pub fn route(&self, n: &Notification) -> Route {
+        if self.locked {
+            return if n.transient { Route::Drop } else { Route::HistoryOnly };
+        }
         let held_back = self.config.dnd || self.config.is_muted(&n.app_name);
         match (n.urgency == Urgency::Critical, held_back, n.transient) {
             (true, _, transient) | (false, false, transient) => Route::Popup { keep: !transient },
@@ -163,6 +169,14 @@ impl Store {
     pub fn set_dnd(&mut self, on: bool) -> bool {
         if self.config.dnd == on { return false; }
         self.config.dnd = on;
+        true
+    }
+
+    /// The screen was locked (`true`) or unlocked; `false` when nothing
+    /// changed. While locked nothing pops up (see [`Store::route`]).
+    pub fn set_locked(&mut self, on: bool) -> bool {
+        if self.locked == on { return false; }
+        self.locked = on;
         true
     }
 
@@ -356,6 +370,23 @@ mod tests {
         assert!(gone[0].had_popup);
         assert!(s.get(t).is_some());
         assert!(s.state().history.is_empty());
+    }
+
+    #[test]
+    fn nothing_pops_up_while_locked_and_the_history_keeps_it() {
+        let mut s = Store::new(Config::default());
+        assert!(s.set_locked(true));
+        assert!(!s.set_locked(true));
+        assert_eq!(s.route(&note("mail")), Route::HistoryOnly);
+        assert_eq!(s.route(&critical("battery")), Route::HistoryOnly, "not even a critical one");
+        assert_eq!(s.route(&transient("vol")), Route::Drop);
+        let added = s.notify(note("mail"), 0);
+        assert_eq!(added.route, Route::HistoryOnly);
+        assert!(s.set_locked(false));
+        assert_eq!(s.route(&note("mail")), Route::Popup { keep: true });
+        let state = s.state();
+        assert_eq!(state.history.len(), 1, "the held one is in the history after the unlock");
+        assert_eq!(state.unread, 1);
     }
 
     #[test]

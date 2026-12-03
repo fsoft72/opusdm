@@ -294,6 +294,12 @@ pub enum ToHub {
     Invalidate(PathBuf),
     /// Ask the hub to open the button bank manager window. No reply.
     OpenBankManager,
+    /// From `opusdm-lock` (the screen locker, on a connection of its own, not
+    /// registered): the lock screen is shown, or a right password was typed.
+    /// Taken only from the locker process the hub knows (the peer pid of the
+    /// connection); always answered with `ToLister::Locker(HubReply::Ack)`
+    /// once handled.
+    Locker(crate::lock::LockerMsg),
 }
 
 /// Background/text colors for the things a Lister paints: the SOURCE and DEST
@@ -365,7 +371,6 @@ pub enum ThemeMode {
 /// background) - those live in [`crate::theme::Theme`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-#[derive(Default)]
 pub struct Appearance {
     /// Append an `ls -F` style type character (`/ * @ = |`) to each name.
     pub type_indicators: bool,
@@ -376,6 +381,39 @@ pub struct Appearance {
     pub theme_window: bool,
     /// Dark or light GTK theme variant, applied application-wide.
     pub theme_mode: ThemeMode,
+    /// Height in pixels of the title bar of the OpusDM GTK windows. A
+    /// preference like `theme_mode` (a theme does not set it). Use
+    /// [`Appearance::title_height_px`], which clamps it into
+    /// [`TITLE_HEIGHT_RANGE`].
+    pub title_height: u32,
+}
+
+/// Title bar height until the user says otherwise (the height of the
+/// compositor's own title bar).
+pub const DEFAULT_TITLE_HEIGHT: u32 = 24;
+
+/// Smallest and largest title bar height, in pixels.
+pub const TITLE_HEIGHT_RANGE: (u32, u32) = (16, 48);
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            type_indicators: false,
+            monospace_list: false,
+            theme_window: false,
+            theme_mode: ThemeMode::default(),
+            title_height: DEFAULT_TITLE_HEIGHT,
+        }
+    }
+}
+
+impl Appearance {
+    /// The title bar height to actually use, clamped into
+    /// [`TITLE_HEIGHT_RANGE`] so a hand-edited settings file cannot make a
+    /// window unusable.
+    pub fn title_height_px(&self) -> u32 {
+        self.title_height.clamp(TITLE_HEIGHT_RANGE.0, TITLE_HEIGHT_RANGE.1)
+    }
 }
 
 
@@ -400,7 +438,24 @@ pub struct Behavior {
     /// How many directory listings each Lister keeps for instant revisits.
     /// 0 turns the cache off. Clamped by [`CACHE_SIZE_RANGE`] when used.
     pub cache_size: usize,
+    /// Seconds without input before the screen dims (0 = never dim).
+    pub lock_dim_after_secs: u32,
+    /// Seconds without input before the screen locks (0 = never on idle).
+    pub lock_after_secs: u32,
+    /// Lock the screen before the machine suspends.
+    pub lock_on_suspend: bool,
+    /// Seconds after the lock before the screens are switched off (0 = never).
+    pub lock_screen_off_after_secs: u32,
 }
+
+/// Idle seconds before the dim, until the user says otherwise.
+pub const DEFAULT_LOCK_DIM_AFTER_SECS: u32 = 570;
+
+/// Idle seconds before the lock, until the user says otherwise.
+pub const DEFAULT_LOCK_AFTER_SECS: u32 = 600;
+
+/// Seconds after the lock before the screens go off, until the user says otherwise.
+pub const DEFAULT_LOCK_SCREEN_OFF_AFTER_SECS: u32 = 30;
 
 /// Directory listings kept per Lister until the user says otherwise.
 pub const DEFAULT_CACHE_SIZE: usize = 20;
@@ -423,6 +478,10 @@ impl Default for Behavior {
             recursive_filter: false,
             status_format: DEFAULT_STATUS_FORMAT.to_string(),
             cache_size: DEFAULT_CACHE_SIZE,
+            lock_dim_after_secs: DEFAULT_LOCK_DIM_AFTER_SECS,
+            lock_after_secs: DEFAULT_LOCK_AFTER_SECS,
+            lock_on_suspend: true,
+            lock_screen_off_after_secs: DEFAULT_LOCK_SCREEN_OFF_AFTER_SECS,
         }
     }
 }
@@ -618,6 +677,8 @@ pub enum ToLister {
     /// location, which only the Lister (it holds the connections) can run.
     /// `dest_dir` is already resolved by the hub, one message per target.
     RemoteTransfer { op: Op, srcs: Vec<PathBuf>, dest_dir: PathBuf },
+    /// The answer to `ToHub::Locker`, on the locker's own connection.
+    Locker(crate::lock::HubReply),
 }
 
 #[cfg(test)]
@@ -625,6 +686,15 @@ mod tests {
     use super::*;
     use crate::frame::{recv, send};
     use std::io::Cursor;
+
+    #[test]
+    fn behavior_lock_defaults() {
+        let b: Behavior = serde_json::from_str("{}").unwrap();
+        assert_eq!((b.lock_dim_after_secs, b.lock_after_secs, b.lock_on_suspend, b.lock_screen_off_after_secs), (570, 600, true, 30));
+        let old: Behavior = serde_json::from_str(r#"{"auto_refresh":false,"cache_size":5}"#).unwrap();
+        assert_eq!((old.lock_after_secs, old.lock_on_suspend), (600, true));
+        assert_eq!(b, Behavior::default());
+    }
 
     #[test]
     fn secrets_round_trip_as_plain_strings_but_hide_in_debug() {
@@ -870,6 +940,20 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_edited_title_height_is_clamped() {
+        let at = |n| Appearance { title_height: n, ..Appearance::default() }.title_height_px();
+        assert_eq!(at(0), TITLE_HEIGHT_RANGE.0);
+        assert_eq!(at(30), 30);
+        assert_eq!(at(10_000), TITLE_HEIGHT_RANGE.1);
+    }
+
+    #[test]
+    fn an_appearance_json_without_title_height_gets_the_default() {
+        let a: Appearance = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
+        assert_eq!(a.title_height, DEFAULT_TITLE_HEIGHT);
+    }
+
+    #[test]
     fn auto_refresh_is_on_by_default() {
         assert!(Behavior::default().auto_refresh);
     }
@@ -886,6 +970,7 @@ mod tests {
     #[test]
     fn appearance_defaults_to_dark_theme_mode() {
         assert_eq!(Appearance::default().theme_mode, ThemeMode::Dark);
+        assert_eq!(Appearance::default().title_height, DEFAULT_TITLE_HEIGHT);
     }
 
     #[test]
@@ -945,6 +1030,7 @@ mod tests {
                 monospace_list: true,
                 theme_window: true,
                 theme_mode: ThemeMode::Light,
+                title_height: DEFAULT_TITLE_HEIGHT,
             },
             behavior: Behavior {
                 auto_refresh: false,
@@ -952,6 +1038,10 @@ mod tests {
                 recursive_filter: true,
                 status_format: "%f files, %b".to_string(),
                 cache_size: 7,
+                lock_dim_after_secs: 60,
+                lock_after_secs: 120,
+                lock_on_suspend: false,
+                lock_screen_off_after_secs: 0,
             },
             fonts: crate::look::Fonts {
                 list: crate::look::FontSpec { family: "Iosevka".into(), size: 12 },

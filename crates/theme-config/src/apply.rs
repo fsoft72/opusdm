@@ -15,6 +15,7 @@ use opusdm_ipc::{IconSetId, Settings, Theme, CURRENT_LOOK_VERSION};
 pub fn resolve_look(slug: &str, data: &CustomThemeData, prefs: &Settings) -> Settings {
     let mut appearance = data.appearance.clone().unwrap_or_default();
     appearance.theme_mode = prefs.appearance.theme_mode;
+    appearance.title_height = prefs.appearance.title_height;
 
     let mut surfaces = Surfaces::default();
     if let Some(s) = &data.surfaces {
@@ -60,10 +61,11 @@ pub fn resolve_draft(slug: &str, draft: &ThemeDraft, prefs: &Settings) -> Settin
 }
 
 /// Whether `a` and `b` look the same: equal colours, fonts, surfaces and
-/// appearance apart from light / dark (a preference).
+/// appearance apart from light / dark and the title bar height (preferences).
 pub fn same_look(a: &Settings, b: &Settings) -> bool {
     let mut b_appearance = b.appearance.clone();
     b_appearance.theme_mode = a.appearance.theme_mode;
+    b_appearance.title_height = a.appearance.title_height;
     a.theme.colors == b.theme.colors && a.appearance == b_appearance && a.fonts == b.fonts && a.surfaces == b.surfaces && a.hub == b.hub
 }
 
@@ -114,7 +116,7 @@ mod tests {
         let mut s = Settings::default();
         s.theme.colors.file_fg = "#010203".into();
         s.theme.background.entries = vec![opusdm_ipc::BackgroundEntry::default_gradient()];
-        s.appearance = Appearance { type_indicators: true, monospace_list: true, theme_window: true, theme_mode: ThemeMode::Light };
+        s.appearance = Appearance { type_indicators: true, monospace_list: true, theme_window: true, theme_mode: ThemeMode::Light, title_height: 30 };
         s.behavior.auto_refresh = !s.behavior.auto_refresh;
         s.fonts.ui.size = 9;
         s.surfaces.requester.fit = ImageFit::Fit;
@@ -127,7 +129,7 @@ mod tests {
         let s = resolve_look("t", &CustomThemeData::default(), &p);
         assert_eq!(s.theme.icon_set, IconSetId::Custom("t".to_string()));
         assert_eq!(s.theme.colors, ColorSettings::default());
-        assert_eq!(s.appearance, Appearance { theme_mode: ThemeMode::Light, ..Appearance::default() });
+        assert_eq!(s.appearance, Appearance { theme_mode: ThemeMode::Light, title_height: 30, ..Appearance::default() });
         assert_eq!(s.fonts, Fonts::default());
         assert_eq!(s.surfaces, Surfaces::default());
         assert_eq!(s.theme.background, p.theme.background);
@@ -236,5 +238,18 @@ mod tests {
         let mut c = a.clone();
         c.appearance.monospace_list = false;
         assert!(!same_look(&a, &c));
+    }
+
+    #[test]
+    fn the_title_bar_height_is_a_preference_not_part_of_a_theme() {
+        let mut data = CustomThemeData::default();
+        data.appearance = Some(Appearance { title_height: 40, ..Appearance::default() });
+        let mut prefs = Settings::default();
+        prefs.appearance.title_height = 30;
+        let resolved = resolve_look("t", &data, &prefs);
+        assert_eq!(resolved.appearance.title_height, 30, "the theme must not set it");
+        let mut other = resolved.clone();
+        other.appearance.title_height = 20;
+        assert!(same_look(&resolved, &other), "the height does not make a different look");
     }
 }

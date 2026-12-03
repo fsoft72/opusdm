@@ -14,6 +14,16 @@ use vte4::prelude::*;
 /// Title of a window (and label of a tab) whose shell set no title.
 const DEFAULT_TITLE: &str = "OpusDM Terminal";
 
+/// CSS class of the revealer that will hold the agent sidebar.
+pub const SLOT_CLASS: &str = "agent-slot";
+
+/// Duration of the agent slot transition, in milliseconds. Zero: an
+/// animated slide resizes the terminals on every frame, and each resize
+/// makes the shell redraw its prompt (a long, wrapped prompt leaves a trail
+/// of broken copies in the scrollback). A cross-fade is no way out: a
+/// hidden cross-fade revealer keeps the width of its child.
+const SLOT_TRANSITION_MS: u32 = 0;
+
 /// Default window size in pixels.
 const DEFAULT_SIZE: (i32, i32) = (900, 560);
 
@@ -53,10 +63,55 @@ pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[St
             glib::idle_add_local_once(move || focus_tab(&shared, &page));
         });
     }
-    window.set_child(Some(&notebook));
+    window.set_child(Some(&build_root(&notebook)));
+    if notebook_of(window.upcast_ref()).is_none() || agent_slot(window.upcast_ref()).is_none() {
+        opusdm_ipc::err_log!("opusdm-terminal", "window layout self-check failed: notebook or agent slot not found right after build");
+    }
+    debug_assert!(notebook_of(window.upcast_ref()).is_some() && agent_slot(window.upcast_ref()).is_some());
     attach_hotkeys(&window, shared);
     new_tab(shared, &notebook, cwd, command);
     window.present();
+}
+
+/// Build the window child: a horizontal box with the notebook and a closed,
+/// empty revealer (the slot of the agent sidebar). With the slot closed the
+/// notebook gets all the width. The slot opens and closes at once (see
+/// `SLOT_TRANSITION_MS`).
+fn build_root(notebook: &gtk::Notebook) -> gtk::Box {
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    notebook.set_hexpand(true);
+    root.append(notebook);
+    let slot = gtk::Revealer::new();
+    slot.add_css_class(SLOT_CLASS);
+    slot.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+    slot.set_transition_duration(SLOT_TRANSITION_MS);
+    slot.set_reveal_child(false);
+    root.append(&slot);
+    root
+}
+
+/// The notebook of `window`: the first child of the root box that is a
+/// `gtk::Notebook`, wherever the layout puts it among the other children.
+pub fn notebook_of(window: &gtk::Window) -> Option<gtk::Notebook> {
+    let root = window.child().and_downcast::<gtk::Box>()?;
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if let Ok(notebook) = w.clone().downcast::<gtk::Notebook>() { return Some(notebook); }
+        child = w.next_sibling();
+    }
+    None
+}
+
+/// The revealer that holds the agent sidebar (closed and empty until the
+/// sidebar is opened).
+pub fn agent_slot(window: &gtk::Window) -> Option<gtk::Revealer> {
+    let root = window.child().and_downcast::<gtk::Box>()?;
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if w.has_css_class(SLOT_CLASS) { return w.downcast::<gtk::Revealer>().ok(); }
+        child = w.next_sibling();
+    }
+    None
 }
 
 /// Add a tab to `notebook` running `command` in `cwd` and switch to it.
@@ -132,6 +187,7 @@ fn attach_hotkeys(window: &gtk::ApplicationWindow, shared: &Rc<Shared>) {
         let Some(window) = window_weak.upgrade() else { return glib::Propagation::Proceed };
         let Some(event) = controller.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok()) else { return glib::Propagation::Proceed };
         let Some(action) = matching_action(&shared, &event) else { return glib::Propagation::Proceed };
+        if !hotkey_handled_here(action, focus_in_agent_slot(&window)) { return glib::Propagation::Proceed; }
         let Some(term) = current_terminal(&shared, &window) else { return glib::Propagation::Proceed };
         run_action(&shared, action, &term);
         glib::Propagation::Stop
@@ -139,9 +195,24 @@ fn attach_hotkeys(window: &gtk::ApplicationWindow, shared: &Rc<Shared>) {
     window.add_controller(keys);
 }
 
+/// True when the window-level hotkey controller runs `action` itself. While
+/// the focus is inside the agent sidebar only the sidebar toggle is taken;
+/// every other key (Ctrl+Shift+C / V / W, ...) goes on to the focused
+/// sidebar widget instead of hitting a terminal.
+fn hotkey_handled_here(action: Action, focus_in_sidebar: bool) -> bool {
+    !focus_in_sidebar || action == Action::ToggleAgent
+}
+
+/// True when the keyboard focus of `window` is inside the agent slot.
+fn focus_in_agent_slot(window: &gtk::ApplicationWindow) -> bool {
+    let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else { return false };
+    let Some(slot) = agent_slot(window.upcast_ref()) else { return false };
+    focus.is_ancestor(&slot)
+}
+
 /// The action whose hotkey `event` is, if any. A hotkey on `+`, `-`, `*`,
 /// `/` or a digit also fires with the same key of the numeric keypad.
-fn matching_action(shared: &Shared, event: &gdk::KeyEvent) -> Option<Action> {
+pub fn matching_action(shared: &Shared, event: &gdk::KeyEvent) -> Option<Action> {
     let config = shared.config();
     let exact = |key: gdk::Key, mods: gdk::ModifierType| event.matches(key, mods) == gdk::KeyMatch::Exact;
     Action::ALL.into_iter().find(|&action| {
@@ -181,7 +252,7 @@ fn current_terminal(shared: &Shared, window: &gtk::ApplicationWindow) -> Option<
             .or_else(|| focus.ancestor(vte4::Terminal::static_type()).and_downcast());
         if term.is_some() { return term; }
     }
-    let notebook = window.child().and_downcast::<gtk::Notebook>()?;
+    let notebook = notebook_of(window.upcast_ref())?;
     let page = notebook.nth_page(notebook.current_page())?;
     shared.last_focused_in(&page).or_else(|| layout::terminals_in(&page).into_iter().next())
 }
@@ -217,6 +288,10 @@ pub fn run_action(shared: &Rc<Shared>, action: Action, term: &vte4::Terminal) {
         Action::Preferences => {
             if let Some(window) = term.root().and_downcast::<gtk::Window>() { crate::prefs::open(shared, &window); }
         }
+        Action::ToggleAgent => match term.root().and_downcast::<gtk::ApplicationWindow>() {
+            Some(window) => crate::agent::sidebar::toggle_for(shared, &window),
+            None => opusdm_ipc::err_log!("opusdm-terminal", "toggle agent: the terminal is not in an application window"),
+        },
     }
 }
 
@@ -267,6 +342,20 @@ fn write_contents(term: &vte4::Terminal, file: &gio::File) -> Result<(), glib::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hotkey_runs_when_the_focus_is_not_in_the_sidebar() {
+        for action in Action::ALL {
+            assert!(hotkey_handled_here(action, false), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_toggle_runs_when_the_focus_is_in_the_sidebar() {
+        for action in Action::ALL {
+            assert_eq!(hotkey_handled_here(action, true), action == Action::ToggleAgent, "{action:?}");
+        }
+    }
 
     #[test]
     fn the_zoom_keys_have_a_keypad_twin() {

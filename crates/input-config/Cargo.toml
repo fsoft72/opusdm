@@ -12,13 +12,19 @@ path = "src/lib.rs"
 [[bin]]
 name = "opusdm-input-config"
 path = "src/main.rs"
+required-features = ["gtk"]
+
+[features]
+default = ["gtk", "native"]
+native = ["dep:opusdm-wayland"]
+gtk = ["native", "dep:gtk4", "dep:opusdm-ui", "dep:async-channel"]
 
 [dependencies]
 opusdm-ipc = { path = "../ipc" }
-opusdm-ui = { path = "../ui" }
-opusdm-wayland = { path = "../wayland" }
-async-channel.workspace = true
-gtk4.workspace = true
+opusdm-ui = { path = "../ui", optional = true }
+opusdm-wayland = { path = "../wayland", optional = true }
+async-channel = { workspace = true, optional = true }
+gtk4 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -20,8 +20,64 @@
 #                                    # picom.conf); XDG_CONFIG_HOME points to a
 #                                    # private folder, so ~/.config/mimeapps.list
 #                                    # is not touched either. Same as XEPHYR_CONFIG_DIR.
+#
+# Transparency: picom runs on the sandbox's picom.conf as it is, and the
+# sandbox hub gets no OPUSDM_PICOM_BASE, so changing the opacity in Settings
+# does not apply live in the sandbox (the price of never touching the live
+# picom or ~/.config/opusdm/picom.conf).
 
 set -euo pipefail
+
+# A private D-Bus session bus, always: on the live bus the sandbox hub would
+# take org.freedesktop.FileManager1, the notification and SNI names from the
+# live hub. The script runs itself again under dbus-run-session;
+# OPUSDM_SANDBOX_BUS (the marker) names a file this outer run created.
+# dbus-run-session dies on TERM without passing it on, so the outer run
+# stays: it passes TERM / INT / HUP to the inner run (the group of
+# dbus-run-session before the inner run has started), waits until it is gone
+# (its trap cleans up), ends what is left of the group and exits with the
+# status dbus-run-session hands back (the inner run's). This runs before the arguments are parsed, so
+# the inner run gets them unchanged.
+if [ -z "${OPUSDM_SANDBOX_BUS:-}" ] || [ ! -f "$OPUSDM_SANDBOX_BUS" ]; then
+    command -v dbus-run-session >/dev/null 2>&1 || { echo "dbus-run-session not found (package: dbus-daemon or dbus-bin): the sandbox needs a private D-Bus session"; exit 1; }
+    BUS_MARKER="$(mktemp /tmp/opusdm-xephyr-bus-XXXXXX)"
+    trap 'rm -f "$BUS_MARKER"' EXIT
+    # The forwarding trap comes first (an empty BUS_PID is skipped); HUP too:
+    # closing the terminal reaches only this run, the sandbox has a group of its own.
+    # Passes a signal on as TERM to the inner run (its pid is in the marker
+    # file); before that, to the whole group of dbus-run-session (nothing
+    # started yet). The inner run's trap does the cleanup; this run waits for
+    # it below. TERM to dbus-run-session itself would return it early.
+    _forward_term() {
+        local pid
+        pid="$(cat "$BUS_MARKER" 2>/dev/null || true)"
+        if [ -n "$pid" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+        elif [ -n "$BUS_PID" ]; then
+            kill -TERM -- "-$BUS_PID" 2>/dev/null || true
+        fi
+    }
+    BUS_PID=""
+    trap _forward_term TERM INT HUP
+    # Own process group: a Ctrl+C reaches only this run, which passes it on.
+    set -m
+    OPUSDM_SANDBOX_BUS="$BUS_MARKER" dbus-run-session -- bash "$0" "$@" &
+    BUS_PID=$!
+    set +m
+    STATUS=0
+    wait "$BUS_PID" || STATUS=$?
+    # A trapped signal ends `wait` early: wait again until the inner run is gone.
+    while kill -0 "$BUS_PID" 2>/dev/null; do
+        STATUS=0
+        wait "$BUS_PID" || STATUS=$?
+    done
+    # Whatever of the sandbox is left in the group (the hub's tools).
+    kill -TERM -- "-$BUS_PID" 2>/dev/null || true
+    exit "$STATUS"
+fi
+# The outer run passes its signals on to this pid
+echo "$$" >"$OPUSDM_SANDBOX_BUS"
+unset OPUSDM_SANDBOX_BUS
 
 DEBUG=0
 GRID_DEBUG=0
@@ -71,6 +127,17 @@ command -v "$TERMINAL" >/dev/null 2>&1 || { echo "Terminal '$TERMINAL' not found
 # compositor instead of Xephyr.
 unset WAYLAND_DISPLAY
 export GDK_BACKEND=x11
+# Variables of a running OpusDM session that would point the sandbox at the
+# live one. OPUSDM_PICOM_BASE: the sandbox hub would rewrite
+# $XDG_CONFIG_HOME/opusdm/picom.conf (the live file when no --config-dir is
+# given) and signal every picom of the user, the live one included; without
+# it the hub leaves picom alone (transparency changes made inside the sandbox
+# do not apply live there). The socket overrides replace XDG_RUNTIME_DIR in
+# crates/ipc (sockpath.rs, dock.rs), so the hub would talk to the live hub,
+# dock and applets. Keep this list identical to LIVE_SESSION_VARS in
+# run-native.sh.
+LIVE_SESSION_VARS=(OPUSDM_PICOM_BASE OPUSDM_HUB_SOCK OPUSDM_DOCK_SOCK OPUSDM_APPLETS_SOCK)
+unset "${LIVE_SESSION_VARS[@]}"
 
 # Use DIR as the OpusDM configuration: OpusDM reads $XDG_CONFIG_HOME/opusdm,
 # so XDG_CONFIG_HOME becomes a private folder whose `opusdm` entry is DIR.
@@ -82,6 +149,7 @@ if [ -n "$CONFIG_DIR" ]; then
 fi
 
 CHILD_PIDS=()
+HUB_RUNTIME_DIR=""
 
 # Kill every process we spawned when the script exits
 _cleanup() {
@@ -89,6 +157,8 @@ _cleanup() {
     for pid in "${CHILD_PIDS[@]:-}"; do
         [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
     done
+    # The hub's runtime dir (made by mktemp below); never an empty path
+    [ -n "$HUB_RUNTIME_DIR" ] && rm -rf "$HUB_RUNTIME_DIR"
     # Only the symlink to the config folder lives here; rm never follows it
     [ -n "$CONFIG_DIR" ] && rm -rf "$XDG_CONFIG_HOME"
 }
@@ -145,14 +215,12 @@ if [ -n "$COMPOSITOR" ]; then
         COMP_ARGS=()
         # Use the sandbox picom config when present
         if [ "$COMPOSITOR" = "picom" ] && [ -f "$PICOM_CONFIG" ]; then
-            # Run on a per-user copy: the hub rewrites its opacity keys and
-            # signals picom to reload it (Settings, Windows tab).
-            PICOM_USER_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/opusdm/picom.conf"
-            mkdir -p "$(dirname "$PICOM_USER_CONF")"
-            [ -f "$PICOM_USER_CONF" ] || cp "$PICOM_CONFIG" "$PICOM_USER_CONF"
-            COMP_ARGS=(--config "$PICOM_USER_CONF")
-            export OPUSDM_PICOM_BASE="$PICOM_CONFIG"
-            echo "  using config: $PICOM_USER_CONF (base: $PICOM_CONFIG)"
+            # Run on the sandbox config as it is. The sandbox hub gets no
+            # OPUSDM_PICOM_BASE (unset above), so it never rewrites a
+            # picom.conf and never signals a picom: the user's live picom
+            # and ~/.config/opusdm/picom.conf stay out of reach.
+            COMP_ARGS=(--config "$PICOM_CONFIG")
+            echo "  using config: $PICOM_CONFIG"
         fi
         DISPLAY="$DISPLAY_NUM" "$COMPOSITOR" ${COMP_ARGS[@]+"${COMP_ARGS[@]}"} &
         CHILD_PIDS+=("$!")
@@ -173,7 +241,8 @@ if [ ! -x "$HUB_BIN" ]; then
 fi
 echo "Starting opusdm-hub"
 # Give the hub its own runtime dir so a stale socket never blocks the sandbox
-export XDG_RUNTIME_DIR="$(mktemp -d /tmp/opusdm-xephyr-XXXXXX)"
+HUB_RUNTIME_DIR="$(mktemp -d /tmp/opusdm-xephyr-XXXXXX)"
+export XDG_RUNTIME_DIR="$HUB_RUNTIME_DIR"
 # Hotkeys such as exec:opusdm-run find the OpusDM binaries by name
 export PATH="$(pwd)/target/release:$PATH"
 # Draw a red box around every icon-view item (hub desktop and every Lister)

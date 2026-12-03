@@ -15,7 +15,6 @@ mod keys;
 mod kind;
 use opusdm_ui::line_numbers;
 mod loader;
-mod markdown;
 mod markdown_view;
 mod page_wheel;
 mod view_paintable;

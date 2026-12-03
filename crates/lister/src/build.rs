@@ -57,6 +57,7 @@ pub fn run(connected: Connected, start: PathBuf, select: Vec<String>) -> glib::E
         // not be called any earlier - it panics with "GTK has not been
         // initialized" before this point.
         opusdm_ui::apply_theme_mode(st.settings.appearance.theme_mode);
+        opusdm_ui::apply_title_height(st.settings.appearance.title_height_px());
         let ui = build_window(app, st.client.clone(), st.id, st.roles.clone(), st.settings.clone(), st.bindings.clone(), st.formats.clone(), st.functions.clone());
         // The widget handlers only hold a `Weak<Ui>`: this is the strong
         // reference that keeps the window alive until the app quits.

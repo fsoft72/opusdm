@@ -8,7 +8,7 @@
 
 use crate::function::FunctionId;
 use crate::funcref::{self, FuncRef};
-use crate::settings::{config_dir, load_json, save_json};
+use crate::settings::{config_dir, load_json, read_json, save_json};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -237,6 +237,9 @@ pub enum BindingError {
     HotkeyUnknownFunction { index: usize },
     /// A global hotkey without Ctrl, Alt or Super.
     HotkeyGlobalNeedsModifier { index: usize },
+    /// A global hotkey on a key the native compositor binds itself; the
+    /// built-in wins, so the hotkey would never fire.
+    HotkeyConflictsWithBuiltin { index: usize, builtin: String },
     /// A menu label that is empty or blank.
     MenuEmptyLabel { path: Vec<usize> },
     /// A menu entry whose function id is not a saved function.
@@ -263,6 +266,7 @@ impl BindingError {
             | BindingError::HotkeyDuplicate { index, .. }
             | BindingError::HotkeyUnknownFunction { index }
             | BindingError::HotkeyGlobalNeedsModifier { index }
+            | BindingError::HotkeyConflictsWithBuiltin { index, .. }
             | BindingError::HotkeyInvalidCommand { index, .. } => Some(*index),
             _ => None,
         }
@@ -302,6 +306,9 @@ impl fmt::Display for BindingError {
             BindingError::HotkeyGlobalNeedsModifier { .. } => {
                 write!(f, "a global hotkey needs Ctrl, Alt or Super")
             }
+            BindingError::HotkeyConflictsWithBuiltin { builtin, .. } => {
+                write!(f, "conflicts with the native compositor's built-in {builtin}; the built-in wins")
+            }
             BindingError::MenuEmptyLabel { .. } => write!(f, "the label is empty"),
             BindingError::MenuUnknownFunction { .. } => write!(f, "the function no longer exists"),
             BindingError::ScriptUnknownFunction { .. } => write!(f, "the function no longer exists"),
@@ -334,8 +341,10 @@ fn check_reference(reference: &str, known: &HashSet<FunctionId>) -> Option<RefIs
     }
 }
 
-/// Every problem in a hotkey list, in row order.
-pub fn validate_hotkeys(hotkeys: &[Hotkey], known: &HashSet<FunctionId>) -> Vec<BindingError> {
+/// Every problem in a hotkey list, in row order. `builtins` are the keys the
+/// native compositor binds itself (`&[]` everywhere else): a global hotkey on
+/// one of them is reported, because the built-in wins.
+pub fn validate_hotkeys(hotkeys: &[Hotkey], known: &HashSet<FunctionId>, builtins: &[(KeyCombo, String)]) -> Vec<BindingError> {
     let mut errors = Vec::new();
     let mut seen: HashMap<(Mods, String), usize> = HashMap::new();
     for (index, hotkey) in hotkeys.iter().enumerate() {
@@ -350,6 +359,11 @@ pub fn validate_hotkeys(hotkeys: &[Hotkey], known: &HashSet<FunctionId>) -> Vec<
                 }
                 if hotkey.global && !combo.mods.has_command_modifier() {
                     errors.push(BindingError::HotkeyGlobalNeedsModifier { index });
+                }
+                if hotkey.global {
+                    if let Some((_, name)) = builtins.iter().find(|(b, _)| b.identity() == combo.identity()) {
+                        errors.push(BindingError::HotkeyConflictsWithBuiltin { index, builtin: name.clone() });
+                    }
                 }
             }
         }
@@ -572,10 +586,17 @@ pub const DESKTOP_PREV_ID: &str = "builtin-desktop-prev";
 /// Id of the saved function that switches to the next virtual desktop.
 pub const DESKTOP_NEXT_ID: &str = "builtin-desktop-next";
 
-/// The two saved functions the default desktop hotkeys run.
+/// Id of the saved function that locks the screen.
+pub const LOCK_ID: &str = "builtin-lock";
+
+/// Key of the default lock hotkey.
+pub const LOCK_KEY: &str = "Ctrl+Shift+L";
+
+/// The saved functions the default hotkeys run: the two desktop switches and
+/// the screen lock.
 pub fn default_desktop_functions() -> Vec<crate::function::Function> {
     use crate::function::{FnStep, Function, InternalArgs, InternalCmd};
-    [(DESKTOP_PREV_ID, InternalCmd::DesktopPrev), (DESKTOP_NEXT_ID, InternalCmd::DesktopNext)]
+    [(DESKTOP_PREV_ID, InternalCmd::DesktopPrev), (DESKTOP_NEXT_ID, InternalCmd::DesktopNext), (LOCK_ID, InternalCmd::Lock)]
         .into_iter()
         .map(|(id, cmd)| Function {
             id: id.to_string(),
@@ -586,8 +607,8 @@ pub fn default_desktop_functions() -> Vec<crate::function::Function> {
 }
 
 /// The default global hotkeys: `Alt+1` for the previous desktop, `Alt+2` for
-/// the next one, `Ctrl+\` for `opusdm-terminal`, `Ctrl+Print` for a screenshot and
-/// `Ctrl+Shift+Space` for the run dialog.
+/// the next one, `Ctrl+\` for `opusdm-terminal`, `Ctrl+Print` for a screenshot,
+/// `Ctrl+Shift+Space` for the run dialog and `Ctrl+Shift+L` to lock the screen.
 pub fn default_hotkeys() -> Vec<Hotkey> {
     vec![
         Hotkey { key: "Alt+1".into(), function: DESKTOP_PREV_ID.into(), global: true },
@@ -595,7 +616,62 @@ pub fn default_hotkeys() -> Vec<Hotkey> {
         Hotkey { key: "Ctrl+backslash".into(), function: "exec:opusdm-terminal".into(), global: true },
         Hotkey { key: "Ctrl+Print".into(), function: "exec:opusdm-shot".into(), global: true },
         Hotkey { key: "Ctrl+Shift+space".into(), function: "exec:opusdm-run".into(), global: true },
+        Hotkey { key: LOCK_KEY.into(), function: LOCK_ID.into(), global: true },
     ]
+}
+
+/// One-time upgrade for a `hotkeys.json` written before the screen lock: add
+/// the `builtin-lock` function and the `Ctrl+Shift+L` hotkey. Does nothing
+/// (returns `false`) when `builtin-lock` already exists in `functions` (added
+/// before, or removed from the hotkeys on purpose) or when `Ctrl+Shift+L` is
+/// bound to something else. Returns whether it changed anything.
+pub fn migrate_lock_hotkey(hotkeys: &mut Vec<Hotkey>, functions: &mut Vec<crate::function::Function>) -> bool {
+    if functions.iter().any(|f| f.id == LOCK_ID) {
+        return false;
+    }
+    let Ok(lock_key) = parse_key(LOCK_KEY) else { return false };
+    if hotkeys.iter().any(|h| parse_key(&h.key).is_ok_and(|k| k.identity() == lock_key.identity())) {
+        return false;
+    }
+    let Some(function) = default_desktop_functions().into_iter().find(|f| f.id == LOCK_ID) else { return false };
+    functions.push(function);
+    hotkeys.push(Hotkey { key: LOCK_KEY.into(), function: LOCK_ID.into(), global: true });
+    true
+}
+
+/// Apply [`migrate_lock_hotkey`] to the saved files. Does nothing when
+/// `hotkeys.json` does not exist (the first-run seed writes the defaults) or
+/// cannot be read as a list (also when `functions.json` is malformed: the
+/// problem is logged and neither file is touched). A write failure is logged, never fatal. Returns
+/// whether the files were changed.
+pub fn migrate_lock_hotkey_in(dir: &Path, functions_file: &Path) -> bool {
+    let hotkeys_file = dir.join("hotkeys.json");
+    if !hotkeys_file.exists() {
+        return false;
+    }
+    // read_json logs an unreadable or malformed file; never write over one.
+    let Some(mut hotkeys) = read_json::<Vec<Hotkey>>(&hotkeys_file, "opusdm", "hotkeys") else { return false };
+    let mut functions: Vec<crate::function::Function> = if functions_file.exists() {
+        match read_json(functions_file, "opusdm", "functions") {
+            Some(f) => f,
+            None => return false,
+        }
+    } else {
+        Vec::new()
+    };
+    if !migrate_lock_hotkey(&mut hotkeys, &mut functions) {
+        return false;
+    }
+    let written = save_json(functions_file, &functions).and_then(|()| save_json(&hotkeys_file, &hotkeys));
+    if let Err(e) = &written {
+        crate::err_log!("opusdm", "cannot add the lock hotkey to {}: {e}", hotkeys_file.display());
+    }
+    written.is_ok()
+}
+
+/// [`migrate_lock_hotkey_in`] on the standard config directory.
+pub fn migrate_lock_hotkey_saved() -> bool {
+    migrate_lock_hotkey_in(&config_dir(), &crate::function::functions_path())
 }
 
 /// First run: write [`default_hotkeys`] to `hotkeys.json` and add the saved
@@ -659,13 +735,60 @@ mod tests {
         let hotkeys: Vec<Hotkey> = load_json(&dir.path().join("hotkeys.json"), "opusdm", "hotkeys");
         assert_eq!(hotkeys, default_hotkeys());
         let functions: Vec<crate::function::Function> = load_json(&functions_file, "opusdm", "functions");
-        assert_eq!(functions.len(), 3);
+        assert_eq!(functions.len(), 4);
         assert!(functions.contains(&mine));
         let ids: HashSet<FunctionId> = functions.iter().map(|f| f.id.clone()).collect();
         // The exec: programs may not be installed where the tests run.
-        let errors = validate_hotkeys(&hotkeys, &ids);
+        let errors = validate_hotkeys(&hotkeys, &ids, &[]);
         assert!(errors.iter().all(|e| matches!(e, BindingError::HotkeyInvalidCommand { .. })), "{errors:?}");
         assert!(!seed_default_hotkeys_in(dir.path(), &functions_file));
+    }
+
+    #[test]
+    fn default_hotkeys_bind_ctrl_shift_l_to_builtin_lock() {
+        let lock: Vec<_> = default_hotkeys().into_iter().filter(|h| h.key == "Ctrl+Shift+L").collect();
+        assert_eq!(lock, vec![hk("Ctrl+Shift+L", "builtin-lock", true)]);
+        assert!(default_desktop_functions().iter().any(|f| f.id == LOCK_ID));
+        assert!(validate_hotkeys(&default_hotkeys(), &default_desktop_functions().iter().map(|f| f.id.clone()).collect(), &[])
+            .iter()
+            .all(|e| matches!(e, BindingError::HotkeyInvalidCommand { .. })));
+    }
+
+    #[test]
+    fn migration_adds_the_lock_hotkey_once() {
+        let mut hotkeys = vec![hk("Alt+1", DESKTOP_PREV_ID, true)];
+        let mut functions = Vec::new();
+        assert!(migrate_lock_hotkey(&mut hotkeys, &mut functions));
+        assert_eq!(hotkeys.len(), 2);
+        assert_eq!(hotkeys[1], hk("Ctrl+Shift+L", LOCK_ID, true));
+        assert!(functions.iter().any(|f| f.id == LOCK_ID));
+        let (h, f) = (hotkeys.clone(), functions.clone());
+        assert!(!migrate_lock_hotkey(&mut hotkeys, &mut functions));
+        assert_eq!((hotkeys, functions), (h, f));
+    }
+
+    #[test]
+    fn migration_skips_a_taken_key() {
+        let mut hotkeys = vec![hk("Ctrl+Shift+l", "exec:something", true)];
+        let mut functions = Vec::new();
+        assert!(!migrate_lock_hotkey(&mut hotkeys, &mut functions));
+        assert_eq!(hotkeys, vec![hk("Ctrl+Shift+l", "exec:something", true)]);
+        assert!(functions.is_empty());
+    }
+
+    #[test]
+    fn migration_in_files_changes_an_old_file_once_and_skips_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let functions_file = dir.path().join("functions.json");
+        assert!(!migrate_lock_hotkey_in(dir.path(), &functions_file));
+        assert!(!dir.path().join("hotkeys.json").exists());
+        save_json(&dir.path().join("hotkeys.json"), &[hk("Alt+1", DESKTOP_PREV_ID, true)]).unwrap();
+        assert!(migrate_lock_hotkey_in(dir.path(), &functions_file));
+        let hotkeys: Vec<Hotkey> = load_json(&dir.path().join("hotkeys.json"), "opusdm", "hotkeys");
+        assert_eq!(hotkeys.len(), 2);
+        let functions: Vec<crate::function::Function> = load_json(&functions_file, "opusdm", "functions");
+        assert!(functions.iter().any(|f| f.id == LOCK_ID));
+        assert!(!migrate_lock_hotkey_in(dir.path(), &functions_file));
     }
 
     #[test]
@@ -680,7 +803,7 @@ mod tests {
     #[test]
     fn validate_hotkeys_accepts_a_good_inline_command_and_reports_a_bad_one() {
         let list = [hk("Ctrl+u", "bash:ls", false), hk("Ctrl+j", "exec:sh -c true", true), hk("Ctrl+k", "bash:  ", false), hk("Ctrl+l", "exec:opusdm-nope-xyz", false)];
-        let errors = validate_hotkeys(&list, &known(&[]));
+        let errors = validate_hotkeys(&list, &known(&[]), &[]);
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(matches!(&errors[0], BindingError::HotkeyInvalidCommand { index: 2, .. }));
         assert!(matches!(&errors[1], BindingError::HotkeyInvalidCommand { index: 3, reason } if reason.contains("was not found")));
@@ -706,7 +829,7 @@ mod tests {
 
     #[test]
     fn a_saved_id_that_is_missing_is_still_the_old_error() {
-        let errors = validate_hotkeys(&[hk("Ctrl+u", "gone", false)], &known(&["a"]));
+        let errors = validate_hotkeys(&[hk("Ctrl+u", "gone", false)], &known(&["a"]), &[]);
         assert_eq!(errors, vec![BindingError::HotkeyUnknownFunction { index: 0 }]);
     }
 
@@ -790,23 +913,48 @@ mod tests {
     #[test]
     fn validate_hotkeys_flags_a_duplicate_whatever_the_global_flag() {
         let list = [hk("Ctrl+u", "a", false), hk("ctrl+U", "b", true)];
-        let errors = validate_hotkeys(&list, &known(&["a", "b"]));
+        let errors = validate_hotkeys(&list, &known(&["a", "b"]), &[]);
         assert_eq!(errors, vec![BindingError::HotkeyDuplicate { index: 1, first: 0 }]);
     }
 
     #[test]
     fn validate_hotkeys_flags_invalid_key_unknown_function_and_bare_global() {
         let list = [hk("Ctrl+", "a", false), hk("Ctrl+j", "gone", false), hk("j", "a", true)];
-        let errors = validate_hotkeys(&list, &known(&["a"]));
+        let errors = validate_hotkeys(&list, &known(&["a"]), &[]);
         assert!(errors.contains(&BindingError::HotkeyKeyInvalid { index: 0, reason: "missing key name in 'Ctrl+'".into() }));
         assert!(errors.contains(&BindingError::HotkeyUnknownFunction { index: 1 }));
         assert!(errors.contains(&BindingError::HotkeyGlobalNeedsModifier { index: 2 }));
     }
 
+    /// The built-in list a native compositor would report for `Alt+Tab`.
+    fn alt_tab_builtin() -> Vec<(KeyCombo, String)> {
+        vec![(parse_key("Alt+Tab").unwrap(), "switcher_next".to_string())]
+    }
+
+    #[test]
+    fn a_global_hotkey_on_a_builtin_key_is_flagged() {
+        let errors = validate_hotkeys(&[hk("Alt+Tab", "a", true)], &known(&["a"]), &alt_tab_builtin());
+        assert_eq!(errors, vec![BindingError::HotkeyConflictsWithBuiltin { index: 0, builtin: "switcher_next".into() }]);
+        assert_eq!(errors[0].hotkey_index(), Some(0));
+        assert_eq!(errors[0].to_string(), "conflicts with the native compositor's built-in switcher_next; the built-in wins");
+    }
+
+    #[test]
+    fn a_non_global_hotkey_on_a_builtin_key_is_not_flagged() {
+        let errors = validate_hotkeys(&[hk("Alt+Tab", "a", false)], &known(&["a"]), &alt_tab_builtin());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn no_builtins_means_no_conflict() {
+        let errors = validate_hotkeys(&[hk("Alt+Tab", "a", true)], &known(&["a"]), &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
     #[test]
     fn validate_hotkeys_accepts_a_clean_list() {
         let list = [hk("Ctrl+u", "a", false), hk("Ctrl+Alt+u", "a", true)];
-        assert!(validate_hotkeys(&list, &known(&["a"])).is_empty());
+        assert!(validate_hotkeys(&list, &known(&["a"]), &[]).is_empty());
     }
 
     #[test]

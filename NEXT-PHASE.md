@@ -44,3 +44,20 @@ the mute list. Left out on purpose:
 - a history saved across logins;
 - per-app rules beyond mute (custom time, drop, no sound);
 - a slide animation when the stack moves (popups only fade in).
+
+## Native compositor: keyboard-shortcuts-inhibit (from stage 5, 2026-11-29)
+
+Skipped on purpose for now. The compositor does not serve
+`zwp_keyboard_shortcuts_inhibit_manager_v1`, so a VM or a remote desktop window
+cannot ask to receive the compositor's own shortcuts (built-ins and global
+hotkeys) while it has the focus. Smithay has a helper for it. When it is done,
+a way out must stay (for example a key that always reaches the compositor) and
+the lock screen must ignore the inhibit.
+
+## Generic Wayland support: remove later (from the labwc / Wayfire removal, 2026-11-29)
+
+Done 2026-12-03: the GlobalShortcuts portal hotkeys and the `wlr-randr` screen
+backend (with the hub's Wayland hot plug and the `Recommends`) are removed.
+Kept on purpose (owner decision 2026-12-03): the panel's wlr-foreign-toplevel
+window list, because it is also the fallback of the native session when the
+compositor's window watch cannot start.

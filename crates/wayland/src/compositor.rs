@@ -1,10 +1,10 @@
 //! The compositor process itself: ending the Wayland session. The session
 //! scripts `exec` the compositor, so when it quits the session is over.
 //!
-//! The compositor is told to quit with `SIGTERM`, what `labwc --exit` does
-//! and what Wayfire and the other wlroots compositors handle by shutting
-//! down cleanly. Its pid comes from `LABWC_PID` under labwc, else from the
-//! peer credentials of the Wayland socket, which works for any compositor.
+//! The compositor is told to quit with `SIGTERM`, which wlroots compositors
+//! and the OpusDM native compositor handle by shutting down cleanly. Its pid
+//! comes from the peer credentials of the Wayland socket, which works for any
+//! compositor.
 
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -20,11 +20,8 @@ pub fn exit() -> Result<(), String> {
     Ok(())
 }
 
-/// The compositor's pid: `LABWC_PID`, else the owner of the Wayland socket.
+/// The compositor's pid: the owner of the Wayland socket.
 fn pid() -> Result<libc::pid_t, String> {
-    if let Some(pid) = std::env::var("LABWC_PID").ok().and_then(|p| p.parse::<libc::pid_t>().ok()) {
-        return Ok(pid);
-    }
     let path = socket_path().ok_or("not in a Wayland session (no WAYLAND_DISPLAY)")?;
     let stream = UnixStream::connect(&path).map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
     peer_pid(&stream)

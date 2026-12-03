@@ -32,6 +32,8 @@ impl Ui {
                 self.send_hub(&ToHub::SelectionReply { paths: self.selected_paths(), cwd: self.cwd_path() });
             }
             ToLister::Pong => {}
+            // Only for the screen locker's own connection; never sent to a Lister.
+            ToLister::Locker(_) => {}
 
             // Directory caches.
             ToLister::InvalidatePath(p) => self.on_invalidate_path(&p),
@@ -144,6 +146,7 @@ impl Ui {
         self.report_cache();
         self.update_status();
         opusdm_ui::apply_theme_mode(self.hub.settings.borrow().appearance.theme_mode);
+        opusdm_ui::apply_title_height(self.hub.settings.borrow().appearance.title_height_px());
         self.update_css_for_colors();
         self.view.icon_field.set_icon_set(self.hub.settings.borrow().theme.icon_set.clone());
         // Auto-refresh may have just been switched on or off.

@@ -16,13 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
     steps:
+      # The second block is for opusdm-compositor (libseat-sys / libudev-sys probe with
+      # pkg-config, input-sys / gbm-sys / xkbcommon link -linput -lgbm -lxkbcommon)
       - name: Install build dependencies
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config dpkg-dev file \
             libgtk-4-dev libgtk4-layer-shell-dev libarchive-dev libvte-2.91-gtk4-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpulse-dev libssl-dev
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpulse-dev libssl-dev \
+            libseat-dev libinput-dev libudev-dev libgbm-dev libdrm-dev libegl1-mesa-dev libxkbcommon-dev
 
       - uses: actions/checkout@v4
 

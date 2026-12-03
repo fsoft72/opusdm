@@ -1,0 +1,20 @@
+[package]
+name = "opusdm-share-chooser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opusdm-share-chooser"
+path = "src/main.rs"
+
+[dependencies]
+opusdm-ui = { path = "../ui" }
+opusdm-ipc = { path = "../ipc" }
+opusdm-wayland = { path = "../wayland" }
+gtk4.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

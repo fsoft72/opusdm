@@ -166,6 +166,19 @@ pub struct ServerOptions {
     pub initial_settings: Option<opusdm_ipc::Settings>,
     /// Desktop settings to start with. `None` loads `desktop.json` from disk.
     pub initial_desktop: Option<DesktopSettings>,
+    /// The screen lock controller: off in tests (no locker, no X, no
+    /// compositor), the real one in `main`, or a test system.
+    pub lock: LockSetup,
+}
+
+/// How the hub gets its screen lock controller.
+pub enum LockSetup {
+    /// No controller: lock requests are logged and do nothing (tests).
+    Off,
+    /// The real one for this session (X11 or the native compositor).
+    Real,
+    /// A controller of `session` running its actions on `system` (tests).
+    With(crate::lock::Session, Box<dyn crate::lock::LockSystem + Send>),
 }
 
 impl Default for ServerOptions {
@@ -178,6 +191,7 @@ impl Default for ServerOptions {
             initial_functions: None,
             initial_settings: None,
             initial_desktop: None,
+            lock: LockSetup::Off,
         }
     }
 }
@@ -192,6 +206,7 @@ impl ServerOptions {
             initial_functions: None,
             initial_settings: None,
             initial_desktop: None,
+            lock: LockSetup::Real,
         }
     }
 
@@ -316,6 +331,9 @@ enum OwnerMsg {
     FunctionEvent(u64, crate::functions::FnEvent),
     /// The fit-check worker answered connection `cid`.
     FitChecked(u64, ToLister),
+    /// An event for the screen lock controller (compositor events, the X11
+    /// idle worker, locker watchers and retry timers).
+    Lock(crate::lock::LockEvent),
 }
 
 /// How many messages may wait for one connection's writer. A Lister reads
@@ -343,6 +361,10 @@ struct Conn {
     /// The [`opusdm_ipc::PROTOCOL_VERSION`] the client registered with (0
     /// before `Register`): messages newer than it are not sent to it.
     version: u32,
+    /// The pid of the process on the other end (`SO_PEERCRED`), read at
+    /// accept; `None` when the kernel did not say. The screen lock takes
+    /// `ToHub::Locker` only from its locker's pid.
+    peer_pid: Option<u32>,
 }
 
 impl Conn {
@@ -470,7 +492,7 @@ struct Hub {
     owner_tx: Sender<OwnerMsg>,
     /// The X11 grabs, created lazily on the first non-empty global set.
     global_keys: Option<crate::global_keys::GlobalKeys>,
-    /// The Wayland global hotkeys (labwc keybinds or the portal), created
+    /// The Wayland global hotkeys (the native compositor's table), created
     /// lazily like the X11 grabs.
     wayland_keys: Option<crate::global_keys_wl::GlobalKeysWl>,
     /// The X11 connection (or, on Wayland, every global hotkey backend)
@@ -495,6 +517,10 @@ struct Hub {
     runs: FunctionRuns,
     /// Feeds the fit-check worker.
     fit_tx: Sender<FitRequest>,
+    /// The screen lock controller (`None`: off, see [`LockSetup`]). Owned
+    /// here, by the owner loop, for the whole run: every lock event and
+    /// every locker message is handled on this thread.
+    lock: Option<crate::lock::Controller>,
 }
 
 impl Hub {
@@ -508,6 +534,7 @@ impl Hub {
     fn accepted(&mut self, stream: UnixStream, owner_tx: &Sender<OwnerMsg>) {
         let cid = self.next_conn;
         self.next_conn += 1;
+        let peer_pid = peer_pid(&stream);
         let (Ok(write_stream), Ok(shutdown)) = (stream.try_clone(), stream.try_clone()) else {
             return;
         };
@@ -521,7 +548,7 @@ impl Hub {
         }
         self.conns.insert(
             cid,
-            Conn { tx, shutdown, registered: false, pid: 0, path: PathBuf::new(), cache_paths: Vec::new(), version: 0 },
+            Conn { tx, shutdown, registered: false, pid: 0, path: PathBuf::new(), cache_paths: Vec::new(), version: 0, peer_pid },
         );
         let owner_tx = owner_tx.clone();
         let spawned = std::thread::Builder::new()
@@ -575,6 +602,8 @@ impl Hub {
             ToHub::OpenBankManager => {
                 send_or_log(&self.evt_tx, HubEvent::OpenBankManager, "GTK event");
             }
+
+            ToHub::Locker(msg) => self.locker_msg(cid, msg),
 
             ToHub::FreeAllCaches => {
                 self.broadcast(ToLister::FreeCaches);
@@ -749,6 +778,92 @@ impl Hub {
     fn send_to_lister(&self, cid: u64, msg: ToLister) {
         if self.conns.get(&cid).is_some_and(|c| c.registered) {
             self.send_to(cid, msg);
+        }
+    }
+
+    /// `ToHub::Locker` from connection `cid`: hand it to the controller
+    /// with the peer pid (only the current locker's pid counts), then ack,
+    /// always: an ignored message must not keep a stale locker retrying.
+    fn locker_msg(&mut self, cid: u64, msg: opusdm_ipc::lock::LockerMsg) {
+        let peer = self.conns.get(&cid).and_then(|c| c.peer_pid);
+        match peer {
+            Some(pid) => {
+                let event = match msg {
+                    opusdm_ipc::lock::LockerMsg::Shown => crate::lock::LockEvent::LockerShown { pid },
+                    opusdm_ipc::lock::LockerMsg::Unlocked => crate::lock::LockEvent::LockerUnlocked { pid },
+                };
+                let current = self.lock.as_ref().and_then(|l| l.locker());
+                if self.lock.is_some() && current != Some(pid) {
+                    opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: {msg:?} from pid {pid} ignored: the locker is {current:?}");
+                }
+                self.lock_event(event);
+            }
+            None => opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: {msg:?} on connection {cid} ignored: its peer pid is unknown"),
+        }
+        self.send_to(cid, ToLister::Locker(opusdm_ipc::lock::HubReply::Ack));
+    }
+
+    /// Start the screen lock controller of `setup`. The real one picks the
+    /// session: X11 (the idle worker; a live locker of an older hub in the
+    /// pid file is adopted) or the native compositor (the hub connection
+    /// of the global hotkeys); any other session has no lock (logged).
+    fn start_lock(&mut self, setup: LockSetup) {
+        let config = crate::lock::LockConfig::from_behavior(&self.current_settings.behavior);
+        let (session, system): (crate::lock::Session, Box<dyn crate::lock::LockSystem + Send>) = match setup {
+            LockSetup::Off => return,
+            LockSetup::With(session, system) => (session, system),
+            LockSetup::Real => {
+                let owner_tx = self.owner_tx.clone();
+                let sink: crate::lock::EventSink = Arc::new(move |event| {
+                    let _ = owner_tx.send(OwnerMsg::Lock(event));
+                });
+                let hub_sock = opusdm_ipc::sockpath::hub_sock_path();
+                // Native first: under opusdm-compositor the hub can look like
+                // an X11 client (`GDK_BACKEND=x11` on Xwayland), and the
+                // compositor owns the lock there.
+                let link = if crate::global_keys_wl::under_native() {
+                    opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: native session: the compositor draws the lock");
+                    let watch = self.wayland_keys.as_ref().map(|k| k.native_watch());
+                    crate::lock::locker::SessionLink::Native(crate::lock::native::NativeLink::new(watch))
+                } else if opusdm_ipc::session::is_x11() {
+                    opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: X11 session: the idle worker and the locker's grabs");
+                    let worker = match crate::lock::x11::start(sink.clone()) {
+                        Ok(link) => Some(link),
+                        Err(e) => {
+                            opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: {e}; no dim and no lock on idle (Ctrl+Shift+L still locks)");
+                            None
+                        }
+                    };
+                    crate::lock::locker::SessionLink::X11(worker)
+                } else {
+                    opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: this session is neither X11 nor opusdm-compositor: the screen lock is off");
+                    return;
+                };
+                let system = crate::lock::locker::RealSystem::new(link, sink, hub_sock, config.lock_on_suspend);
+                (system.session(), Box::new(system))
+            }
+        };
+        let mut controller = crate::lock::Controller::new(session, config, system);
+        match session {
+            // X11 has no compositor connection: the timers now, and a live
+            // locker of an older hub is adopted. Native does both when the
+            // compositor connection is made (HubConnected, `lock locked`).
+            crate::lock::Session::X11 => {
+                controller.handle(crate::lock::LockEvent::HubConnected);
+                if let Some(pid) = crate::lock::locker::live_locker() {
+                    controller.handle(crate::lock::LockEvent::HubAdoptLocked { live_locker: Some(pid) });
+                }
+            }
+            crate::lock::Session::Native => {}
+        }
+        self.lock = Some(controller);
+    }
+
+    /// Hand `event` to the screen lock controller (logged when it is off).
+    fn lock_event(&mut self, event: crate::lock::LockEvent) {
+        match &mut self.lock {
+            Some(lock) => lock.handle(event),
+            None => opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: {event:?} ignored, the screen lock is off in this hub"),
         }
     }
 
@@ -946,14 +1061,30 @@ impl Hub {
         }
     }
 
-    /// [`Self::apply_global_keys`] on Wayland: compositor keybinds or the
-    /// GlobalShortcuts portal (see `global_keys_wl`), started on first use.
+    /// [`Self::apply_global_keys`] on Wayland: opusdm-compositor's hotkey
+    /// table (see `global_keys_wl`), started on first use.
     fn apply_wayland_global_keys(&mut self, globals: &[bindings::Hotkey]) {
         if self.wayland_keys.is_none() && !self.x11_failed {
             let tx = self.owner_tx.clone();
-            let started = crate::global_keys_wl::GlobalKeysWl::start(Box::new(move |id| {
-                let _ = tx.send(OwnerMsg::FromGtk(HubCmd::RunFunctionHeadless(id)));
-            }));
+            let (event_tx, connect_tx) = (self.owner_tx.clone(), self.owner_tx.clone());
+            // The screen lock's part of the compositor hub connection: its
+            // events and every new connection go to the controller. Run on
+            // the compositor hotkey thread: only a channel send each.
+            let hooks = opusdm_wayland::native::HubHooks {
+                on_event: Box::new(move |message| {
+                    let Some(event) = crate::lock::native::event_from(message) else { return };
+                    let _ = event_tx.send(OwnerMsg::Lock(event));
+                }),
+                on_connect: Box::new(move || {
+                    let _ = connect_tx.send(OwnerMsg::Lock(crate::lock::LockEvent::HubConnected));
+                }),
+            };
+            let started = crate::global_keys_wl::GlobalKeysWl::start(
+                Box::new(move |id| {
+                    let _ = tx.send(OwnerMsg::FromGtk(HubCmd::RunFunctionHeadless(id)));
+                }),
+                hooks,
+            );
             match started {
                 Some(keys) => self.wayland_keys = Some(keys),
                 None => {
@@ -996,6 +1127,9 @@ impl Hub {
             return;
         }
         self.current_settings = new_settings;
+        if let Some(lock) = &mut self.lock {
+            lock.handle(crate::lock::LockEvent::SettingsChanged(crate::lock::LockConfig::from_behavior(&self.current_settings.behavior)));
+        }
         send_or_log(&self.persist_tx, PersistMsg::Settings(Box::new(self.current_settings.clone())), "settings.json save");
         self.broadcast(ToLister::SettingsUpdate(Box::new(self.current_settings.clone())));
         send_or_log(&self.evt_tx, HubEvent::ThemeChanged(Box::new(self.current_settings.theme.clone())), "GTK event");
@@ -1219,6 +1353,10 @@ impl Hub {
                 if let Some(cid) = hit {
                     self.drop_lister(cid);
                 }
+                // The controller ignores every pid but its locker's.
+                if let Some(lock) = &mut self.lock {
+                    lock.handle(crate::lock::LockEvent::LockerGone(pid));
+                }
             }
         }
         true
@@ -1367,9 +1505,13 @@ fn owner_loop(
         on_spawn,
         runs: FunctionRuns::new(fe_tx),
         fit_tx: spawn_fit_worker(owner_tx.clone()),
+        lock: None,
     };
 
     hub.apply_global_keys();
+    // After the global hotkeys: in native the lock talks to the compositor
+    // on their hub connection.
+    hub.start_lock(opts.lock);
 
     for msg in rx {
         let keep_running = match msg {
@@ -1396,6 +1538,10 @@ fn owner_loop(
             }
             OwnerMsg::FitChecked(cid, answer) => {
                 hub.send_to(cid, answer);
+                true
+            }
+            OwnerMsg::Lock(event) => {
+                hub.lock_event(event);
                 true
             }
         };
@@ -1462,6 +1608,22 @@ fn spawn_forwarder<T: Send + 'static>(name: &str, rx: Receiver<T>, owner_tx: Sen
 /// connection itself failing.
 fn is_decode_error(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData)
+}
+
+/// The pid of the process at the other end of `stream` (`SO_PEERCRED`),
+/// `None` (logged) when the kernel does not say.
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid out-parameters of the right size
+    // for SO_PEERCRED; the fd is a live Unix socket owned by `stream`.
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    if rc != 0 {
+        opusdm_ipc::err_log!("hub", "cannot read the peer of a new connection: {}", std::io::Error::last_os_error());
+        return None;
+    }
+    u32::try_from(cred.pid).ok().filter(|p| *p != 0)
 }
 
 /// Read connection `cid` until it ends, passing every message to the owner

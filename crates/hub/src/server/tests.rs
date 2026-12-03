@@ -1986,7 +1986,7 @@ fn a_lister_that_stops_reading_is_disconnected_instead_of_queueing_forever() {
 fn a_full_writer_queue_shuts_the_connection_down() {
     let (hub_side, mut peer) = UnixStream::pair().unwrap();
     let (tx, _rx) = sync_channel::<OutMsg>(1);
-    let conn = Conn { tx, shutdown: hub_side, registered: true, pid: 0, path: PathBuf::new(), cache_paths: Vec::new(), version: opusdm_ipc::PROTOCOL_VERSION };
+    let conn = Conn { tx, shutdown: hub_side, registered: true, pid: 0, path: PathBuf::new(), cache_paths: Vec::new(), peer_pid: None, version: opusdm_ipc::PROTOCOL_VERSION };
     assert!(conn.queue(1, ToLister::Pong));
     assert!(!conn.queue(1, ToLister::Pong), "the queue is full");
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -1998,7 +1998,7 @@ fn a_broadcast_is_encoded_once_and_written_as_a_normal_frame() {
     let (hub_side, mut peer) = UnixStream::pair().unwrap();
     let (tx, rx) = sync_channel::<OutMsg>(4);
     let mut conns = HashMap::new();
-    conns.insert(1, Conn { tx, shutdown: hub_side.try_clone().unwrap(), registered: true, pid: 0, path: PathBuf::new(), cache_paths: Vec::new(), version: opusdm_ipc::PROTOCOL_VERSION });
+    conns.insert(1, Conn { tx, shutdown: hub_side.try_clone().unwrap(), registered: true, pid: 0, path: PathBuf::new(), cache_paths: Vec::new(), peer_pid: None, version: opusdm_ipc::PROTOCOL_VERSION });
     broadcast(&conns, &ToLister::InvalidatePath("/a".into()));
     drop(conns);
     assert!(matches!(rx.try_recv(), Ok(OutMsg::Encoded(_))));

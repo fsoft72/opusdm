@@ -656,6 +656,7 @@ const INTERNAL_CMDS: &[InternalCmd] = &[
     InternalCmd::Confirm,
     InternalCmd::Run,
     InternalCmd::Script,
+    InternalCmd::Lock,
 ];
 
 /// Ask which `InternalCmd` to add, append it with empty args, and rebuild.
