@@ -45,7 +45,7 @@ struct Drag {
 struct Ui {
     window: gtk::ApplicationWindow,
     session: RefCell<Session<SharedBackend>>,
-    /// Set while `xrandr` or `wlr-randr` runs on a worker thread: every
+    /// Set while the backend runs on a worker thread: every
     /// control waits.
     busy: Cell<bool>,
     /// The user closed the window while a layout was pending or a command

@@ -1,7 +1,7 @@
 //! The boundary to the system tools. `ScreenBackend` is what the session
-//! and the hub use; `XrandrBackend` (X11, `xrandr`), `WlrRandrBackend`
-//! (Wayland, `wlr-randr`) and `NativeBackend` (opusdm-compositor, its IPC)
-//! are the real ones, [`for_session`] picks one.
+//! and the hub use; `XrandrBackend` (X11, `xrandr`) and `NativeBackend`
+//! (opusdm-compositor, its IPC) are the real ones, [`for_session`] picks
+//! one.
 
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -12,7 +12,7 @@ use crate::commands::{xrandr_args, XRANDR};
 use crate::parse::{parse_query, Parsed};
 use crate::{Layout, ScreenError};
 
-/// Longest wait for `xrandr` or `wlr-randr`: a display server that does not
+/// Longest wait for `xrandr`: a display server that does not
 /// answer must not hang the window or the hub.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -96,17 +96,33 @@ impl ScreenBackend for SharedBackend {
     }
 }
 
-/// Why the session cannot be configured, or `None`.
-pub fn session_problem_from(window_system: opusdm_ipc::session::WindowSystem) -> Option<String> {
+/// What a Wayland session other than the native one is told.
+const UNSUPPORTED_SESSION: &str = "OpusDM screen settings need the X11 session or the OpusDM native session";
+
+/// Why the session cannot be configured, or `None`. `native` is whether it
+/// runs under opusdm-compositor, which takes the layout through its IPC; on
+/// any other Wayland session OpusDM cannot set the monitors.
+pub fn session_problem_from(window_system: opusdm_ipc::session::WindowSystem, native: bool) -> Option<String> {
+    use opusdm_ipc::session::WindowSystem;
     match window_system {
-        opusdm_ipc::session::WindowSystem::None => Some("No display: run opusdm-screen inside the OpusDM session.".to_string()),
+        WindowSystem::None => Some("No display: run opusdm-screen inside the OpusDM session.".to_string()),
+        WindowSystem::Wayland if !native => Some(UNSUPPORTED_SESSION.to_string()),
         _ => None,
     }
 }
 
 /// `session_problem_from` for the current environment.
 pub fn session_problem() -> Option<String> {
-    session_problem_from(opusdm_ipc::session::current())
+    session_problem_from(opusdm_ipc::session::current(), _under_native())
+}
+
+/// Whether this process runs under opusdm-compositor (always `false` when
+/// this build has no native support).
+fn _under_native() -> bool {
+    #[cfg(feature = "native")]
+    return opusdm_wayland::native::under_native();
+    #[cfg(not(feature = "native"))]
+    return false;
 }
 
 /// Which real backend a session uses.
@@ -114,32 +130,24 @@ pub fn session_problem() -> Option<String> {
 enum Kind {
     /// opusdm-compositor, through its IPC.
     Native,
-    /// `wlr-randr`.
-    WlrRandr,
     /// `xrandr`.
     Xrandr,
 }
 
-/// The backend kind for a session: the native compositor first (when this
-/// build has it), then `wlr-randr` on Wayland, `xrandr` otherwise.
-fn _kind(native: bool, wayland: bool) -> Kind {
-    if cfg!(feature = "native") && native { Kind::Native } else if wayland { Kind::WlrRandr } else { Kind::Xrandr }
+/// The backend kind for a session: the native compositor when this build
+/// has it and runs under it, `xrandr` otherwise.
+fn _kind(native: bool) -> Kind {
+    if cfg!(feature = "native") && native { Kind::Native } else { Kind::Xrandr }
 }
 
-/// The real backend of this session: the compositor's own IPC under
-/// opusdm-compositor, `wlr-randr` on other Wayland compositors, `xrandr`
-/// otherwise.
+/// The real backend of this session (see [`session_problem`] first): the
+/// compositor's own IPC under opusdm-compositor, `xrandr` otherwise.
 pub fn for_session() -> Box<dyn ScreenBackend + Send> {
-    #[cfg(feature = "native")]
-    let native = opusdm_wayland::native::under_native();
-    #[cfg(not(feature = "native"))]
-    let native = false;
-    match _kind(native, opusdm_ipc::session::is_wayland()) {
+    match _kind(_under_native()) {
         #[cfg(feature = "native")]
         Kind::Native => Box::new(NativeBackend),
         #[cfg(not(feature = "native"))]
-        Kind::Native => Box::new(WlrRandrBackend),
-        Kind::WlrRandr => Box::new(WlrRandrBackend),
+        Kind::Native => Box::new(XrandrBackend),
         Kind::Xrandr => Box::new(XrandrBackend),
     }
 }
@@ -189,8 +197,7 @@ fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, Screen
     let failed = |reason: String| ScreenError::CommandFailed { command: argv.join(" "), stderr: reason };
     let child = Command::new(program).args(&argv[1..]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            let package = if program == crate::wlr::WLR_RANDR { "wlr-randr" } else { "x11-xserver-utils" };
-            ScreenError::MissingTool { tool: program.clone(), package: package.to_string() }
+            ScreenError::MissingTool { tool: program.clone(), package: "x11-xserver-utils".to_string() }
         } else {
             failed(e.to_string())
         }
@@ -222,23 +229,6 @@ impl ScreenBackend for XrandrBackend {
     fn apply(&self, layout: &Layout) -> Result<(), ScreenError> {
         let current = self.query()?.layout;
         run(&xrandr_args(layout, &current)).map(|_| ())
-    }
-}
-
-/// The Wayland backend: `wlr-randr` (wlroots compositors).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WlrRandrBackend;
-
-impl ScreenBackend for WlrRandrBackend {
-    /// Run `wlr-randr --json` and parse it.
-    fn query(&self) -> Result<Parsed, ScreenError> {
-        let args = [crate::wlr::WLR_RANDR, "--json"].map(String::from);
-        crate::wlr::parse_json(&run(&args)?)
-    }
-
-    /// Run the one `wlr-randr` call that sets the whole layout.
-    fn apply(&self, layout: &Layout) -> Result<(), ScreenError> {
-        run(&crate::wlr::wlr_randr_args(layout)).map(|_| ())
     }
 }
 
@@ -351,18 +341,18 @@ mod tests {
 
     #[test]
     fn the_native_backend_is_chosen_only_under_the_native_compositor() {
-        assert_eq!(_kind(true, true), if cfg!(feature = "native") { Kind::Native } else { Kind::WlrRandr });
-        assert_eq!(_kind(false, true), Kind::WlrRandr);
-        assert_eq!(_kind(false, false), Kind::Xrandr);
-        assert_eq!(_kind(true, false), if cfg!(feature = "native") { Kind::Native } else { Kind::Xrandr });
+        assert_eq!(_kind(true), if cfg!(feature = "native") { Kind::Native } else { Kind::Xrandr });
+        assert_eq!(_kind(false), Kind::Xrandr);
     }
 
     #[test]
-    fn only_no_display_at_all_is_a_problem() {
+    fn no_display_or_a_wayland_session_outside_the_native_compositor_is_a_problem() {
         use opusdm_ipc::session::WindowSystem;
-        assert!(session_problem_from(WindowSystem::None).is_some());
-        assert_eq!(session_problem_from(WindowSystem::X11), None);
-        assert_eq!(session_problem_from(WindowSystem::Wayland), None);
+        assert!(session_problem_from(WindowSystem::None, false).is_some());
+        assert_eq!(session_problem_from(WindowSystem::X11, false), None);
+        assert_eq!(session_problem_from(WindowSystem::Wayland, true), None);
+        let other = session_problem_from(WindowSystem::Wayland, false).unwrap();
+        assert!(other.contains("native session"), "{other}");
     }
 
     #[test]

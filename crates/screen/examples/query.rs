@@ -1,4 +1,4 @@
-//! Prints what the real `xrandr` (X11) or `wlr-randr` (Wayland) reports,
+//! Prints what the real `xrandr` (X11) or opusdm-compositor (native) reports,
 //! parsed. Read only.
 
 use opusdm_screen::backend::for_session;

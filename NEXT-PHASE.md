@@ -56,14 +56,8 @@ the lock screen must ignore the inhibit.
 
 ## Generic Wayland support: remove later (from the labwc / Wayfire removal, 2026-11-29)
 
-OpusDM runs only in X11 and in its own native compositor. labwc and Wayfire are
-being removed; the generic code for other Wayland desktops (KDE, GNOME,
-Hyprland) stays for now and should be removed in a later phase:
-
-- hub global hotkeys through the GlobalShortcuts portal (`crates/hub`,
-  `global_keys_wl.rs` `portal` module);
-- screen layout through `wlr-randr` (`crates/screen`, `WlrRandr` backend) and
-  `wlr-randr` in the package `Recommends`;
-- the panel's generic wlr-foreign-toplevel window list fallback
-  (`crates/panel/src/wl_windows.rs`, the non-native path), only if the native
-  worker covers every case.
+Done 2026-12-03: the GlobalShortcuts portal hotkeys and the `wlr-randr` screen
+backend (with the hub's Wayland hot plug and the `Recommends`) are removed.
+Kept on purpose (owner decision 2026-12-03): the panel's wlr-foreign-toplevel
+window list, because it is also the fallback of the native session when the
+compositor's window watch cannot start.

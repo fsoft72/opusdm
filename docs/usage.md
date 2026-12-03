@@ -382,9 +382,8 @@ a **Bash** command or an **Exec** program, see below) and a
   grab keys: under the OpusDM native session the hub sends the global
   hotkeys to the compositor (`hotkeys/set` on its private IPC) and the
   compositor reports each press back to the hub, which runs the function. Under
-  other compositors (KDE Plasma, GNOME 48+, Hyprland) they go through the
-  GlobalShortcuts portal, which asks once to confirm them. `opusdm-hub --run FUNCTION` also works
-  from any script or keybind of your own.
+  other Wayland compositors the global hotkeys do not work (the hub logs it).
+  `opusdm-hub --run FUNCTION` also works from any script or keybind of your own.
 - A global hotkey runs the function on the current SOURCE lister's selection;
   with no lister open the selection is empty.
 
@@ -929,9 +928,9 @@ Arranges the monitors, like the Display Configuration of KDE Plasma.
   (it listens to RandR events and waits 0.5 s for them to settle). A set of monitors with no saved
   layout is left alone, a layout already in place is not applied again, and a change you make by
   hand while the monitors stay the same is never undone.
-- **Wayland:** under the OpusDM native session the compositor sets the monitors; on other wlroots compositors (sway) the monitors are read and set with `wlr-randr`
-  (package `wlr-randr`); there is no primary monitor, so that option is hidden. The hub reapplies
-  the saved layout when GTK reports a monitor change.
+- **Wayland:** under the OpusDM native session the compositor sets the monitors and reapplies the
+  saved layout on hot plug; there is no primary monitor, so that option is hidden. Other Wayland
+  compositors are not supported: the window says so.
 - **Limits:** with no display the window only says so. No gamma,
   night light or per-monitor wallpaper. Duplicate does not scale a picture to fit. Overlapping
   monitors are allowed (that is how Duplicate works) but are not reported.

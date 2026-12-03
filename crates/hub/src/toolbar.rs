@@ -277,7 +277,6 @@ fn build_ui(
     if let Some(d) = display.as_ref() {
         let (app, widgets) = (app.clone(), widgets.clone());
         opusdm_ui::watch_monitors(d, move |rects| {
-            crate::screen_hotplug::monitors_changed();
             reconcile_desktop_windows(&app, &widgets, rects);
         });
     }
