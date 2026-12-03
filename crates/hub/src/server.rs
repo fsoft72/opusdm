@@ -492,7 +492,7 @@ struct Hub {
     owner_tx: Sender<OwnerMsg>,
     /// The X11 grabs, created lazily on the first non-empty global set.
     global_keys: Option<crate::global_keys::GlobalKeys>,
-    /// The Wayland global hotkeys (the native compositor or the portal), created
+    /// The Wayland global hotkeys (the native compositor's table), created
     /// lazily like the X11 grabs.
     wayland_keys: Option<crate::global_keys_wl::GlobalKeysWl>,
     /// The X11 connection (or, on Wayland, every global hotkey backend)
@@ -823,7 +823,7 @@ impl Hub {
                 // compositor owns the lock there.
                 let link = if crate::global_keys_wl::under_native() {
                     opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: native session: the compositor draws the lock");
-                    let watch = self.wayland_keys.as_ref().and_then(|k| k.native_watch());
+                    let watch = self.wayland_keys.as_ref().map(|k| k.native_watch());
                     crate::lock::locker::SessionLink::Native(crate::lock::native::NativeLink::new(watch))
                 } else if opusdm_ipc::session::is_x11() {
                     opusdm_ipc::err_log!(crate::lock::LOG_TAG, "lock: X11 session: the idle worker and the locker's grabs");
@@ -1061,8 +1061,8 @@ impl Hub {
         }
     }
 
-    /// [`Self::apply_global_keys`] on Wayland: compositor keybinds or the
-    /// GlobalShortcuts portal (see `global_keys_wl`), started on first use.
+    /// [`Self::apply_global_keys`] on Wayland: opusdm-compositor's hotkey
+    /// table (see `global_keys_wl`), started on first use.
     fn apply_wayland_global_keys(&mut self, globals: &[bindings::Hotkey]) {
         if self.wayland_keys.is_none() && !self.x11_failed {
             let tx = self.owner_tx.clone();
