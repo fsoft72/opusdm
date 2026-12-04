@@ -327,12 +327,12 @@ struct ServerLaunch {
 /// tool (on only when `mcp_allowed` and the server is Claude Code).
 fn _launch(config: &AgentConfig, mcp_allowed: bool) -> ServerLaunch {
     let (program, args) = config.resolved();
-    let mcp = mcp_allowed && config.server == super::config::AgentServer::ClaudeCode;
+    let mcp = mcp_allowed && config.kind() == super::config::AgentServer::ClaudeCode;
     let runtime_dir = if mcp { std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from) } else { None };
     ServerLaunch {
         program,
         args,
-        system_prompt_append: system_prompt_append(config.server),
+        system_prompt_append: system_prompt_append(config.kind()),
         mcp,
         hello_timeout: HELLO_TIMEOUT,
         runtime_dir,

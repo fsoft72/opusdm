@@ -6,6 +6,8 @@ mod actions;
 mod agent;
 mod cli;
 mod config;
+#[cfg(test)]
+mod gtk_test;
 mod layout;
 mod links;
 mod pane;

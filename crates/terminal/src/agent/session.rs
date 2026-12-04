@@ -443,7 +443,7 @@ pub fn start(shared: &Rc<Shared>, window: &gtk::ApplicationWindow, sidebar: &Rc<
         flow: RefCell::new(Flow::default()),
         slots: RefCell::new(Slots::default()),
         permissions: RefCell::new(HashMap::new()),
-        prompt_context: RefCell::new(PromptContext::new(config.server)),
+        prompt_context: RefCell::new(PromptContext::new(config.kind())),
         config_options: RefCell::new(Vec::new()),
         restore: RefCell::new(Restore::default()),
         pending_pick: RefCell::new(None),
@@ -682,7 +682,7 @@ impl Session {
         self._forget_slots("the agent was restarted");
         self.sidebar.append_note(note);
         opusdm_ipc::debug_log!(TAG, "agent: restarting in {}", cwd.display());
-        *self.prompt_context.borrow_mut() = PromptContext::new(config.server);
+        *self.prompt_context.borrow_mut() = PromptContext::new(config.kind());
         handle.restart(&config, cwd, mcp_allowed);
     }
 

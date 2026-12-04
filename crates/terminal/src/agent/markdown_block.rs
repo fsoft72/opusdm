@@ -617,8 +617,8 @@ mod tests {
     const NARROW_PX: i32 = 120;
 
     /// The checks of a real `MarkdownBlock`: GTK needs a display, so the
-    /// test says plainly on stderr when it is skipped. One test function,
-    /// so GTK stays on one thread.
+    /// test says plainly on stderr when it is skipped. The checks run on the
+    /// crate's GTK test thread (`crate::gtk_test`).
     #[test]
     fn markdown_block_gtk_checks() {
         use std::io::Write;
@@ -627,13 +627,15 @@ mod tests {
             let _ = writeln!(std::io::stderr(), "SKIPPED: no DISPLAY, markdown_block_gtk_checks did not run");
             return;
         }
-        if let Err(e) = gtk::init() { panic!("gtk::init() failed although DISPLAY={display:?}: {e}"); }
-        _streamed_and_one_shot_blocks_show_the_same_text();
-        _the_timer_renders_and_finish_leaves_none_pending();
-        _wide_content_does_not_widen_the_block();
-        _a_rendering_keeps_the_selection();
-        _a_big_block_renders_only_at_the_end();
-        _a_dropped_block_removes_its_timer();
+        let ran = crate::gtk_test::run(|| {
+            _streamed_and_one_shot_blocks_show_the_same_text();
+            _the_timer_renders_and_finish_leaves_none_pending();
+            _wide_content_does_not_widen_the_block();
+            _a_rendering_keeps_the_selection();
+            _a_big_block_renders_only_at_the_end();
+            _a_dropped_block_removes_its_timer();
+        });
+        assert!(ran, "GTK could not be initialized although DISPLAY={display:?}");
     }
 
     /// Dropping a block with a pending refresh removes the timer source.

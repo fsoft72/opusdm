@@ -90,6 +90,7 @@ impl TerminalConfig {
         self.agent.sidebar_width = self.agent.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         self.agent.model = clean_choice(self.agent.model.take());
         self.agent.effort = clean_choice(self.agent.effort.take());
+        self.agent = self.agent.normalized();
         if self.font.trim().is_empty() {
             self.font = DEFAULT_FONT.to_string();
         }

@@ -2,7 +2,7 @@
 //! (`crates/terminal/examples/mock_acp_agent.rs`).
 
 use super::*;
-use crate::agent::config::AgentServer;
+use crate::agent::config::{AgentProfile, AgentServer};
 use crate::agent::options::ConfigOption;
 use std::path::Path;
 use std::sync::Once;
@@ -49,9 +49,21 @@ fn mock_path() -> PathBuf {
     binary
 }
 
+/// A config whose only profile is a `Custom` one running `command` with
+/// `arguments`.
+fn _custom_config(command: &str, arguments: Vec<String>) -> AgentConfig {
+    AgentConfig::single(AgentProfile { name: "Test".into(), kind: AgentServer::Custom, command: command.into(), arguments })
+}
+
+/// A config whose only profile is of `kind` (its program is a placeholder:
+/// the tests swap it for the mock).
+fn _kind_config(kind: AgentServer) -> AgentConfig {
+    AgentConfig::single(AgentProfile { name: "Test".into(), kind, command: "npx".into(), arguments: Vec::new() })
+}
+
 /// A `Custom` config running the mock with `args`.
 fn mock_config(args: &[&str]) -> AgentConfig {
-    AgentConfig { server: AgentServer::Custom, command: mock_path().to_string_lossy().to_string(), arguments: args.iter().map(|arg| arg.to_string()).collect(), ..Default::default() }
+    _custom_config(&mock_path().to_string_lossy(), args.iter().map(|arg| arg.to_string()).collect())
 }
 
 /// Waits up to `timeout` for the next event.
@@ -337,7 +349,7 @@ fn wait_error_then_disconnected(handle: &AgentHandle) -> String {
 
 #[test]
 fn a_server_that_cannot_start_reports_an_error_event() {
-    let config = AgentConfig { server: AgentServer::Custom, command: "/nonexistent".into(), arguments: Vec::new(), ..Default::default() };
+    let config = _custom_config("/nonexistent", Vec::new());
     let handle = start(&config, std::env::temp_dir());
     let message = wait_error_then_disconnected(&handle);
     assert!(message.contains("/nonexistent"), "{message}");
@@ -374,7 +386,7 @@ fn a_server_that_dies_shows_its_stderr() {
 #[test]
 fn an_empty_custom_command_is_rejected_without_spawning() {
     for command in ["", "   "] {
-        let config = AgentConfig { server: AgentServer::Custom, command: command.into(), arguments: vec!["x".into()], ..Default::default() };
+        let config = _custom_config(command, vec!["x".into()]);
         let handle = start(&config, std::env::temp_dir());
         let message = wait_error_then_disconnected(&handle);
         assert!(message.contains("command"), "{message}");
@@ -491,7 +503,7 @@ fn a_prompt_during_a_turn_is_an_error_event() {
 /// the program swapped for the mock: the real presets run `npx`) and waits
 /// for Ready.
 fn mock_for_server(server: AgentServer, cwd: &Path) -> AgentHandle {
-    let mut launch = _launch(&AgentConfig { server, ..Default::default() }, false);
+    let mut launch = _launch(&_kind_config(server), false);
     launch.program = mock_path().to_string_lossy().to_string();
     launch.args = Vec::new();
     let handle = _start(launch, cwd.to_path_buf());
@@ -848,7 +860,7 @@ fn runtime_dir() -> tempfile::TempDir {
 /// The Claude Code launch with MCP on, the mock as the server (with
 /// `args`) and `runtime_dir` as the runtime directory.
 fn mcp_launch(args: &[&str], runtime_dir: Option<PathBuf>) -> ServerLaunch {
-    let mut launch = _launch(&AgentConfig { server: AgentServer::ClaudeCode, ..Default::default() }, false);
+    let mut launch = _launch(&_kind_config(AgentServer::ClaudeCode), false);
     launch.program = mock_path().to_string_lossy().to_string();
     launch.args = args.iter().map(|arg| arg.to_string()).collect();
     launch.mcp = true;
@@ -947,13 +959,13 @@ fn claude_code_session_new_carries_the_mcp_server_and_disallows_bash() {
 #[test]
 fn pi_and_custom_session_new_is_unchanged() {
     for server in [AgentServer::Pi, AgentServer::Custom] {
-        let launch = _launch(&AgentConfig { server, ..Default::default() }, true);
+        let launch = _launch(&_kind_config(server), true);
         assert!(!launch.mcp, "{server:?}");
         let request = serde_json::to_value(_new_session_request(PathBuf::from("/w"), launch.system_prompt_append, None)).unwrap();
         assert_eq!(request, serde_json::to_value(NewSessionRequest::new(PathBuf::from("/w"))).unwrap(), "{server:?}");
     }
-    assert!(_launch(&AgentConfig { server: AgentServer::ClaudeCode, ..Default::default() }, true).mcp);
-    assert!(!_launch(&AgentConfig { server: AgentServer::ClaudeCode, ..Default::default() }, false).mcp);
+    assert!(_launch(&_kind_config(AgentServer::ClaudeCode), true).mcp);
+    assert!(!_launch(&_kind_config(AgentServer::ClaudeCode), false).mcp);
 }
 
 #[test]
@@ -1254,3 +1266,4 @@ fn nothing_of_the_mcp_side_follows_disconnected() {
         assert!(joined, "a caller thread panicked");
     }
 }
+

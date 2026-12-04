@@ -39,7 +39,7 @@
 use crate::actions::Action;
 use crate::agent::client::ServerCommand;
 use crate::agent::command_row::{command_heading, is_writing, CommandActions, COMMAND_CLASS};
-use crate::agent::config::{AgentConfig, AgentServer, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_MIN_WIDTH};
+use crate::agent::config::{AgentConfig, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TERMINAL_MIN_WIDTH};
 use crate::agent::markdown_block::MarkdownBlock;
 use crate::agent::options::{option_of, ConfigOption, OptionKind};
 use crate::layout;
@@ -1504,16 +1504,11 @@ fn _tool_label(title: &str, status: &str) -> String {
     format!("{title} [{status}]")
 }
 
-/// Name of the agent server in the status line.
+/// Name of the agent server in the status line: the name of the profile
+/// in use (never blank once the config is normalized).
 fn _server_name(config: &AgentConfig) -> String {
-    match config.server {
-        AgentServer::ClaudeCode => "Claude Code".to_string(),
-        AgentServer::Pi => "Pi".to_string(),
-        AgentServer::Custom => {
-            let name = config.command.rsplit('/').next().unwrap_or_default().trim();
-            if name.is_empty() { "Custom agent".to_string() } else { name.to_string() }
-        }
-    }
+    let name = config.active().name;
+    if name.trim().is_empty() { "Custom agent".to_string() } else { name }
 }
 
 /// What a key press in the input does: Enter (main or keypad) without
@@ -1806,12 +1801,10 @@ mod tests {
     fn the_status_names_the_server() {
         let mut config = AgentConfig::default();
         assert_eq!(_server_name(&config), "Claude Code");
-        config.server = AgentServer::Pi;
+        config.selected = "Pi".into();
         assert_eq!(_server_name(&config), "Pi");
-        config.server = AgentServer::Custom;
-        assert_eq!(_server_name(&config), "Custom agent");
-        config.command = "/usr/local/bin/my-agent".into();
-        assert_eq!(_server_name(&config), "my-agent");
+        let mine = crate::agent::config::AgentProfile { name: "My agent".into(), kind: crate::agent::config::AgentServer::Custom, command: "/usr/local/bin/my-agent".into(), arguments: Vec::new() };
+        assert_eq!(_server_name(&AgentConfig::single(mine)), "My agent");
     }
 
     #[test]
