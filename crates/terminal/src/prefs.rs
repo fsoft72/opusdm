@@ -30,7 +30,7 @@ const AGENT_NEW_NAME: &str = "New agent";
 /// is still allowed; the sidebar then reports the error at start).
 const AGENT_EMPTY_COMMAND_WARNING: &str = "This agent needs a command: with none it cannot start.";
 /// The note under the agent options.
-const AGENT_HINT: &str = "The default agents run npx, so they need Node.js and network at the first start: when npx is not in the PATH of the session, write its full path in Command. Type Claude Code adds the terminal tools and the working directory rule. Changes apply when the agent is (re)started: use Restart in the agent sidebar.";
+const AGENT_HINT: &str = "The default agents run npx, so they need Node.js and network at the first start: when npx is not in the PATH of the session, write its full path in Command (its folder is then searched for node too). Type Claude Code adds the terminal tools and the working directory rule. Changes apply when the agent is (re)started: use Restart in the agent sidebar.";
 
 /// One agent profile as the Agent page edits it: the arguments are kept as
 /// the typed text and `kind` is the Type dropdown index.

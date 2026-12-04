@@ -541,11 +541,36 @@ fn _session_thread(env: Arc<SessionEnv>, program: String, args: Vec<String>, inp
     env.emit(AgentEvent::Status(AgentStatus::Disconnected));
 }
 
+/// The `PATH` for a server run as `program`, when it must differ from the
+/// inherited `current` one: for an absolute `program` whose directory is not
+/// in `PATH`, that directory is added at the end. So `/opt/node/bin/npx`
+/// finds the `node` next to it (`npx` runs `#!/usr/bin/env node`) when the
+/// session `PATH` lacks it, while a `node` already in `PATH` still wins.
+/// `None` keeps the inherited `PATH` (a relative program, a directory
+/// already listed, a `PATH` or a directory that is not UTF-8).
+fn _child_path(program: &str, current: Option<std::ffi::OsString>) -> Option<String> {
+    let path = std::path::Path::new(program);
+    if !path.is_absolute() { return None; }
+    let dir = path.parent()?.to_str()?;
+    let current = match current {
+        None => String::new(),
+        Some(value) => value.into_string().ok()?,
+    };
+    if current.split(':').any(|entry| entry.trim_end_matches('/') == dir.trim_end_matches('/')) { return None; }
+    if current.is_empty() { return Some(dir.to_string()); }
+    Some(format!("{current}:{dir}"))
+}
+
 /// Spawns the server and serves the connection until a `Shutdown`, a closed
 /// command channel or the end of the server. The error carries the tail of
 /// the server's stderr.
 async fn _run_session(env: &Arc<SessionEnv>, program: &str, args: Vec<String>, inputs: Inputs) -> Result<(), String> {
-    let agent = AcpAgent::new(AcpAgentConfig::new(program).args(args));
+    let mut agent_config = AcpAgentConfig::new(program).args(args);
+    if let Some(path) = _child_path(program, std::env::var_os("PATH")) {
+        opusdm_ipc::debug_log!(TAG, "agent: PATH of the server ends with the directory of {program}");
+        agent_config = agent_config.env("PATH", path);
+    }
+    let agent = AcpAgent::new(agent_config);
     let (stdin, stdout, stderr, mut child) = agent.spawn_process().map_err(|err| format!("Cannot start the agent server {program}: {err}"))?;
     opusdm_ipc::debug_log!(TAG, "agent: server {program} spawned (pid {})", child.id());
     if !env.process.attach(child.id()) {

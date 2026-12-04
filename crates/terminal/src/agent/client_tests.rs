@@ -1267,3 +1267,31 @@ fn nothing_of_the_mcp_side_follows_disconnected() {
     }
 }
 
+#[test]
+fn an_absolute_program_adds_its_directory_at_the_end_of_path() {
+    let path = |text: &str| Some(std::ffi::OsString::from(text));
+    assert_eq!(_child_path("/opt/node/bin/npx", path("/usr/bin:/bin")), Some("/usr/bin:/bin:/opt/node/bin".to_string()));
+    assert_eq!(_child_path("/opt/node/bin/npx", None), Some("/opt/node/bin".to_string()));
+    assert_eq!(_child_path("/opt/node/bin/npx", path("")), Some("/opt/node/bin".to_string()));
+    assert_eq!(_child_path("/opt/node/bin/npx", path("/usr/bin:/opt/node/bin/")), None, "already listed");
+    assert_eq!(_child_path("npx", path("/usr/bin")), None, "a relative program keeps PATH");
+    assert_eq!(_child_path("bin/npx", path("/usr/bin")), None, "a relative program keeps PATH");
+}
+
+#[test]
+fn an_absolute_program_finds_an_interpreter_next_to_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, body).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    };
+    // A fake `node` next to the program: it runs the mock agent, as
+    // `#!/usr/bin/env node` makes the real npx run node.
+    write("opusdm-test-interp", &format!("#!/bin/sh\nexec {} \"$@\"\n", mock_path().display()));
+    let program = write("launcher", "#!/usr/bin/env opusdm-test-interp\n");
+    let handle = start(&_custom_config(&program.to_string_lossy(), Vec::new()), std::env::temp_dir());
+    wait_ready(&handle);
+}
