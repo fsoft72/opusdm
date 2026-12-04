@@ -16,6 +16,12 @@ pub const DEFAULT_SCROLLBACK_LINES: u32 = 2000;
 /// Largest finite scrollback accepted (0 already means unlimited).
 pub const MAX_SCROLLBACK_LINES: u32 = 1_000_000;
 
+/// Width in pixels of the scrollbar slider unless the user picks another value.
+pub const DEFAULT_SCROLLBAR_WIDTH: u32 = 4;
+
+/// Smallest and largest scrollbar slider width accepted, in pixels.
+pub const SCROLLBAR_WIDTH_RANGE: (u32, u32) = (2, 20);
+
 /// Font used when the config does not name one.
 pub const DEFAULT_FONT: &str = "Monospace 11";
 
@@ -52,6 +58,8 @@ pub struct TerminalConfig {
     pub font: String,
     /// Lines of scrollback per terminal; 0 means unlimited.
     pub scrollback_lines: u32,
+    /// Width in pixels of the scrollbar slider next to each terminal.
+    pub scrollbar_width: u32,
     /// Shape of the text cursor.
     pub cursor_shape: CursorShape,
     /// Whether the cursor blinks.
@@ -73,6 +81,7 @@ impl Default for TerminalConfig {
             theme: crate::theme::DEFAULT_THEME.to_string(),
             font: DEFAULT_FONT.to_string(),
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
+            scrollbar_width: DEFAULT_SCROLLBAR_WIDTH,
             cursor_shape: CursorShape::default(),
             cursor_blink: true,
             audible_bell: false,
@@ -87,6 +96,7 @@ impl TerminalConfig {
     /// The config with every value inside its allowed range.
     fn sanitized(mut self) -> Self {
         self.scrollback_lines = self.scrollback_lines.min(MAX_SCROLLBACK_LINES);
+        self.scrollbar_width = self.scrollbar_width.clamp(SCROLLBAR_WIDTH_RANGE.0, SCROLLBAR_WIDTH_RANGE.1);
         self.agent.sidebar_width = self.agent.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         self.agent.model = clean_choice(self.agent.model.take());
         self.agent.effort = clean_choice(self.agent.effort.take());
@@ -236,6 +246,18 @@ mod tests {
         let config = load_from(&path);
         assert_eq!(config.scrollback_lines, MAX_SCROLLBACK_LINES);
         assert_eq!(config.font, DEFAULT_FONT);
+    }
+
+    #[test]
+    fn the_scrollbar_width_defaults_and_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        std::fs::write(&path, r#"{"theme": "Dracula"}"#).unwrap();
+        assert_eq!(load_from(&path).scrollbar_width, DEFAULT_SCROLLBAR_WIDTH);
+        std::fs::write(&path, r#"{"scrollbar_width": 500}"#).unwrap();
+        assert_eq!(load_from(&path).scrollbar_width, SCROLLBAR_WIDTH_RANGE.1);
+        std::fs::write(&path, r#"{"scrollbar_width": 0}"#).unwrap();
+        assert_eq!(load_from(&path).scrollbar_width, SCROLLBAR_WIDTH_RANGE.0);
     }
 
     #[test]

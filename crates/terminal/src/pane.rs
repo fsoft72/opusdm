@@ -30,6 +30,18 @@ const ZOOM_STEP: f64 = 1.1;
 /// Smallest and largest zoom factor.
 const ZOOM_RANGE: (f64, f64) = (0.25, 4.0);
 
+/// CSS that gives the scrollbar of every pane a slider `width` pixels wide
+/// with a 1 pixel gap on each side. The theme (Breeze) widens the slider
+/// with a transparent border and negative margins: both are reset here,
+/// otherwise the column stays as wide as the theme wants.
+pub fn scrollbar_css(width: u32) -> String {
+    format!(
+        ".{PANE_CLASS} > scrollbar.vertical {{ min-width: 0; }}\n\
+         .{PANE_CLASS} > scrollbar.vertical > range > trough {{ min-width: {width}px; margin: 0 1px; padding: 0; }}\n\
+         .{PANE_CLASS} > scrollbar.vertical > range > trough > slider {{ min-width: {width}px; margin: 0; border-width: 0; }}\n"
+    )
+}
+
 /// Create a terminal running `command` (the user's shell when `None`) in
 /// `cwd` (the process directory when `None`), wrapped in its pane box. The
 /// pane box is the terminal's parent.
@@ -382,4 +394,17 @@ pub fn detect_user_shell() -> String {
         }
     };
     from_passwd.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scrollbar_css_sets_the_slider_and_trough_width() {
+        let css = scrollbar_css(7);
+        assert!(css.contains(".term-pane > scrollbar.vertical > range > trough { min-width: 7px;"), "{css}");
+        assert!(css.contains("trough > slider { min-width: 7px; margin: 0; border-width: 0; }"), "{css}");
+        assert!(!css.contains("\\"), "{css}");
+    }
 }

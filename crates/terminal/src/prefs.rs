@@ -4,7 +4,7 @@
 
 use crate::actions::Action;
 use crate::agent::config::{unique_name, AgentConfig, AgentProfile, AgentServer};
-use crate::config::{CursorShape, TerminalConfig, MAX_SCROLLBACK_LINES};
+use crate::config::{CursorShape, TerminalConfig, MAX_SCROLLBACK_LINES, SCROLLBAR_WIDTH_RANGE};
 use crate::shared::Shared;
 use crate::theme::{user_theme_path, user_themes_dir};
 use crate::theme_editor::ThemeEditor;
@@ -101,6 +101,7 @@ struct Form {
     export_theme: gtk::Button,
     font: gtk::FontDialogButton,
     scrollback: gtk::SpinButton,
+    scrollbar_width: gtk::SpinButton,
     cursor_shape: gtk::DropDown,
     cursor_blink: gtk::CheckButton,
     audible_bell: gtk::CheckButton,
@@ -420,6 +421,10 @@ fn build_form(shared: &Shared, config: &TerminalConfig, content: &gtk::Box) -> F
     scrollback.set_value(f64::from(config.scrollback_lines));
     scrollback.set_tooltip_text(Some("0 keeps every line (unlimited)"));
     row(&scroll, 0, "Scrollback lines (0 = unlimited)", &scrollback);
+    let scrollbar_width = gtk::SpinButton::with_range(f64::from(SCROLLBAR_WIDTH_RANGE.0), f64::from(SCROLLBAR_WIDTH_RANGE.1), 1.0);
+    scrollbar_width.set_value(f64::from(config.scrollbar_width));
+    scrollbar_width.set_tooltip_text(Some("Width of the scrollbar slider, in pixels"));
+    row(&scroll, 1, "Scrollbar width (px)", &scrollbar_width);
     general.append(&scroll);
 
     let hint = gtk::Label::new(Some("Grab... records a key combination; or type it in GTK syntax, e.g. <Ctrl><Shift>e. Leave empty to disable."));
@@ -477,7 +482,7 @@ fn build_form(shared: &Shared, config: &TerminalConfig, content: &gtk::Box) -> F
     content.append(&notebook);
 
     Form {
-        theme, reset_theme, export_theme, font, scrollback, cursor_shape, cursor_blink, audible_bell, bold_is_bright, hotkeys,
+        theme, reset_theme, export_theme, font, scrollback, scrollbar_width, cursor_shape, cursor_blink, audible_bell, bold_is_bright, hotkeys,
         agent,
     }
 }
@@ -620,6 +625,7 @@ fn read_general(form: &Form, mut config: TerminalConfig) -> TerminalConfig {
         config.font = desc.to_string();
     }
     config.scrollback_lines = form.scrollback.value_as_int().max(0) as u32;
+    config.scrollbar_width = form.scrollbar_width.value_as_int().max(0) as u32;
     config.cursor_shape = CursorShape::ALL.get(form.cursor_shape.selected() as usize).copied().unwrap_or_default();
     config.cursor_blink = form.cursor_blink.is_active();
     config.audible_bell = form.audible_bell.is_active();
@@ -647,6 +653,8 @@ fn connect_preview(shared: &Rc<Shared>, form: &Rc<Form>) {
     form.cursor_shape.connect_selected_notify(move |_| r());
     let r = refresh.clone();
     form.scrollback.connect_value_changed(move |_| r());
+    let r = refresh.clone();
+    form.scrollbar_width.connect_value_changed(move |_| r());
     for check in [&form.cursor_blink, &form.audible_bell, &form.bold_is_bright] {
         let r = refresh.clone();
         check.connect_toggled(move |_| r());

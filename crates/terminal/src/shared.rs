@@ -23,6 +23,9 @@ pub struct Shared {
     /// The agent bridge (and its done socket), created on first use so a
     /// process that never runs an agent command creates no socket.
     bridge: RefCell<Option<Rc<Bridge>>>,
+    /// Display-wide style of the pane scrollbars, reloaded when the
+    /// scrollbar width changes (Preferences preview or Save).
+    scrollbar_css: gtk::CssProvider,
 }
 
 impl Shared {
@@ -34,7 +37,9 @@ impl Shared {
             themes: RefCell::new(theme::all_themes()),
             focus_history: RefCell::new(Vec::new()),
             bridge: RefCell::new(None),
+            scrollbar_css: gtk::CssProvider::new(),
         });
+        shared.install_scrollbar_css();
         // `Shared` is kept alive by closures until the process ends, so the
         // bridge is closed here (its socket file removed) and not by a drop.
         let weak = Rc::downgrade(&shared);
@@ -43,6 +48,22 @@ impl Shared {
             None => opusdm_ipc::err_log!("opusdm-terminal", "shutdown: the terminal state is already gone, no bridge to close"),
         });
         shared
+    }
+
+    /// Add the scrollbar style to the default display, above the app CSS,
+    /// and load the width of the current config.
+    fn install_scrollbar_css(&self) {
+        let Some(display) = gtk::gdk::Display::default() else {
+            opusdm_ipc::err_log!("opusdm-terminal", "no default display: the scrollbar width option is not applied");
+            return;
+        };
+        gtk::style_context_add_provider_for_display(&display, &self.scrollbar_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        self.apply_scrollbar_width(self.config.borrow().scrollbar_width);
+    }
+
+    /// Give every pane scrollbar a slider `width` pixels wide.
+    fn apply_scrollbar_width(&self, width: u32) {
+        self.scrollbar_css.load_from_data(&crate::pane::scrollbar_css(width));
     }
 
     /// A copy of the current config.
@@ -116,6 +137,7 @@ impl Shared {
     /// Apply `config` with the colours of `theme` (which may be an unsaved
     /// edit) to every open terminal.
     pub fn preview_with(&self, config: &TerminalConfig, theme: &TerminalTheme) {
+        self.apply_scrollbar_width(config.scrollbar_width);
         for term in self.all_terminals() {
             crate::pane::apply_config(&term, config, theme);
         }
