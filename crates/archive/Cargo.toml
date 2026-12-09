@@ -18,4 +18,4 @@ tempfile.workspace = true
 tar.workspace = true
 zip.workspace = true
 flate2.workspace = true
-zstd = "0.13"
+zstd = "0.14"

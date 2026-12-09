@@ -5,8 +5,8 @@ use crate::errors::FsError;
 use opusdm_ipc::glob::GlobSet;
 use std::collections::HashSet;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use walkdir::os::unix::FileTypeExt;
 use walkdir::WalkDir;
 
 /// One entry to recreate at the destination. `rel` is relative to the
