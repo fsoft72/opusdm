@@ -270,6 +270,31 @@ pub(crate) mod tests {
         assert_eq!(guard_render("page 2", || 7).unwrap(), 7);
     }
 
+    /// A page filled with a tiling pattern whose steps are huge (what mPDF writes
+    /// for a page background picture). No xref table: the parser rebuilds it.
+    fn pdf_with_huge_tiling_step() -> Vec<u8> {
+        let pattern = "q 0 0.6 0 rg 0 0 100 100 re f Q";
+        let page = "q /Pattern cs /P1 scn 0 100 200 -100 re f Q";
+        format!("%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length {} >>\nstream\n{page}\nendstream\nendobj\n\
+5 0 obj\n<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 100 100] /XStep 99999 /YStep 99999 /Resources << >> /Length {} >>\nstream\n{pattern}\nendstream\nendobj\n\
+trailer\n<< /Size 6 /Root 1 0 R >>\n%%EOF\n", page.len(), pattern.len()).into_bytes()
+    }
+
+    #[test]
+    fn a_tiling_pattern_with_a_huge_step_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiling.pdf");
+        std::fs::write(&path, pdf_with_huge_tiling_step()).unwrap();
+        let page = render_page(&open(&path).unwrap(), 0, 1.0).unwrap();
+        // The pattern tile (green) covers the left half of the page, the rest is white.
+        assert_eq!(pixel(&page.raw, 50, 50), [0, 153, 0, 255]);
+        assert_eq!(pixel(&page.raw, 150, 50), [255, 255, 255, 255]);
+    }
+
     #[test]
     fn a_missing_page_is_an_error() {
         let dir = tempfile::tempdir().unwrap();

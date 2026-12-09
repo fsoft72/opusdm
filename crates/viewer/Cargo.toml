@@ -18,7 +18,7 @@ opusdm-archive = { path = "../archive" }
 opusdm-iconview = { path = "../iconview" }
 gtk4.workspace = true
 async-channel.workspace = true
-hayro = "0.8"
+hayro = "0.10"
 resvg = "0.49"
 quick-xml = { version = "0.41", features = ["escape-html"] }
 opusdm-highlight = { path = "../highlight" }
