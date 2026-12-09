@@ -1,6 +1,5 @@
 //! Starting what the user chose: an application or a command line.
 
-use gtk4::gio;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 

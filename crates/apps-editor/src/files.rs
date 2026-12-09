@@ -1,7 +1,5 @@
 //! Where the editor reads and writes `.desktop` files.
 
-use gtk4 as gtk;
-use gtk::gio;
 use opusdm_ipc::desktop_entry::{self, DesktopFields};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

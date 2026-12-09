@@ -2,7 +2,6 @@
 
 use crate::types::{IconEntry, IconKind};
 use gtk4 as gtk;
-use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::RefCell;

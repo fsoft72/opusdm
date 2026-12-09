@@ -7,7 +7,6 @@
 
 use gtk4 as gtk;
 use gtk::gdk;
-use gtk::gio;
 use gtk::prelude::*;
 use crate::widgets;
 use opusdm_apps::apps;

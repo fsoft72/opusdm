@@ -4,7 +4,6 @@
 
 use crate::files;
 use gtk4 as gtk;
-use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use opusdm_ipc::desktop_entry::{self, DesktopFields};
