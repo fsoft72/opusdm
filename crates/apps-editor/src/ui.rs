@@ -341,7 +341,7 @@ impl Editor {
         if let Some(f) = self.edited.borrow().get(id) {
             return (f.name.clone(), _icon_image(&f.icon, ROW_ICON_SIZE));
         }
-        match gio::DesktopAppInfo::new(id).or_else(|| gio::DesktopAppInfo::from_filename(id)) {
+        match gio_unix::DesktopAppInfo::new(id).or_else(|| gio_unix::DesktopAppInfo::from_filename(id)) {
             Some(info) => {
                 let image = match info.icon() {
                     Some(icon) => gtk::Image::from_gicon(&icon),

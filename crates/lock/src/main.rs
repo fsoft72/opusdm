@@ -809,7 +809,7 @@ fn start(args: &Args, display: &gtk::gdk::Display, main_loop: &glib::MainLoop) -
         let fd = ctrl.x11.as_ref().and_then(|x| x.placer.as_ref()).map(|p| p.borrow().fd());
         if let Some(fd) = fd {
             let c = ctrl.clone();
-            glib::source::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, cond| {
+            glib_unix::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, cond| {
                 if cond.intersects(glib::IOCondition::HUP | glib::IOCondition::ERR) {
                     err_log!(LOG_TAG, "the placement X connection closed: no more root events (the 1 s restack goes on)");
                     return glib::ControlFlow::Break;

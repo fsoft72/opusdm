@@ -17,6 +17,7 @@ path = "src/main.rs"
 opusdm-ui = { path = "../ui" }
 opusdm-ipc = { path = "../ipc" }
 gtk4.workspace = true
+gio-unix.workspace = true
 opusdm-apps = { path = "../apps" }
 async-channel.workspace = true
 

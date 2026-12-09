@@ -35,7 +35,7 @@ gtk4.workspace = true
 walkdir.workspace = true
 sha2.workspace = true
 md-5.workspace = true
-vte4 = { version = "0.9", optional = true }
+vte4 = { version = "0.10", optional = true }
 tempfile.workspace = true
 
 [dev-dependencies]

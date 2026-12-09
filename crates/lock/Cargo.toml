@@ -18,6 +18,7 @@ path = "src/main.rs"
 async-channel.workspace = true
 gdk4-x11.workspace = true
 gtk4.workspace = true
+glib-unix.workspace = true
 libc.workspace = true
 libloading.workspace = true
 opusdm-ipc = { path = "../ipc" }

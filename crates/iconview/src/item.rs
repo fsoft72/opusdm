@@ -308,16 +308,16 @@ impl IconItem {
 
 /// The application a `.desktop` file entry describes, or `None` for any
 /// other entry and for a file GIO cannot parse.
-fn desktop_app_info(entry: &IconEntry) -> Option<gio::DesktopAppInfo> {
+fn desktop_app_info(entry: &IconEntry) -> Option<gio_unix::DesktopAppInfo> {
     if entry.kind != IconKind::File || entry.ext.as_deref() != Some("desktop") {
         return None;
     }
-    gio::DesktopAppInfo::from_filename(&entry.path)
+    gio_unix::DesktopAppInfo::from_filename(&entry.path)
 }
 
 /// The `Icon=` of `info` from the icon theme at `size` px, or `None` when it
 /// has none or the theme does not know it.
-fn app_icon(info: &gio::DesktopAppInfo, size: i32, scale: i32) -> Option<gtk::IconPaintable> {
+fn app_icon(info: &gio_unix::DesktopAppInfo, size: i32, scale: i32) -> Option<gtk::IconPaintable> {
     let icon = info.icon()?;
     let display = gtk::gdk::Display::default()?;
     let theme = gtk::IconTheme::for_display(&display);
