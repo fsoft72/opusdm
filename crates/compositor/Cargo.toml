@@ -37,7 +37,7 @@ smithay = { version = "0.7", default-features = false, features = [
 [dev-dependencies]
 tempfile.workspace = true
 opusdm-wayland = { path = "../wayland" }
-smithay-client-toolkit = "0.20"
+smithay-client-toolkit = "0.21"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
