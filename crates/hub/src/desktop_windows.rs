@@ -238,7 +238,7 @@ pub(crate) fn open_file(parent: &gtk::ApplicationWindow, cmd_tx: &std::sync::mps
 /// launch it on Launch. A file GIO cannot parse goes to the default
 /// application instead, so it can still be looked at. Failures are logged.
 fn launch_desktop_file(parent: &gtk::ApplicationWindow, path: &Path) {
-    let Some(info) = gio::DesktopAppInfo::from_filename(path) else {
+    let Some(info) = gio_unix::DesktopAppInfo::from_filename(path) else {
         opusdm_ipc::err_log!("hub", "{} is not a valid .desktop file, opening it instead", path.display());
         if let Err(e) = open_default(path) {
             opusdm_ipc::err_log!("hub", "cannot open {}: {e}", path.display());
@@ -535,7 +535,7 @@ pub(crate) fn launch_entry(widgets: &Rc<Widgets>, entry: &opusdm_iconview::IconE
         LaunchAction::Lister => {
             opusdm_hub::channels::send_or_log(&widgets.cmd_tx, HubCmd::SpawnRequested { start_path: Some(entry.path.clone()) }, "hub command");
         }
-        LaunchAction::DesktopEntry => match gio::DesktopAppInfo::from_filename(&entry.path) {
+        LaunchAction::DesktopEntry => match gio_unix::DesktopAppInfo::from_filename(&entry.path) {
             Some(info) => {
                 if let Err(e) = info.launch(&[], gio::AppLaunchContext::NONE) {
                     opusdm_ipc::err_log!("hub", "cannot launch {}: {e}", entry.path.display());

@@ -25,7 +25,7 @@ pub fn needs_update(current: Option<&str>) -> bool {
 pub fn ensure_default() {
     let current = gio::AppInfo::default_for_type(FOLDER_MIME, false).and_then(|a| a.id());
     if !needs_update(current.as_deref()) { return; }
-    let Some(lister) = gio::DesktopAppInfo::new(LISTER_DESKTOP_ID) else {
+    let Some(lister) = gio_unix::DesktopAppInfo::new(LISTER_DESKTOP_ID) else {
         opusdm_ipc::err_log!("opusdm-hub", "{LISTER_DESKTOP_ID} is not installed: folders keep opening with {current:?}");
         return;
     };

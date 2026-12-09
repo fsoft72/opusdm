@@ -9,7 +9,7 @@ use crate::loader::RawImage;
 use crate::pdf_detail::{DetailAnswer, DetailTile, MAX_TILE_SIDE};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
-use resvg::usvg::fontdb;
+use resvg::usvg::{FontdbResolver, Resolvers};
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -57,17 +57,16 @@ pub fn start_worker(answers: async_channel::Sender<DetailAnswer>) -> mpsc::Sende
 }
 
 /// The fonts of the system, for the text of the drawings.
-fn _system_fonts() -> Arc<fontdb::Database> {
-    let mut database = fontdb::Database::new();
-    database.load_system_fonts();
-    Arc::new(database)
+fn _system_fonts() -> Arc<FontdbResolver> {
+    Arc::new(FontdbResolver::system())
 }
 
 /// Read and parse the SVG at `path`; relative images are looked up next to it.
-pub fn parse(path: &Path, fonts: Arc<fontdb::Database>) -> Result<usvg::Tree, String> {
+pub fn parse(path: &Path, fonts: Arc<FontdbResolver>) -> Result<usvg::Tree, String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let options = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), fontdb: fonts, ..Default::default() };
-    usvg::Tree::from_data(&data, &options).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+    let options = usvg::Options { resources_dir: path.parent().map(Path::to_path_buf), ..Default::default() };
+    let resolvers = Resolvers { font: &*fonts, ..Default::default() };
+    usvg::Tree::from_data(&data, &options, &resolvers).map_err(|e| format!("cannot parse {}: {e}", path.display()))
 }
 
 /// Render the window of `request`, with straight alpha like the decoded pictures.
@@ -96,7 +95,7 @@ mod tests {
     /// A 10 x 10 drawing: the left half has the fill `color`, the rest is transparent.
     fn tree(color: &str) -> usvg::Tree {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="10" fill="{color}"/></svg>"#);
-        usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap()
+        usvg::Tree::from_str(&svg, &usvg::Options::default(), &Resolvers::default()).unwrap()
     }
 
     /// A request for a window of a picture decoded at `picture`.
@@ -146,7 +145,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.svg");
         std::fs::write(&bad, "not a drawing").unwrap();
-        let fonts = Arc::new(fontdb::Database::new());
+        let fonts = Arc::new(FontdbResolver::default());
         assert!(parse(&bad, fonts.clone()).unwrap_err().contains("bad.svg"));
         assert!(parse(&dir.path().join("missing.svg"), fonts).unwrap_err().contains("missing.svg"));
     }

@@ -10,15 +10,15 @@ use std::os::unix::fs::PermissionsExt;
 
 /// The file name of the program `info` runs; `None` when the entry has no
 /// `Exec=`: GIO returns NULL there and the binding would panic.
-pub fn program_name(info: &gio::DesktopAppInfo) -> Option<String> {
+pub fn program_name(info: &gio_unix::DesktopAppInfo) -> Option<String> {
     if !info.has_key("Exec") {
         return None;
     }
-    info.executable().file_name().map(|name| name.to_string_lossy().to_string())
+    info.executable()?.file_name().map(|name| name.to_string_lossy().to_string())
 }
 
 /// The entry for one desktop application; `None` when it has no id.
-pub fn app_entry(info: &gio::DesktopAppInfo) -> Option<Entry> {
+pub fn app_entry(info: &gio_unix::DesktopAppInfo) -> Option<Entry> {
     let id = info.id()?.to_string();
     let generic = info.generic_name().map(|s| s.to_string()).unwrap_or_default();
     let description = info.description().map(|s| s.to_string()).unwrap_or_default();
@@ -44,7 +44,7 @@ pub fn installed_entries() -> Vec<Entry> {
     gio::AppInfo::all()
         .into_iter()
         .filter(|info| info.should_show())
-        .filter_map(|info| info.downcast::<gio::DesktopAppInfo>().ok())
+        .filter_map(|info| info.downcast::<gio_unix::DesktopAppInfo>().ok())
         .filter_map(|info| app_entry(&info))
         .collect()
 }
@@ -86,7 +86,7 @@ mod tests {
         let keyfile = gtk4::glib::KeyFile::new();
         keyfile.set_string("Desktop Entry", "Type", "Application");
         keyfile.set_string("Desktop Entry", "Name", "No Exec");
-        let info = gio::DesktopAppInfo::from_keyfile(&keyfile).expect("keyfile app info");
+        let info = gio_unix::DesktopAppInfo::from_keyfile(&keyfile).expect("keyfile app info");
         assert_eq!(program_name(&info), None);
     }
 
@@ -96,7 +96,7 @@ mod tests {
         keyfile.set_string("Desktop Entry", "Type", "Application");
         keyfile.set_string("Desktop Entry", "Name", "With Exec");
         keyfile.set_string("Desktop Entry", "Exec", "/usr/bin/true %U");
-        let info = gio::DesktopAppInfo::from_keyfile(&keyfile).expect("keyfile app info");
+        let info = gio_unix::DesktopAppInfo::from_keyfile(&keyfile).expect("keyfile app info");
         assert_eq!(program_name(&info).as_deref(), Some("true"));
     }
 }

@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Surface},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm, delegate_xdg_popup,
-    delegate_xdg_shell, delegate_xdg_window,
+    delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -1709,7 +1708,7 @@ impl TestClient {
         let wl = surface.wl_surface();
         let id = wl.id();
         self.app.frames.retain(|f| f != &id);
-        wl.frame(&self.qh, wl.clone());
+        wl.frame(&self.qh, smithay_client_toolkit::compositor::FrameCallbackData(wl.clone()));
         wl.commit();
         self.dispatch_until(timeout, |app| app.frames.contains(&id))
     }
@@ -2255,13 +2254,7 @@ impl ProvidesRegistryState for ClientApp {
     registry_handlers![OutputState];
 }
 
-delegate_compositor!(ClientApp);
-delegate_output!(ClientApp);
-delegate_shm!(ClientApp);
-delegate_xdg_shell!(ClientApp);
-delegate_xdg_popup!(ClientApp);
-delegate_xdg_window!(ClientApp);
-delegate_layer!(ClientApp);
+delegate_dispatch2!(ClientApp);
 delegate_registry!(ClientApp);
 
 /// An X11 client of the compositor's XWayland (`x11rb`, its own connection).

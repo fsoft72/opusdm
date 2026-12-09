@@ -1,6 +1,5 @@
 //! Starting what the user chose: an application or a command line.
 
-use gtk4::gio;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -41,7 +40,7 @@ pub fn spawn_detached(argv: &[String]) -> Result<(), String> {
 /// Start the application with desktop file id `id` through the display's
 /// launch context.
 pub fn launch_app(id: &str) -> Result<(), String> {
-    let info = gio::DesktopAppInfo::new(id).ok_or_else(|| format!("application '{id}' is not installed"))?;
+    let info = gio_unix::DesktopAppInfo::new(id).ok_or_else(|| format!("application '{id}' is not installed"))?;
     opusdm_apps::apps::launch(&info);
     Ok(())
 }

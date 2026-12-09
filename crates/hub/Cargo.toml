@@ -31,7 +31,8 @@ async-channel.workspace = true
 signal-hook.workspace = true
 libc.workspace = true
 gtk4.workspace = true
-x11rb = { version = "0.13", features = ["randr", "screensaver", "dpms"] }
+gio-unix.workspace = true
+x11rb = { version = "0.14", features = ["randr", "screensaver", "dpms"] }
 opusdm-x11 = { path = "../x11" }
 opusdm-wayland = { path = "../wayland" }
 serde.workspace = true

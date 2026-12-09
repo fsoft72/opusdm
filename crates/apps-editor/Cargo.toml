@@ -14,4 +14,5 @@ opusdm-ipc = { path = "../ipc" }
 opusdm-ui = { path = "../ui" }
 opusdm-dock = { path = "../dock" }
 gtk4.workspace = true
+gio-unix.workspace = true
 dirs.workspace = true

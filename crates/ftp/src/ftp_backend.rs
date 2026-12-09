@@ -80,6 +80,8 @@ impl FtpFs {
 /// Turn one `LIST` line into an entry; lines that are not entries (`total 4`)
 /// give `None`.
 pub(crate) fn parse_list_line(line: &str) -> Option<RemoteEntry> {
+    // suppaftp 13 turns the `total 12` header of a Unix listing into a file of that name.
+    if line.strip_prefix("total ").is_some_and(|n| !n.trim().is_empty() && n.trim().bytes().all(|b| b.is_ascii_digit())) { return None; }
     let file = File::try_from(line).ok()?;
     let name = file.name().to_string();
     if name == "." || name == ".." {
@@ -108,7 +110,7 @@ impl RemoteFs for FtpFs {
             let copied = copy_chunked(&mut stream, out);
             // Always read the server's reply, even after a failed or cancelled
             // copy, so the control connection stays in step for the next command.
-            let finalized = s.finalize_retr_stream(stream).map_err(failed);
+            let finalized = stream.finish().map_err(failed);
             let copied = copied?;
             finalized?;
             Ok(copied)
@@ -119,7 +121,7 @@ impl RemoteFs for FtpFs {
         with_stream!(&mut self.conn, s => {
             let mut stream = s.put_with_stream(path).map_err(failed)?;
             let copied = copy_chunked(data, &mut stream);
-            let finalized = s.finalize_put_stream(stream).map_err(failed);
+            let finalized = stream.finish().map_err(failed);
             let copied = copied?;
             finalized?;
             Ok(copied)

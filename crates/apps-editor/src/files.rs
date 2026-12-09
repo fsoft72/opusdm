@@ -1,7 +1,5 @@
 //! Where the editor reads and writes `.desktop` files.
 
-use gtk4 as gtk;
-use gtk::gio;
 use opusdm_ipc::desktop_entry::{self, DesktopFields};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +21,7 @@ pub fn target_path(id: &str) -> Option<PathBuf> {
 /// file at the target path when it exists (an entry the system does not
 /// list, such as a broken one, is still the file the write replaces).
 fn _source_path(id: &str) -> Option<PathBuf> {
-    let info = if id.starts_with('/') { gio::DesktopAppInfo::from_filename(id) } else { gio::DesktopAppInfo::new(id) };
+    let info = if id.starts_with('/') { gio_unix::DesktopAppInfo::from_filename(id) } else { gio_unix::DesktopAppInfo::new(id) };
     info.and_then(|i| i.filename()).or_else(|| target_path(id).filter(|p| p.exists()))
 }
 
@@ -50,7 +48,7 @@ pub fn load_fields(id: &str) -> Option<DesktopFields> {
 
 /// Whether an entry with this `id` exists on the system or in the user directory.
 pub fn id_taken(id: &str) -> bool {
-    gio::DesktopAppInfo::new(id).is_some() || target_path(id).is_some_and(|p| p.exists())
+    gio_unix::DesktopAppInfo::new(id).is_some() || target_path(id).is_some_and(|p| p.exists())
 }
 
 /// Write `fields` for `id`, based on the file that currently provides it (so

@@ -11,6 +11,7 @@ opusdm-ui = { path = "../ui" }
 opusdm-apps = { path = "../apps" }
 opusdm-fsops = { path = "../fsops" }
 gtk4.workspace = true
+gio-unix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

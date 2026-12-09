@@ -431,7 +431,7 @@ impl Dock {
     }
 
     /// Launch `info` and show the busy cursor for a moment.
-    fn launch(&self, info: &gio::DesktopAppInfo) {
+    fn launch(&self, info: &gio_unix::DesktopAppInfo) {
         apps::launch(info);
         self.window.set_cursor_from_name(Some("progress"));
         let window = self.window.clone();
@@ -737,7 +737,7 @@ impl Dock {
             self.rest_strip_rect()
         };
         let region = gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(rect.0, rect.1, rect.2, rect.3));
-        surface.set_input_region(&region);
+        surface.set_input_region(Some(&region));
         self.input_shaped.set(place.extent != Extent::default());
     }
 

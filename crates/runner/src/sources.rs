@@ -17,7 +17,7 @@ pub fn app_icons() -> HashMap<String, String> {
     let pairs = gio::AppInfo::all()
         .into_iter()
         .filter(|info| info.should_show())
-        .filter_map(|info| info.downcast::<gio::DesktopAppInfo>().ok())
+        .filter_map(|info| info.downcast::<gio_unix::DesktopAppInfo>().ok())
         .filter_map(|info| {
             let icon = info.icon().and_then(|icon| IconExt::to_string(&icon))?.to_string();
             Some((program_name(&info)?, icon))

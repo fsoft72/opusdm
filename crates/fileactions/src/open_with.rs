@@ -265,7 +265,7 @@ fn run_suggestion(state: &Rc<State>, index: i32) {
         (entry.kind, entry.id.clone())
     };
     match kind {
-        Kind::App => match gio::DesktopAppInfo::new(&id) {
+        Kind::App => match gio_unix::DesktopAppInfo::new(&id) {
             Some(info) => launch(state, info.upcast_ref()),
             None => state.host.notify(&format!("application '{id}' is not installed")),
         },

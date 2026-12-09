@@ -31,16 +31,16 @@ const FILE_MANAGER_IDS: [&str; 6] = [
 #[derive(Clone)]
 pub struct AppEntry {
     pub id: String,
-    pub info: gio::DesktopAppInfo,
+    pub info: gio_unix::DesktopAppInfo,
 }
 
 /// Look up one pinned id: a desktop file id (`firefox.desktop`) or, for a
 /// `.desktop` file outside the applications directories, its absolute path.
-fn lookup(id: &str) -> Option<gio::DesktopAppInfo> {
+fn lookup(id: &str) -> Option<gio_unix::DesktopAppInfo> {
     if id.starts_with('/') {
-        gio::DesktopAppInfo::from_filename(id)
+        gio_unix::DesktopAppInfo::from_filename(id)
     } else {
-        gio::DesktopAppInfo::new(id)
+        gio_unix::DesktopAppInfo::new(id)
     }
 }
 
@@ -58,8 +58,8 @@ pub fn id_for_desktop_file(path: &std::path::Path) -> Option<String> {
     if path.extension()? != "desktop" {
         return None;
     }
-    let info = gio::DesktopAppInfo::from_filename(path)?;
-    let by_id = info.id().map(|id| id.to_string()).filter(|id| gio::DesktopAppInfo::new(id).is_some());
+    let info = gio_unix::DesktopAppInfo::from_filename(path)?;
+    let by_id = info.id().map(|id| id.to_string()).filter(|id| gio_unix::DesktopAppInfo::new(id).is_some());
     by_id.or_else(|| path.to_str().map(str::to_string))
 }
 
@@ -72,12 +72,12 @@ pub fn ids(entries: &[AppEntry]) -> Vec<String> {
 /// if it is an installed desktop app.
 fn default_handler(content_type: &str) -> Option<String> {
     let id = gio::AppInfo::default_for_type(content_type, false)?.id()?.to_string();
-    gio::DesktopAppInfo::new(&id).map(|_| id)
+    gio_unix::DesktopAppInfo::new(&id).map(|_| id)
 }
 
 /// The first of `candidates` that is installed.
 fn first_installed(candidates: &[&str]) -> Option<String> {
-    candidates.iter().find(|id| gio::DesktopAppInfo::new(id).is_some()).map(|id| id.to_string())
+    candidates.iter().find(|id| gio_unix::DesktopAppInfo::new(id).is_some()).map(|id| id.to_string())
 }
 
 /// The set of apps a dock starts with when there is no `dock.json`: file
@@ -95,7 +95,7 @@ pub fn default_app_ids() -> Vec<String> {
 
 /// Launch `info` through the display's launch context, so the window manager
 /// gets startup notification. Errors are logged.
-pub fn launch(info: &gio::DesktopAppInfo) {
+pub fn launch(info: &gio_unix::DesktopAppInfo) {
     let ctx = gtk::gdk::Display::default().map(|d| d.app_launch_context());
     let ctx = ctx.as_ref().map(|c| c.upcast_ref::<gio::AppLaunchContext>());
     if let Err(e) = info.launch(&[], ctx) {
@@ -104,7 +104,7 @@ pub fn launch(info: &gio::DesktopAppInfo) {
 }
 
 /// Launch the desktop action `action` (`Actions=` entry) of `info`.
-pub fn launch_action(info: &gio::DesktopAppInfo, action: &str) {
+pub fn launch_action(info: &gio_unix::DesktopAppInfo, action: &str) {
     let ctx = gtk::gdk::Display::default().map(|d| d.app_launch_context());
     let ctx = ctx.as_ref().map(|c| c.upcast_ref::<gio::AppLaunchContext>());
     info.launch_action(action, ctx);

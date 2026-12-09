@@ -10,7 +10,7 @@ opusdm-ipc = { path = "../ipc" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-suppaftp = { version = "6.3", features = ["native-tls"] }
+suppaftp = { version = "13", features = ["native-tls"] }
 ssh2 = "0.9"
 
 [dev-dependencies]

@@ -114,7 +114,8 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), ImportError> {
     let mut archive = zip::ZipArchive::new(file).map_err(|e| ImportError::ExtractFailed(e.to_string()))?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| ImportError::ExtractFailed(e.to_string()))?;
-        let name = entry.name().to_string();
+        // zip 9 can refuse a name it cannot decode: keep the lossy name as before.
+        let name = entry.name().map(|n| n.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
         if !is_safe_entry(&name) {
             return Err(ImportError::PathTraversal(name));
         }

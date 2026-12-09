@@ -7,7 +7,6 @@
 
 use gtk4 as gtk;
 use gtk::gdk;
-use gtk::gio;
 use gtk::prelude::*;
 use crate::widgets;
 use opusdm_apps::apps;
@@ -69,7 +68,7 @@ fn matches_filter_any(name: &str, extra: &[String], filter: &str) -> bool {
 
 /// The texts of `info` the menu filter looks at besides its name, the same
 /// ones the Run window matches: generic name, keywords and program name.
-fn filter_extra(info: &gio::DesktopAppInfo) -> Vec<String> {
+fn filter_extra(info: &gio_unix::DesktopAppInfo) -> Vec<String> {
     let mut extra: Vec<String> = info.generic_name().map(|s| s.to_string()).into_iter().collect();
     extra.extend(info.keywords().iter().map(|k| k.to_string()));
     extra.extend(opusdm_apps::entries::program_name(info));

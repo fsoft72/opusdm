@@ -23,7 +23,7 @@ fn desktop_ids(name: &str) -> Vec<String> {
 /// `name` (a desktop file id with or without `.desktop`, or a Wayland app
 /// id). `None` when no such application is installed or it has no icon.
 pub fn desktop_icon(name: &str) -> Option<gio::Icon> {
-    desktop_ids(name).iter().find_map(|id| gio::DesktopAppInfo::new(id)).and_then(|info| info.icon())
+    desktop_ids(name).iter().find_map(|id| gio_unix::DesktopAppInfo::new(id)).and_then(|info| info.icon())
 }
 
 /// Whether the icon theme of the default display has an icon called `name`.

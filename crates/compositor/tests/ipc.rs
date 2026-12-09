@@ -627,7 +627,7 @@ mod keysym_client {
 
     use smithay_client_toolkit::{
         compositor::{CompositorHandler, CompositorState},
-        delegate_compositor, delegate_keyboard, delegate_output, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+        delegate_dispatch2, delegate_registry,
         output::{OutputHandler, OutputState},
         registry::{ProvidesRegistryState, RegistryState},
         registry_handlers,
@@ -841,13 +841,7 @@ mod keysym_client {
         fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     }
 
-    delegate_compositor!(App);
-    delegate_output!(App);
-    delegate_shm!(App);
-    delegate_seat!(App);
-    delegate_keyboard!(App);
-    delegate_xdg_shell!(App);
-    delegate_xdg_window!(App);
+    delegate_dispatch2!(App);
     delegate_registry!(App);
 }
 

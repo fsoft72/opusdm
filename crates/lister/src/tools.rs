@@ -164,7 +164,13 @@ pub fn compute_file_hashes(path: &Path) -> std::io::Result<(String, String)> {
         md5.update(&buffer[..n]);
     }
 
-    Ok((format!("{:x}", sha256.finalize()), format!("{:x}", md5.finalize())))
+    Ok((_hex(&sha256.finalize()), _hex(&md5.finalize())))
+}
+
+/// Lowercase hexadecimal text of a digest (the digest crates 0.11 no longer
+/// implement `LowerHex` for their output).
+fn _hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// One labeled hash value with a copy-to-clipboard button, as used for both
