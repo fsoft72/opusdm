@@ -98,11 +98,14 @@ pub fn render_tile<'a>(pdf: &'a Pdf, request: &DetailRequest, cache: &RenderCach
     let pages = pdf.pages();
     let Some(page) = pages.get(request.page) else { return Err(format!("page {} does not exist", request.page + 1)) };
     let transform = Affine::translate((-request.origin.0 as f64, -request.origin.1 as f64)) * Affine::scale(request.scale as f64) * page.initial_transform(true).to_kurbo();
-    let mut ctx = RenderContext::new(w as u16, h as u16);
-    render_into(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &mut ctx, transform);
-    ctx.flush();
-    let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
-    ctx.render_with(&mut pixmap, &mut Resources::default(), RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() });
+    let pixmap = crate::pdf::guard_render(&format!("a window of page {}", request.page + 1), || {
+        let mut ctx = RenderContext::new(w as u16, h as u16);
+        render_into(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &mut ctx, transform);
+        ctx.flush();
+        let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
+        ctx.render_with(&mut pixmap, &mut Resources::default(), RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() });
+        pixmap
+    })?;
     let raw = RawImage { width: w, height: h, rowstride: (w * 4) as i32, has_alpha: true, bytes: pixmap.take_rgba8(ImageAlphaType::Alpha) };
     Ok(DetailTile { page: request.page, zoom: request.zoom, rotation: request.rotation, origin: request.origin, scale: request.scale, raw })
 }

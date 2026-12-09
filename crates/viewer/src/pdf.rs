@@ -92,11 +92,23 @@ pub fn render_page_cached<'a>(pdf: &'a Pdf, index: usize, scale: f32, cache: &Re
     let (width, height) = page.render_dimensions();
     let scale = _clamped_scale(width, height, scale);
     let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
-    let pixmap = render(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &settings);
+    let pixmap = guard_render(&format!("page {}", index + 1), || render(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &settings))?;
     let (w, h) = (pixmap.width() as u32, pixmap.height() as u32);
     if w == 0 || h == 0 { return Err(format!("page {} is empty", index + 1)); }
     let raw = RawImage { width: w, height: h, rowstride: (w * 4) as i32, has_alpha: true, bytes: pixmap.take_rgba8(ImageAlphaType::Alpha) };
     Ok(RenderedPage { raw, count, scale, links: page_links(pdf, index), text: PageText::default() })
+}
+
+/// Run a render step of the PDF library turning a panic into an error. The
+/// library can panic on odd files (a tiling pattern with a huge step made
+/// `vello_cpu` unwrap a `None`); without this the page worker thread dies
+/// and every later page stays blank with nothing in the log.
+pub(crate) fn guard_render<T>(what: &str, step: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).map_err(|payload| {
+        let reason = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".to_string());
+        opusdm_ipc::err_log!("viewer", "the PDF renderer panicked on {what}: {reason}");
+        format!("cannot render {what}: the PDF renderer failed ({reason})")
+    })
 }
 
 /// The first page scaled to fit a `px` x `px` box, for the thumbnail strip.
@@ -249,6 +261,13 @@ pub(crate) mod tests {
         // PDF y grows upwards: the square is in the bottom-left corner of the picture.
         assert_eq!(pixel(&page.raw, 2, 197), [0, 0, 0, 255]);
         assert_eq!(pixel(&page.raw, 399, 0), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_panic_in_the_renderer_is_an_error_and_the_next_call_works() {
+        let failed = guard_render("page 1", || -> u8 { panic!("boom") });
+        assert!(failed.unwrap_err().contains("boom"));
+        assert_eq!(guard_render("page 2", || 7).unwrap(), 7);
     }
 
     #[test]
