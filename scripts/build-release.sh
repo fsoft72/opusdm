@@ -113,6 +113,18 @@ PrinterManager|opusdm-printer-manager|OpusDM Printers|Printers and print jobs|Se
 BluetoothManager|opusdm-bluetooth-manager|OpusDM Bluetooth|Bluetooth devices|Settings;HardwareSettings;
 AppletBrowser|opusdm-applet-browser|OpusDM Applets|Browse and add panel applets|Settings;
 APPS
+# The Viewer entry also takes the files to open (%F: local paths, any number)
+# and declares what the viewer shows (kind.rs: pictures, videos, PDF, comics,
+# EPUB, Markdown, plain text and source), so "Open with" lists it and
+# xdg-mime can make it the default. Audio is left out: only the Sidecar shows it.
+VIEWER_MIMES="image/png;image/jpeg;image/gif;image/webp;image/svg+xml;image/bmp;image/x-ms-bmp;image/vnd.microsoft.icon;image/x-icon;image/tiff;\
+video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/x-m4v;video/mpeg;video/x-ms-wmv;video/x-flv;video/ogg;\
+application/pdf;application/vnd.comicbook+zip;application/vnd.comicbook-rar;application/x-cbz;application/x-cbr;application/epub+zip;\
+text/markdown;text/x-markdown;text/plain;"
+VIEWER_DESKTOP="$DIST/share/applications/org.opusdm.Viewer.desktop"
+sed -i 's|^Exec=opusdm-viewer$|Exec=opusdm-viewer %F|' "$VIEWER_DESKTOP"
+grep -q '^Exec=opusdm-viewer %F$' "$VIEWER_DESKTOP" || { echo "build-release: Viewer Exec line not updated" >&2; exit 1; }
+printf 'MimeType=%s\n' "$VIEWER_MIMES" >> "$VIEWER_DESKTOP"
 
 cp "$REPO_ROOT/openbox-rc.xml" "$REPO_ROOT/picom.conf" "$DIST/config/"
 # Native session only: the portals file with the wlr screen sharing backend and

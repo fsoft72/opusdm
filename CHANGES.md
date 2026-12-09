@@ -1,5 +1,8 @@
 # Changes
 
+## 2026-12-09
+- Viewer desktop entry: `scripts/build-release.sh` now writes `Exec=opusdm-viewer %F` and a `MimeType=` line in `org.opusdm.Viewer.desktop` (pictures, videos, PDF, comic books, EPUB, Markdown, plain text; audio left out because only the Sidecar shows it). Before, the entry had no `MimeType`, so the Viewer was never offered for any file type and `xdg-open` could not pick it. `live-update.sh`, `install.sh` and the `.deb` already copy every `dist/share/applications/*.desktop`, so they install the new file with no change; the default for a type is NOT changed (use `xdg-mime default org.opusdm.Viewer.desktop application/pdf`). Checked: `sh -n` of the script, the new lines run on a copy of the old entry give the expected file, `desktop-file-validate` clean on a sample. NOT verified: a full `build-release.sh` run, `live-update.sh`, `xdg-open` / Telegram opening a PDF with the Viewer (the owner tests it by hand).
+
 ## 2026-12-05
 - Version bump to **0.31.0** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 
