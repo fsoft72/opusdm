@@ -8,7 +8,7 @@ use crate::keys::Action;
 use crate::kind::MediaKind;
 use crate::loader::RawImage;
 use crate::pdf::RenderedPage;
-use crate::pdf_bar::PdfBar;
+use crate::pdf_bar::{typed_page, PdfBar};
 use crate::pdf_detail::{start_worker as start_detail_worker, DetailAnswer, DetailRequest, DetailTile};
 use crate::svg_detail::{start_worker as start_svg_worker, SvgRequest};
 use crate::pdf_links::{link_at, Link, LinkTarget};
@@ -103,6 +103,14 @@ impl State {
         let s = self.clone();
         bar.page_next.connect_clicked(move |_| s._turn_page(Action::NextPage));
         let s = self.clone();
+        bar.page_entry.connect_activate(move |_| s._jump_to_typed_page());
+        self._wire_page_entry_keys();
+        let s = self.clone();
+        bar.fit.connect_clicked(move |_| {
+            s.image.fit();
+            s._update_info();
+        });
+        let s = self.clone();
         self.image.connect_page_edge(move |forward| s._pdf_edge(forward));
         let s = self.clone();
         bar.dark.connect_active_notify(move |sw| {
@@ -145,6 +153,37 @@ impl State {
         bar.entry.add_controller(key);
         self._wire_links();
         self._wire_selection();
+    }
+
+    /// Escape in the page field puts back the page on screen and gives the keys
+    /// back to the document; leaving the field does the same.
+    fn _wire_page_entry_keys(self: &Rc<Self>) {
+        let key = gtk::EventControllerKey::new();
+        let s = self.clone();
+        key.connect_key_pressed(move |_, k, _, _| {
+            if k != gdk::Key::Escape { return glib::Propagation::Proceed; }
+            s._leave_page_entry();
+            glib::Propagation::Stop
+        });
+        self.pdf.bar.page_entry.add_controller(key);
+        let focus = gtk::EventControllerFocus::new();
+        let s = self.clone();
+        focus.connect_leave(move |_| s.pdf.bar.show_page(s.page.get(), s.pages.get(), false));
+        self.pdf.bar.page_entry.add_controller(focus);
+    }
+
+    /// Enter in the page field: go to the page typed, or put back the page on
+    /// screen when the text is not a page number.
+    fn _jump_to_typed_page(self: &Rc<Self>) {
+        let typed = typed_page(&self.pdf.bar.page_entry.text(), self.pages.get());
+        self._leave_page_entry();
+        if let Some(index) = typed { self._pdf_go_to(index, false); }
+    }
+
+    /// Drop the focus of the page field, so the page keys work again, and show the page on screen in it.
+    fn _leave_page_entry(&self) {
+        gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        self._sync_page_buttons();
     }
 
     /// Click on a link follows it; over a link the pointer becomes a hand and
@@ -221,6 +260,8 @@ impl State {
     /// goes to the search field while it has the focus. `None` when the key is
     /// not one of them.
     pub(super) fn _pdf_key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> Option<glib::Propagation> {
+        // The digits, the arrows and Escape belong to the page field while it has the focus.
+        if self.pdf.bar.page_entry_has_focus(&self.window) { return Some(glib::Propagation::Proceed); }
         if !self._is_pdf() && self._text_doc().is_none() { return None; }
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
         if ctrl && matches!(key, gdk::Key::f | gdk::Key::F) {
@@ -292,6 +333,9 @@ impl State {
         bar.pages.set_visible(paged);
         bar.page_prev.set_visible(paged);
         bar.page_next.set_visible(paged);
+        bar.page_entry.set_visible(paged);
+        bar.page_total.set_visible(paged);
+        bar.fit.set_visible(paged);
         bar.dark_box.set_visible(!paged);
         for widget in [bar.entry.upcast_ref::<gtk::Widget>(), bar.prev.upcast_ref(), bar.next.upcast_ref(), bar.status.upcast_ref()] {
             widget.set_visible(searchable);
@@ -366,11 +410,15 @@ impl State {
         if self.pdf.land_bottom.get() { Landing::Bottom } else { Landing::Top }
     }
 
-    /// The previous / next page buttons work only when there is such a page.
+    /// The previous / next page buttons work only when there is such a page;
+    /// the page field shows the page on screen.
     fn _sync_page_buttons(&self) {
         let (page, pages) = (self.page.get(), self.pages.get());
         self.pdf.bar.page_prev.set_sensitive(page > 0);
         self.pdf.bar.page_next.set_sensitive(page + 1 < pages);
+        self.pdf.bar.page_entry.set_sensitive(pages > 0);
+        let typing = self.pdf.bar.page_entry_has_focus(&self.window);
+        self.pdf.bar.show_page(page, pages, typing);
     }
 
     /// [`Self::_pdf_go_to`]; `bottom` shows the page from its bottom.
