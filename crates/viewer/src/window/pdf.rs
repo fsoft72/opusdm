@@ -159,10 +159,11 @@ impl State {
     }
 
     /// Escape in the page field puts back the page on screen and gives the keys
-    /// back to the document; leaving the field does the same. The field takes
-    /// the focus only from a click: GTK gives the focus to the first focusable
-    /// widget of the window when the focused one goes away (the stage switching
-    /// to the continuous view), and the page keys would then go to the field.
+    /// back to the document; leaving the field does the same. Tab jumps to the
+    /// page typed, like Enter. The field takes the focus only from a click:
+    /// GTK gives the focus to the first focusable widget of the window when the
+    /// focused one goes away (the stage switching to the continuous view), and
+    /// the page keys would then go to the field.
     fn _wire_page_entry_keys(self: &Rc<Self>) {
         let clicked = Rc::new(Cell::new(false));
         let press = gtk::GestureClick::new();
@@ -171,10 +172,15 @@ impl State {
         press.connect_pressed(move |_, _, _, _| flag.set(true));
         self.pdf.bar.page_entry.add_controller(press);
         let key = gtk::EventControllerKey::new();
+        // Before the window moves the focus with Tab.
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
         let s = self.clone();
         key.connect_key_pressed(move |_, k, _, _| {
-            if k != gdk::Key::Escape { return glib::Propagation::Proceed; }
-            s._leave_page_entry();
+            match k {
+                gdk::Key::Escape => s._leave_page_entry(),
+                gdk::Key::Tab | gdk::Key::KP_Tab | gdk::Key::ISO_Left_Tab => s._jump_to_typed_page(),
+                _ => return glib::Propagation::Proceed,
+            }
             glib::Propagation::Stop
         });
         self.pdf.bar.page_entry.add_controller(key);
