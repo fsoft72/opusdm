@@ -91,7 +91,7 @@ fn _rootfile(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"rootfile" => return _attr(&e, b"full-path").map(|p| resolve("", &p)),
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "rootfile" => return _attr(&e, "full-path").map(|p| resolve("", &p)),
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
@@ -109,20 +109,20 @@ fn _package(xml: &str, dir: &str) -> Package {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
-                b"title" if package.title.is_empty() => field = Some("title"),
-                b"creator" if package.creator.is_empty() => field = Some("creator"),
-                b"item" => {
-                    if let (Some(id), Some(href)) = (_attr(&e, b"id"), _attr(&e, b"href")) {
-                        manifest.insert(id, (resolve(dir, &href), _attr(&e, b"media-type").unwrap_or_default()));
+                "title" if package.title.is_empty() => field = Some("title"),
+                "creator" if package.creator.is_empty() => field = Some("creator"),
+                "item" => {
+                    if let (Some(id), Some(href)) = (_attr(&e, "id"), _attr(&e, "href")) {
+                        manifest.insert(id, (resolve(dir, &href), _attr(&e, "media-type").unwrap_or_default()));
                     }
                 }
-                b"itemref" => {
-                    if let Some(id) = _attr(&e, b"idref") { spine_ids.push(id); }
+                "itemref" => {
+                    if let Some(id) = _attr(&e, "idref") { spine_ids.push(id); }
                 }
                 _ => {}
             },
             Ok(Event::Text(t)) => {
-                let text = t.decode().map(|s| s.to_string()).unwrap_or_default();
+                let text = t.xml10_content().into_owned();
                 match field {
                     Some("title") => package.title.push_str(&text),
                     Some("creator") => package.creator.push_str(&text),
@@ -156,7 +156,7 @@ fn _package(xml: &str, dir: &str) -> Package {
 }
 
 /// The value of attribute `name` (any prefix), entities resolved.
-fn _attr(e: &BytesStart, name: &[u8]) -> Option<String> {
+fn _attr(e: &BytesStart, name: &str) -> Option<String> {
     e.attributes().flatten().find(|a| a.key.local_name().as_ref() == name).and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.to_string()))
 }
 
@@ -164,7 +164,7 @@ fn _attr(e: &BytesStart, name: &[u8]) -> Option<String> {
 /// reference itself when unknown.
 fn _entity_text(r: &quick_xml::events::BytesRef) -> String {
     if let Ok(Some(c)) = r.resolve_char_ref() { return c.to_string(); }
-    let name = r.decode().map(|s| s.to_string()).unwrap_or_default();
+    let name = r.xml10_content().into_owned();
     resolve_predefined_entity(&name).map(str::to_string).unwrap_or_else(|| format!("&{name};"))
 }
 
@@ -221,12 +221,12 @@ pub fn chapter_markdown(xhtml: &str, dir: &str, files: &HashMap<String, Vec<u8>>
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                let name = e.local_name().as_ref().to_ascii_lowercase();
                 writer.start(&name, &e, dir, files, used);
             }
-            Ok(Event::End(e)) => writer.end(&String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase()),
-            Ok(Event::Text(t)) => writer.text(&t.decode().map(|s| s.to_string()).unwrap_or_default()),
-            Ok(Event::CData(t)) => writer.text(&String::from_utf8_lossy(&t)),
+            Ok(Event::End(e)) => writer.end(&e.local_name().as_ref().to_ascii_lowercase()),
+            Ok(Event::Text(t)) => writer.text(&t.xml10_content().into_owned()),
+            Ok(Event::CData(t)) => writer.text(&t.xml10_content()),
             Ok(Event::GeneralRef(r)) => writer.text(&_entity_text(&r)),
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -292,16 +292,16 @@ impl MdWriter {
             "td" | "th" => { if !self._at_line_start() { self.space = false; self.out.push_str(" \\| "); } }
             "em" | "i" | "cite" | "dfn" | "var" => self._open_mark("*", "*"),
             "strong" | "b" => self._open_mark("**", "**"),
-            "a" => match _attr(e, b"href").filter(|h| h.starts_with("http://") || h.starts_with("https://") || h.starts_with("mailto:")) {
+            "a" => match _attr(e, "href").filter(|h| h.starts_with("http://") || h.starts_with("https://") || h.starts_with("mailto:")) {
                 Some(href) => self._open_mark("[", &format!("]({})", href.replace('(', "%28").replace(')', "%29").replace(' ', "%20"))),
                 None => self.marks.push((String::new(), false)),
             },
             "img" | "image" => {
-                let src = _attr(e, b"src").or_else(|| _attr(e, b"href"));
+                let src = _attr(e, "src").or_else(|| _attr(e, "href"));
                 let Some(src) = src.filter(|s| !s.contains("://") && !s.starts_with("data:")) else { return };
                 let target = resolve(dir, &src);
                 if !files.contains_key(&target) { return opusdm_ipc::err_log!("viewer", "EPUB picture {target} is missing"); }
-                let alt = _attr(e, b"alt").unwrap_or_default();
+                let alt = _attr(e, "alt").unwrap_or_default();
                 self._flush();
                 self.out.push_str(&format!("![{}]({})", escape_text(&alt), picture_address(&target)));
                 used.insert(target);
