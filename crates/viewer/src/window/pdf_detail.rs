@@ -16,9 +16,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 /// The page needs detail only above this zoom: up to 100% its own picture is sharp.
-const DETAIL_MIN_ZOOM: f64 = 1.0;
+pub(super) const DETAIL_MIN_ZOOM: f64 = 1.0;
 /// Quiet time after the last zoom or scroll before rendering.
-const DETAIL_DELAY: Duration = Duration::from_millis(150);
+pub(super) const DETAIL_DELAY: Duration = Duration::from_millis(150);
 /// Share of the view added on every side of the window, for small scrolls.
 const MARGIN: f64 = 0.3;
 /// Most pixels a window may have (a window of 4 bytes per pixel is kept twice).
@@ -40,13 +40,13 @@ pub(super) fn tile_rect(visible: (f64, f64, f64, f64), full: (f64, f64)) -> (f64
 }
 
 /// Whether `outer` holds all of `inner`.
-fn _covers(outer: (f64, f64, f64, f64), inner: (f64, f64, f64, f64)) -> bool {
+pub(super) fn _covers(outer: (f64, f64, f64, f64), inner: (f64, f64, f64, f64)) -> bool {
     outer.0 <= inner.0 && outer.1 <= inner.1 && outer.2 >= inner.2 && outer.3 >= inner.3
 }
 
 /// `rect` of the turned picture as a box of the unturned one (`full` is the
 /// unturned size).
-fn _unturn(rect: (f64, f64, f64, f64), full: (u32, u32), rotation: u16) -> (f64, f64, f64, f64) {
+pub(super) fn _unturn(rect: (f64, f64, f64, f64), full: (u32, u32), rotation: u16) -> (f64, f64, f64, f64) {
     let (a, b) = (unrotate_point((rect.0, rect.1), full, rotation), unrotate_point((rect.2, rect.3), full, rotation));
     (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
 }
@@ -120,6 +120,7 @@ impl State {
 
     /// The detail worker answered.
     pub(super) fn _detail_done(self: &Rc<Self>, answer: DetailAnswer) {
+        if self._cont_shown() { return self._cont_detail_done(answer); }
         let (generation, result) = answer;
         match result {
             Ok(tile) => {

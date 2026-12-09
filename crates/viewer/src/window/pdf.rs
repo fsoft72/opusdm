@@ -39,7 +39,7 @@ pub(super) struct PdfUi {
     search_tx: mpsc::Sender<SearchRequest>,
     /// Bumped for every search; an answer for an older one is dropped.
     search_generation: Cell<u64>,
-    hits: RefCell<Hits>,
+    pub(super) hits: RefCell<Hits>,
     /// The page on screen without the match marks, the pixels per point it was
     /// rendered at and its links.
     clean: RefCell<Option<RawImage>>,
@@ -52,7 +52,7 @@ pub(super) struct PdfUi {
     /// The text of the page on screen, for the selection.
     text: RefCell<PageText>,
     /// The text picked with the mouse on the page on screen.
-    selection: RefCell<Option<Selection>>,
+    pub(super) selection: RefCell<Option<Selection>>,
     /// The character the drag in progress started on; `None` when no selecting drag runs.
     anchor: Cell<Option<usize>>,
     /// Asks the detail worker for a sharp window of the zoomed page.
@@ -94,10 +94,16 @@ impl State {
         });
         super::_listen(self, channels.detail_rx, |s, answer| s._detail_done(answer));
         let s = self.clone();
-        self.image.connect_view_changed(move || s._schedule_detail());
+        self.image.connect_view_changed(move || {
+            s._schedule_detail();
+            // The fit zoom in the info bar follows the view size, known only after a layout.
+            s._update_info();
+        });
         let bar = &self.pdf.bar;
         let s = self.clone();
         bar.pages.connect_toggled(move |_| s._sync_pdf_panels());
+        let s = self.clone();
+        bar.continuous.connect_toggled(move |b| s._set_continuous(b.is_active()));
         let s = self.clone();
         bar.page_prev.connect_clicked(move |_| s._turn_page(Action::PrevPage));
         let s = self.clone();
@@ -106,10 +112,7 @@ impl State {
         bar.page_entry.connect_activate(move |_| s._jump_to_typed_page());
         self._wire_page_entry_keys();
         let s = self.clone();
-        bar.fit.connect_clicked(move |_| {
-            s.image.fit();
-            s._update_info();
-        });
+        bar.fit.connect_clicked(move |_| s._run(Action::Fit));
         let s = self.clone();
         self.image.connect_page_edge(move |forward| s._pdf_edge(forward));
         let s = self.clone();
@@ -156,8 +159,17 @@ impl State {
     }
 
     /// Escape in the page field puts back the page on screen and gives the keys
-    /// back to the document; leaving the field does the same.
+    /// back to the document; leaving the field does the same. The field takes
+    /// the focus only from a click: GTK gives the focus to the first focusable
+    /// widget of the window when the focused one goes away (the stage switching
+    /// to the continuous view), and the page keys would then go to the field.
     fn _wire_page_entry_keys(self: &Rc<Self>) {
+        let clicked = Rc::new(Cell::new(false));
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let flag = clicked.clone();
+        press.connect_pressed(move |_, _, _, _| flag.set(true));
+        self.pdf.bar.page_entry.add_controller(press);
         let key = gtk::EventControllerKey::new();
         let s = self.clone();
         key.connect_key_pressed(move |_, k, _, _| {
@@ -167,6 +179,15 @@ impl State {
         });
         self.pdf.bar.page_entry.add_controller(key);
         let focus = gtk::EventControllerFocus::new();
+        let s = self.clone();
+        focus.connect_enter(move |_| {
+            if clicked.replace(false) { return; }
+            let s = s.clone();
+            // Not from inside the focus change itself.
+            glib::idle_add_local_once(move || {
+                if s.pdf.bar.page_entry_has_focus(&s.window) { s._leave_page_entry(); }
+            });
+        });
         let s = self.clone();
         focus.connect_leave(move |_| s.pdf.bar.show_page(s.page.get(), s.pages.get(), false));
         self.pdf.bar.page_entry.add_controller(focus);
@@ -288,7 +309,7 @@ impl State {
     }
 
     /// True while a document shown one page at a time (PDF, comic) is on screen.
-    fn _is_paged(&self) -> bool {
+    pub(super) fn _is_paged(&self) -> bool {
         self._current().is_some_and(|(_, kind)| kind.is_paged())
     }
 
@@ -319,6 +340,7 @@ impl State {
         self.pdf.picture_ready.set(false);
         self.image.set_select_drag(self._is_pdf());
         self.image.set_page_scroll(self._is_paged());
+        self._cont_file_changed();
         self._sync_pdf_panels();
         self._sync_page_buttons();
     }
@@ -331,6 +353,7 @@ impl State {
         let searchable = self._is_pdf() || self._text_doc().is_some();
         let bar = &self.pdf.bar;
         bar.pages.set_visible(paged);
+        bar.continuous.set_visible(paged);
         bar.page_prev.set_visible(paged);
         bar.page_next.set_visible(paged);
         bar.page_entry.set_visible(paged);
@@ -351,11 +374,19 @@ impl State {
     /// The zoom buttons of the bar: the page of a PDF or a comic, the font of a text.
     fn _zoom_document(&self, bigger: bool) {
         match (self._is_paged(), bigger) {
+            (true, true) if self._cont_shown() => self.cont.view.zoom_in(),
+            (true, false) if self._cont_shown() => self.cont.view.zoom_out(),
             (true, true) => self.image.zoom_in(),
             (true, false) => self.image.zoom_out(),
             (false, _) => self.font.change(bigger),
         }
         self._update_info();
+    }
+
+    /// C / the continuous button: pages one under the other, or one at a time.
+    pub(super) fn _toggle_continuous(&self) {
+        let button = &self.pdf.bar.continuous;
+        button.set_active(!button.is_active());
     }
 
     /// F9 / the Pages button: open or close the page panel.
@@ -412,7 +443,7 @@ impl State {
 
     /// The previous / next page buttons work only when there is such a page;
     /// the page field shows the page on screen.
-    fn _sync_page_buttons(&self) {
+    pub(super) fn _sync_page_buttons(&self) {
         let (page, pages) = (self.page.get(), self.pages.get());
         self.pdf.bar.page_prev.set_sensitive(page > 0);
         self.pdf.bar.page_next.set_sensitive(page + 1 < pages);
@@ -426,6 +457,7 @@ impl State {
         let Some((path, kind)) = self._current() else { return };
         if !kind.is_paged() { return; }
         if index >= self.pages.get() { return; }
+        if self._cont_shown() { return self._cont_go_to(index, reveal); }
         if index == self.page.get() {
             if reveal { self._refresh_marks(true); }
             return;
@@ -460,11 +492,17 @@ impl State {
     /// a picture of the page at `scale` pixels per point whose top-left pixel
     /// is `origin` (a window of the zoomed page), tinted.
     pub(super) fn _marks(&self, scale: f64, origin: (f64, f64)) -> Vec<crate::loader::Mark> {
+        self._marks_of(self.page.get(), scale, origin)
+    }
+
+    /// [`Self::_marks`] of page `page`: its matches, and the picked text when it is on it.
+    pub(super) fn _marks_of(&self, page: usize, scale: f64, origin: (f64, f64)) -> Vec<crate::loader::Mark> {
         let boxed = |r: &hayro::kurbo::Rect, pad: f64| (r.x0 * scale - origin.0 - pad, r.y0 * scale - origin.1 - pad, r.x1 * scale - origin.0 + pad, r.y1 * scale - origin.1 + pad);
-        let mut marks: Vec<crate::loader::Mark> = self.pdf.hits.borrow().on_page(self.page.get()).into_iter().map(|(r, current)| {
+        let mut marks: Vec<crate::loader::Mark> = self.pdf.hits.borrow().on_page(page).into_iter().map(|(r, current)| {
             (boxed(&r, MATCH_PAD), if current { CURRENT_MATCH_COLOR } else { MATCH_COLOR })
         }).collect();
-        if let Some(selection) = self.pdf.selection.borrow().as_ref() {
+        let selection_page = if self._cont_shown() { self.cont.sel_page.get() } else { Some(self.page.get()) };
+        if let Some(selection) = self.pdf.selection.borrow().as_ref().filter(|_| selection_page == Some(page)) {
             marks.extend(selection.rects.iter().map(|r| (boxed(r, 0.0), SELECTION_COLOR)));
         }
         marks
@@ -472,6 +510,7 @@ impl State {
 
     /// Draw the marks again on the page on screen; `reveal` scrolls to the current match.
     fn _refresh_marks(&self, reveal: bool) {
+        if self._cont_shown() { return self._cont_refresh_marks(reveal); }
         if self.stack.visible_child_name().as_deref() != Some("image") { return; }
         let Some(raw) = self._marked_page() else { return };
         self.image.replace_image(raw, Landing::Keep);
@@ -489,7 +528,7 @@ impl State {
     }
 
     /// The text of the search field changed: start a new search (or clear the marks).
-    fn _start_search(self: &Rc<Self>) {
+    pub(super) fn _start_search(self: &Rc<Self>) {
         if self._text_doc().is_some() { return self._text_search(); }
         let generation = self.pdf.search_generation.get() + 1;
         self.pdf.search_generation.set(generation);
@@ -559,7 +598,7 @@ impl State {
     }
 
     /// Follow a link: another page, or the default application for a URI.
-    fn _follow(self: &Rc<Self>, target: LinkTarget) {
+    pub(super) fn _follow(self: &Rc<Self>, target: LinkTarget) {
         match target {
             LinkTarget::Page(index) => self._pdf_go_to(index, false),
             LinkTarget::Uri(uri) => {

@@ -4,13 +4,16 @@
 
 use crate::gallery::natural_cmp;
 use crate::loader::{upright, RawImage};
-use crate::pdf::RenderedPage;
+use crate::pdf::{PageSize, RenderedPage};
+use gtk4::gdk_pixbuf::prelude::*;
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::{gio, glib};
 use std::path::Path;
 
 /// Extensions of the archive entries that are pages (lower case).
 const PAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
+/// Bytes handed to the picture loader at a time while looking for the size.
+const SIZE_CHUNK: usize = 16 * 1024;
 /// Folder of resource forks a Mac zip tool adds; its files are not pages.
 const MAC_FORKS: &str = "__MACOSX/";
 
@@ -49,6 +52,32 @@ pub fn render_page(comic: &Comic, index: usize) -> Result<RenderedPage, String> 
     let Some(data) = comic.pages.get(index) else { return Err(format!("page {} does not exist ({count} pages)", index + 1)) };
     let raw = decode(data, None)?;
     Ok(RenderedPage { raw, count, scale: 1.0, links: Vec::new(), text: Default::default() })
+}
+
+/// Size of every page of `comic`, read from the start of each picture (it is
+/// not decoded); a page whose size cannot be read gets the size of the first
+/// readable one, and the view fixes it once the page is decoded.
+pub fn page_sizes(comic: &Comic) -> Result<Vec<PageSize>, String> {
+    let sizes: Vec<Option<(i32, i32)>> = comic.pages.iter().map(|data| _picture_size(data)).collect();
+    let fallback = sizes.iter().flatten().next().copied().ok_or("no page of the comic is a picture this viewer can read")?;
+    Ok(sizes.into_iter().map(|size| {
+        let (w, h) = size.unwrap_or(fallback);
+        PageSize { width: w.max(1) as f64, height: h.max(1) as f64, scale: 1.0 }
+    }).collect())
+}
+
+/// Size of the picture in `data`, read from its header only.
+fn _picture_size(data: &[u8]) -> Option<(i32, i32)> {
+    let loader = gtk4::gdk_pixbuf::PixbufLoader::new();
+    let size = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = size.clone();
+    loader.connect_size_prepared(move |_, w, h| seen.set(Some((w, h))));
+    for chunk in data.chunks(SIZE_CHUNK) {
+        if loader.write(chunk).is_err() || size.get().is_some() { break; }
+    }
+    // The picture was not read to its end: closing it is expected to fail.
+    let _ = loader.close();
+    size.get()
 }
 
 /// Page `index` of `comic` scaled to `width` pixels wide, for the page panel.
@@ -135,6 +164,19 @@ pub(crate) mod tests {
         let page = render_page(&comic, 0).unwrap();
         assert_eq!((page.count, page.scale), (3, 1.0));
         assert!(render_page(&comic, 3).is_err());
+    }
+
+    #[test]
+    fn page_sizes_are_read_without_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let comic = open(&sample_cbz(dir.path())).unwrap();
+        let sizes: Vec<(f64, f64)> = page_sizes(&comic).unwrap().iter().map(|s| (s.width, s.height)).collect();
+        assert_eq!(sizes, vec![(10.0, 6.0), (20.0, 6.0), (30.0, 6.0)]);
+        // A page that is not a picture gets the size of the first readable one.
+        let path = dir.path().join("broken.cbz");
+        write_cbz(&path, &[("1.png", b"not a png".to_vec()), ("2.png", png(7, 9))]);
+        let sizes: Vec<(f64, f64)> = page_sizes(&open(&path).unwrap()).unwrap().iter().map(|s| (s.width, s.height)).collect();
+        assert_eq!(sizes, vec![(7.0, 9.0), (7.0, 9.0)]);
     }
 
     #[test]

@@ -34,6 +34,30 @@ pub struct RenderedPage {
     pub text: PageText,
 }
 
+/// Size of the picture of one page (pixels, as the page worker renders it)
+/// and the pixels per PDF point it is rendered at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageSize {
+    pub width: f64,
+    pub height: f64,
+    pub scale: f32,
+}
+
+/// Sizes of the pictures of every page of the PDF or comic at `path`, without
+/// rendering them, for the continuous view. Blocking: call it off the GTK thread.
+pub fn page_sizes(path: &Path) -> Result<Vec<PageSize>, String> {
+    if kind_of(path) == Some(MediaKind::Comic) { return comic::page_sizes(&comic::open(path)?); }
+    let pdf = open(path)?;
+    let pages = pdf.pages();
+    if pages.is_empty() { return Err("the document has no pages".to_string()); }
+    Ok(pages.iter().map(|page| {
+        let (width, height) = page.render_dimensions();
+        let scale = _clamped_scale(width, height, PAGE_SCALE);
+        // hayro truncates the scaled size, as here.
+        PageSize { width: ((width * scale) as u16).max(1) as f64, height: ((height * scale) as u16).max(1) as f64, scale }
+    }).collect())
+}
+
 /// A page the window wants: tagged with the generation it was asked for.
 pub struct PageRequest {
     pub generation: u64,
@@ -266,6 +290,17 @@ pub(crate) mod tests {
         }
         requests.send(PageRequest { generation: 5, path: dir.path().join("missing.cbz"), index: 0 }).unwrap();
         assert!(answer_rx.recv_blocking().unwrap().1.is_err());
+    }
+
+    #[test]
+    fn page_sizes_match_the_rendered_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_pdf(dir.path(), 2);
+        let sizes = page_sizes(&path).unwrap();
+        assert_eq!(sizes.len(), 2);
+        let page = render_page(&open(&path).unwrap(), 1, PAGE_SCALE).unwrap();
+        assert_eq!((sizes[1].width, sizes[1].height, sizes[1].scale), (page.raw.width as f64, page.raw.height as f64, page.scale));
+        assert!(page_sizes(&dir.path().join("missing.pdf")).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod args;
 mod comic;
+mod continuous;
 mod delete;
 mod epub;
 mod font_scale;
@@ -16,6 +17,7 @@ mod kind;
 use opusdm_ui::line_numbers;
 mod loader;
 mod markdown_view;
+mod page_layout;
 mod page_wheel;
 mod view_paintable;
 mod pdf;

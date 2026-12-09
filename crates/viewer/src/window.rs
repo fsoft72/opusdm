@@ -1,7 +1,8 @@
 //! The viewer window: stage, thumbnail strip and info bar; keys, full screen,
 //! slideshow and delete. The PDF bar, page panel, search and links are in `pdf`,
-//! the Sidecar mode (files sent by a Lister) in `sidecar`.
+//! the continuous view of a PDF or a comic in `continuous`, the Sidecar mode (files sent by a Lister) in `sidecar`.
 
+mod continuous;
 mod pdf;
 mod pdf_detail;
 mod sidecar;
@@ -69,6 +70,8 @@ struct State {
     /// The next picture is another page of the same PDF: keep zoom and rotation.
     keep_zoom: Cell<bool>,
     pdf: PdfUi,
+    /// The continuous view of a PDF or a comic.
+    cont: continuous::ContUi,
     /// Started by a Lister as its Sidecar: emptied, not closed, when the last file goes.
     sidecar: bool,
 }
@@ -84,6 +87,7 @@ pub fn open(app: &gtk::Application, gallery: Gallery, sidecar: bool) {
     let (answer_tx, answer_rx) = async_channel::unbounded();
     let page_tx = start_worker(answer_tx);
     let (pdf_ui, pdf_channels) = pdf::build();
+    let cont = continuous::build();
 
     let image = ImageView::new();
     let video = VideoView::new(video_tx);
@@ -100,6 +104,7 @@ pub fn open(app: &gtk::Application, gallery: Gallery, sidecar: bool) {
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
     stack.add_named(&image.root, Some("image"));
+    stack.add_named(&cont.view.root, Some("pages"));
     stack.add_named(&video_page, Some("video"));
     stack.add_named(&markdown.root, Some("markdown"));
     stack.add_named(&source.root, Some("source"));
@@ -141,6 +146,7 @@ pub fn open(app: &gtk::Application, gallery: Gallery, sidecar: bool) {
         pages: Cell::new(0),
         keep_zoom: Cell::new(false),
         pdf: pdf_ui,
+        cont,
         sidecar,
     });
     let s = state.clone();
@@ -148,6 +154,7 @@ pub fn open(app: &gtk::Application, gallery: Gallery, sidecar: bool) {
     state._start_dark();
     state._wire_keys();
     state._wire_pdf(pdf_channels);
+    state._wire_continuous();
     state._sync_strip();
     state._wire_fullscreen();
     state._wire_close();
@@ -166,7 +173,8 @@ fn _spawn_loops(state: &Rc<State>, load_rx: async_channel::Receiver<Loaded>, ans
         s._picture_loaded(result);
     });
     _listen(state, answer_rx, |s, (generation, result)| {
-        if generation == s.generation.get() { s._pdf_page_loaded(result); }
+        if generation != s.generation.get() { return; }
+        if s._cont_shown() { s._cont_page_loaded(result); } else { s._pdf_page_loaded(result); }
     });
     _listen(state, video_rx, |s, notice| s._video_notice(notice));
     _listen(state, pick_rx, |s, path| {
@@ -229,7 +237,7 @@ impl State {
             }
             MediaKind::Pdf | MediaKind::Comic => {
                 self.video.stop();
-                self._request_page(&path);
+                if self.cont.on.get() { self._cont_open(&path); } else { self._request_page(&path); }
             }
             MediaKind::Markdown | MediaKind::Source => {
                 self.video.stop();
@@ -363,6 +371,7 @@ impl State {
             (MediaKind::Ebook, _) => format!("epub{}", self.font.label()),
             (MediaKind::Source, _) => format!("{}{}", self.source.detail(), self.font.label()),
             (MediaKind::Pdf | MediaKind::Comic, _) if self.pages.get() == 0 => "loading".to_string(),
+            (MediaKind::Pdf | MediaKind::Comic, Some("pages")) => self._cont_info(kind),
             (MediaKind::Image | MediaKind::Pdf | MediaKind::Comic, _) => match self.image.size() {
                 Some((w, h)) => format!("{}{w}x{h}  -  {}{}", self._page_label(kind), self.image.zoom_label(), if self.image.is_smooth() { "" } else { "  -  pixels" }),
                 None => "loading".to_string(),
@@ -431,6 +440,7 @@ impl State {
 
     /// Do what a key asked for.
     fn _run(self: &Rc<Self>, action: Action) {
+        if self._cont_shown() && self._run_continuous(action) { return self._update_info(); }
         match action {
             Action::ZoomIn => self.image.zoom_in(),
             Action::ZoomOut => self.image.zoom_out(),
@@ -441,6 +451,7 @@ impl State {
             Action::Interpolation => self.image.toggle_smooth(),
             Action::NextPage | Action::PrevPage | Action::FirstPage | Action::LastPage => return self._turn_page(action),
             Action::TogglePages => self._toggle_pages(),
+            Action::ToggleContinuous => self._toggle_continuous(),
             Action::LineNumbers => self.source.toggle_numbers(),
             Action::Next => return self._step(true),
             Action::Prev => return self._step(false),
@@ -460,6 +471,26 @@ impl State {
             Action::Escape | Action::Quit => self.window.close(),
         }
         self._update_info();
+    }
+
+    /// The zoom, rotation and pixel keys in the continuous view; `false` when
+    /// `action` is not one of them.
+    fn _run_continuous(&self, action: Action) -> bool {
+        let view = &self.cont.view;
+        match action {
+            Action::ZoomIn => view.zoom_in(),
+            Action::ZoomOut => view.zoom_out(),
+            Action::Fit => view.fit(),
+            Action::Actual => view.actual(),
+            Action::RotateCw => view.rotate_cw(),
+            Action::RotateCcw => view.rotate_ccw(),
+            Action::Interpolation => {
+                self.image.toggle_smooth();
+                view.set_sharp(!self.image.is_smooth());
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Double click toggles full screen; in full screen the bars are hidden.

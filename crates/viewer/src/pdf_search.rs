@@ -120,6 +120,13 @@ impl Hits {
         out
     }
 
+    /// The pages with at least one match, in order, each once.
+    pub fn pages(&self) -> Vec<usize> {
+        let mut pages: Vec<usize> = self.list.iter().map(|h| h.page).collect();
+        pages.dedup();
+        pages
+    }
+
     /// `3/17`, `no matches`.
     pub fn label(&self) -> String {
         match self.current {
@@ -136,6 +143,15 @@ mod tests {
 
     fn hit(page: usize) -> Hit {
         Hit { page, rects: vec![Rect::new(0.0, 0.0, 1.0, 1.0)] }
+    }
+
+    #[test]
+    fn pages_lists_each_page_with_matches_once() {
+        let mut hits = Hits::default();
+        hits.set(vec![hit(1), hit(1), hit(4), hit(7), hit(7)], 0);
+        assert_eq!(hits.pages(), vec![1, 4, 7]);
+        hits.clear();
+        assert!(hits.pages().is_empty());
     }
 
     #[test]

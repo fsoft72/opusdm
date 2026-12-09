@@ -10,6 +10,8 @@ use gtk::prelude::*;
 pub struct PdfBar {
     pub root: gtk::Box,
     pub pages: gtk::ToggleButton,
+    /// Continuous view (pages one under the other) or one page at a time.
+    pub continuous: gtk::ToggleButton,
     /// Previous / next page of a PDF.
     pub page_prev: gtk::Button,
     pub page_next: gtk::Button,
@@ -36,6 +38,11 @@ impl PdfBar {
         let pages = gtk::ToggleButton::with_label("Pages");
         pages.set_focusable(false);
         pages.set_tooltip_text(Some("Show or hide the page panel (F9)"));
+        let continuous = gtk::ToggleButton::new();
+        continuous.set_icon_name("view-continuous-symbolic");
+        continuous.set_active(true);
+        continuous.set_focusable(false);
+        continuous.set_tooltip_text(Some("Pages one under the other, or one page at a time (C)"));
         let page_prev = gtk::Button::from_icon_name("go-previous-symbolic");
         page_prev.set_focusable(false);
         page_prev.set_tooltip_text(Some("Previous page (Page Up)"));
@@ -83,11 +90,11 @@ impl PdfBar {
         spacer.set_hexpand(true);
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         root.add_css_class("viewer-pdf-bar");
-        for widget in [pages.upcast_ref::<gtk::Widget>(), page_prev.upcast_ref(), page_entry.upcast_ref(), page_total.upcast_ref(), page_next.upcast_ref(), spacer.upcast_ref(), fit.upcast_ref(), zoom_out.upcast_ref(), zoom_in.upcast_ref(), dark_box.upcast_ref(), entry.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), status.upcast_ref()] {
+        for widget in [pages.upcast_ref::<gtk::Widget>(), continuous.upcast_ref(), page_prev.upcast_ref(), page_entry.upcast_ref(), page_total.upcast_ref(), page_next.upcast_ref(), spacer.upcast_ref(), fit.upcast_ref(), zoom_out.upcast_ref(), zoom_in.upcast_ref(), dark_box.upcast_ref(), entry.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), status.upcast_ref()] {
             root.append(widget);
         }
         root.set_visible(false);
-        PdfBar { root, pages, page_prev, page_next, page_entry, page_total, entry, prev, next, status, fit, zoom_out, zoom_in, dark_box, dark }
+        PdfBar { root, pages, continuous, page_prev, page_next, page_entry, page_total, entry, prev, next, status, fit, zoom_out, zoom_in, dark_box, dark }
     }
 
     /// True while the keyboard focus is in the search field.

@@ -27,6 +27,8 @@ pub enum Action {
     LastPage,
     /// Open or close the page panel of a PDF.
     TogglePages,
+    /// Continuous view or one page at a time, for a PDF or a comic.
+    ToggleContinuous,
     /// Smooth (interpolated) or sharp pixels when zoomed.
     Interpolation,
     /// Show or hide the line numbers of a source text.
@@ -67,6 +69,7 @@ pub fn map(key: Key, kind: MediaKind) -> Option<Action> {
         Key::Home | Key::KP_Home if pdf => Action::FirstPage,
         Key::End | Key::KP_End if pdf => Action::LastPage,
         Key::F9 if pdf => Action::TogglePages,
+        Key::c | Key::C if pdf => Action::ToggleContinuous,
         Key::l | Key::L if source => Action::LineNumbers,
         Key::n | Key::N => Action::Next,
         Key::p | Key::P => Action::Prev,
@@ -181,8 +184,10 @@ mod tests {
         assert_eq!(map(Key::Home, Pdf), Some(Action::FirstPage));
         assert_eq!(map(Key::End, Pdf), Some(Action::LastPage));
         assert_eq!(map(Key::F9, Pdf), Some(Action::TogglePages));
+        assert_eq!(map(Key::c, Pdf), Some(Action::ToggleContinuous));
+        assert_eq!(map(Key::C, Comic), Some(Action::ToggleContinuous));
         for kind in [Image, Video] {
-            for key in [Key::Page_Down, Key::Page_Up, Key::Home, Key::End, Key::F9] {
+            for key in [Key::Page_Down, Key::Page_Up, Key::Home, Key::End, Key::F9, Key::c] {
                 assert_eq!(map(key, kind), None);
             }
         }
