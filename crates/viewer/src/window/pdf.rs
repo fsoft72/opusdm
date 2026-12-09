@@ -156,13 +156,19 @@ impl State {
     }
 
     /// Escape in the page field puts back the page on screen and gives the keys
-    /// back to the document; leaving the field does the same.
+    /// back to the document; leaving the field does the same. Tab jumps to the
+    /// page typed, like Enter.
     fn _wire_page_entry_keys(self: &Rc<Self>) {
         let key = gtk::EventControllerKey::new();
+        // Before the window moves the focus with Tab.
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
         let s = self.clone();
         key.connect_key_pressed(move |_, k, _, _| {
-            if k != gdk::Key::Escape { return glib::Propagation::Proceed; }
-            s._leave_page_entry();
+            match k {
+                gdk::Key::Escape => s._leave_page_entry(),
+                gdk::Key::Tab | gdk::Key::KP_Tab | gdk::Key::ISO_Left_Tab => s._jump_to_typed_page(),
+                _ => return glib::Propagation::Proceed,
+            }
             glib::Propagation::Stop
         });
         self.pdf.bar.page_entry.add_controller(key);
