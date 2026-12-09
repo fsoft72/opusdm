@@ -99,6 +99,10 @@ done
 echo "Installing the folder handler"
 $SUDO mkdir -p /usr/local/bin /usr/share/applications
 $SUDO ln -sf "$PREFIX/bin/opusdm-open-folder" /usr/local/bin/opusdm-open-folder
+# The viewer too: GLib drops the org.opusdm.Viewer entry (no "Open with", no default) when
+# opusdm-viewer is not on the PATH of the process that lists the handlers, such as
+# xdg-desktop-portal started by systemd
+$SUDO ln -sf "$PREFIX/bin/opusdm-viewer" /usr/local/bin/opusdm-viewer
 $SUDO install -m 644 "$DIST/opusdm-lister.desktop" /usr/share/applications/opusdm-lister.desktop
 # Per-app desktop entries (menus, launchers, Wayland icons), as install.sh does
 for f in "$DIST"/share/applications/*.desktop; do

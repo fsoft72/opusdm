@@ -349,6 +349,9 @@ done
 # The folder handler needs opusdm-open-folder on the PATH of the programs that call it
 $SUDO mkdir -p /usr/local/bin
 $SUDO ln -sf "$PREFIX/bin/opusdm-open-folder" /usr/local/bin/opusdm-open-folder
+# Same for the viewer: GLib drops a desktop entry whose Exec program is not on the PATH of
+# the process that lists the handlers (xdg-desktop-portal, started by systemd, has no PREFIX/bin)
+$SUDO ln -sf "$PREFIX/bin/opusdm-viewer" /usr/local/bin/opusdm-viewer
 $SUDO mkdir -p /usr/share/applications
 $SUDO cp "$HERE/opusdm-lister.desktop" /usr/share/applications/opusdm-lister.desktop
 $SUDO cp "$HERE"/share/applications/*.desktop /usr/share/applications/
