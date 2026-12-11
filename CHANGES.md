@@ -1,6 +1,7 @@
 # Changes
 
 ## 2026-12-11
+- Version bump to **0.32.3** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 - Viewer, UTF-16 text files: new `text_decode.rs` (`decode_text`) reads a text as UTF-16 LE / BE when it starts with its byte order mark, else UTF-8 (a UTF-8 byte order mark is dropped; invalid sequences become U+FFFD as before). Used by the source / plain text view (`source_view.rs`) and the Markdown view (`markdown_view.rs`) instead of `String::from_utf8_lossy`, and `kind::looks_like_text` now takes a UTF-16 byte order mark as text (an unknown extension was tried as a picture). Cause of "`/ramdisk/DBValues.txt` cannot be shown": the file is UTF-16 LE with BOM and CRLF, the lossy UTF-8 read filled the buffer with NUL bytes. Checked: 166 viewer tests (new `text_decode` tests: both byte orders, emoji / surrogate pairs, UTF-8 BOM, odd last byte, lone surrogate; UTF-16 sniff in `looks_like_text`), clippy (no new warning), and the release viewer in Xephyr on the real file: 885 lines shown, "plain text". NOT verified: the Lister internal viewer (`crates/lister`, not touched), a UTF-16 Markdown file by hand, the Sidecar, the live session (`live-update.sh`).
 
 ## 2026-12-09
