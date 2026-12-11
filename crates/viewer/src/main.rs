@@ -31,6 +31,7 @@ mod pdf_text;
 mod slideshow;
 mod source_view;
 mod strip;
+mod text_decode;
 mod text_doc;
 mod video_view;
 mod window;

@@ -100,10 +100,11 @@ pub fn kind_or_image(path: &Path) -> MediaKind {
     if _head(path).is_some_and(|head| looks_like_text(&head)) { MediaKind::Source } else { MediaKind::Image }
 }
 
-/// True for the start of a text: a `#!` shebang, or UTF-8 without NUL bytes (a
-/// character cut at the end of `head` is fine).
+/// True for the start of a text: a `#!` shebang, a UTF-16 byte order mark, or
+/// UTF-8 without NUL bytes (a character cut at the end of `head` is fine).
 pub fn looks_like_text(head: &[u8]) -> bool {
     if head.starts_with(b"#!") { return true; }
+    if crate::text_decode::has_utf16_bom(head) { return true; }
     if head.contains(&0) { return false; }
     match std::str::from_utf8(head) {
         Ok(_) => true,
@@ -184,6 +185,7 @@ mod tests {
         assert!(looks_like_text(b"#!/usr/bin/perl\n\x00"));
         assert!(looks_like_text("cut in the middle: \u{e8}".as_bytes().split_last().unwrap().1), "a character cut at the end of the head is fine");
         assert!(!looks_like_text(b"a\x00b"));
+        assert!(looks_like_text(&[0xFF, 0xFE, b'#', 0, b'\n', 0]), "UTF-16 with its byte order mark is text");
         assert!(!looks_like_text(&[0xC9, 0xCD, 0xBB, b'a']));
     }
 

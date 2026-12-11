@@ -77,7 +77,7 @@ impl MarkdownView {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         *self.base.borrow_mut() = path.parent().map(Path::to_path_buf).unwrap_or_default();
         self.pictures.borrow_mut().clear();
-        self._fill(&String::from_utf8_lossy(&bytes));
+        self._fill(&crate::text_decode::decode_text(&bytes));
         self.view.grab_focus();
         Ok(())
     }

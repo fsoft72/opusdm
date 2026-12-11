@@ -85,7 +85,7 @@ impl SourceView {
         let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         if size > MAX_BYTES { return Err(format!("the file is too big ({} MiB, the limit is {} MiB)", size / (1024 * 1024), MAX_BYTES / (1024 * 1024))); }
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = crate::text_decode::decode_text(&bytes);
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self._fill(&text);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
