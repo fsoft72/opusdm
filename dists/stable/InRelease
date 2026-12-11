@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Fri, 11 Dec 2026 05:40:54 +0000
+Label: OpusDM
+Origin: OpusDM
+Suite: stable
+MD5Sum:
+ cd60787c2041acdb1f0ccbba9d3fbcd2              136 Release
+ ba79363f7132a89ada24584cacca0fd4            14097 main/binary-amd64/Packages
+ 04311be6f85650c3a9ea30f3b092a1ca             2993 main/binary-amd64/Packages.gz
+SHA1:
+ dc55c17f52ac6c789079b3a30f7512f7c80b58ea              136 Release
+ 5d4aa731ec2d3109eaff155729ef7474be74550d            14097 main/binary-amd64/Packages
+ da5d8088b560a6c274393708cca7faf9ba4acb69             2993 main/binary-amd64/Packages.gz
+SHA256:
+ 2a30d7c50ceeeb6525175dbc69debf2bd1bf9d18683047e1596ca2d72d2c9358              136 Release
+ 13025bfe666f92796fbc44f881318417f546b996e92294a79cafa955f459c719            14097 main/binary-amd64/Packages
+ 716d0b9151e35621bea499ccf3556fce1711f72b6b717b1ca466a6d8c3f9aa77             2993 main/binary-amd64/Packages.gz
+SHA512:
+ a859c6985079c9dbce94050d6a4c9689224f221cb27f5197986ec9f0c1d4940487409569cc114de8c6227a87680a750e7118fab270c18416c270de97a14ecb15              136 Release
+ 4699d7c25ee178d0e259f31964cd41dd9d8c2e63f99fd666ea26936b2f022eaad3a8b893fe250ac59f0cae443e2ab9a88113d92c5de97525fc0516eb7ba8ebf9            14097 main/binary-amd64/Packages
+ 9b3afb9963a78b08a24c4f24cb203230bea41a5162c0190f31b74c7a1ecc735375d38773e669e4d1c04cd7ac123d0799e10fbf56054ae9028b65a810bc472f9e             2993 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEP3KN4tqPBrvbPxfcLv3oyoOLBlkFAmsbjOYACgkQLv3oyoOL
+BlllfxAAglO2mf+t+URiHaE8JFmN0qQPCWSLst46F0WVfxp+QtbyGvmeQisEbNLx
+wIEr4SrWYSlgS9c+yQKUdTl5MoxsCCayd3VD2WdrPIDH5dv1+3DS+GmxzTsFUAt9
+Ws1Q46aFFwtoAvmIg78Q9TE/C/ntz03DbfrS/YkUPNf1yvfxa+wijHA5DQr2I5dk
+k4OJR2/l/3f5gSwg2WdzxBOwwxSJnku2EezsTpv3g9ZFWx+raVgS+1YFdT9btsFM
+dW1kqvmPtqUMcdjQho/NOHgmia3hq8UG9sYvEaWqsgNRXUNOm4kTdldYqJeHb7Vf
+AJkLYKsn3KWS3JLgMo9WsSJCdlEpb14SdHseLuPOdzji3WUM/e7TmrVx6GfGc0DJ
+iKJgJiVJC36pUEGdmUu/XvpaWWIqyJI0q6AIK45o8x9b1xux8LEZtcDFYBuVZ9p9
+5G9c3CgIQX9AH8XK3+Rak4S9S1eIWxR0spPEyCUPmj+NernhSbmFmb1a5au9znK/
+Laurex4OSChaHc7uAxJ/PcBbLL6WGz3KwpGvRUADc9qI921QLeOLnH5DX5m4VKVh
+GNT6MvNbV5koTM98YfIp73JjVQ3PVwBOht49F9b6qdkWFVYi7WBpfHYrop6FGaKu
+QpArtWHbdG0AeS/fA17XT60ZI0EbXAA40I4CEry9RVoY8oO6cj8=
+=iIjR
+-----END PGP SIGNATURE-----
