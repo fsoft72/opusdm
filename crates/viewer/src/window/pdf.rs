@@ -121,6 +121,11 @@ impl State {
             s.source.set_dark(sw.is_active());
         });
         let s = self.clone();
+        bar.export.connect_clicked(move |_| {
+            if !s._can_export() { return opusdm_ipc::err_log!("viewer", "Export HTML clicked with nothing to export on screen"); }
+            s._ask_export();
+        });
+        let s = self.clone();
         bar.zoom_out.connect_clicked(move |_| s._zoom_document(false));
         let s = self.clone();
         bar.zoom_in.connect_clicked(move |_| s._zoom_document(true));
@@ -366,6 +371,7 @@ impl State {
         bar.page_total.set_visible(paged);
         bar.fit.set_visible(paged);
         bar.dark_box.set_visible(!paged);
+        bar.export.set_visible(self._can_export());
         for widget in [bar.entry.upcast_ref::<gtk::Widget>(), bar.prev.upcast_ref(), bar.next.upcast_ref(), bar.status.upcast_ref()] {
             widget.set_visible(searchable);
         }

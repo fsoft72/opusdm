@@ -379,10 +379,19 @@ mod tests {
         assert!(_gtk_texture(Some(&glib::Bytes::from_static(b"nope")), &garbage).is_none());
     }
 
-    /// Runs only where a display exists: GTK cannot start without one.
+    /// The GTK checks of the viewer, in one test: GTK runs on one thread
+    /// only, and the test harness gives each test its own. Runs only where a
+    /// display exists: GTK cannot start without one.
     #[test]
-    fn the_shown_text_is_kept_for_the_export() {
+    fn gtk_widgets_of_the_export() {
         if gtk::init().is_err() { return; }
+        the_shown_text_is_kept_for_the_export();
+        the_view_knows_which_file_it_shows();
+        crate::pdf_bar::tests::the_export_button_says_export_html_and_starts_hidden();
+    }
+
+    /// The text on screen, its folder and its kind are kept for the export.
+    fn the_shown_text_is_kept_for_the_export() {
         let dir = tempfile::tempdir().unwrap();
         let md = dir.path().join("a.md");
         std::fs::write(&md, "# A\n").unwrap();
@@ -394,10 +403,8 @@ mod tests {
         assert!(input.pictures.is_empty() && !input.is_book);
     }
 
-    /// Runs only where a display exists: GTK cannot start without one.
-    #[test]
+    /// The view knows which file it shows, and a failed show keeps the old one.
     fn the_view_knows_which_file_it_shows() {
-        if gtk::init().is_err() { return; }
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
         std::fs::write(&a, "a").unwrap();

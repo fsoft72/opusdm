@@ -30,6 +30,9 @@ pub struct PdfBar {
     /// Dark / light switch of a text document; shown for Markdown and source texts only.
     pub dark_box: gtk::Box,
     pub dark: gtk::Switch,
+    /// Save the Markdown file or EPUB book as an HTML folder (as Ctrl+S);
+    /// shown only while one is on screen.
+    pub export: gtk::Button,
 }
 
 impl PdfBar {
@@ -86,15 +89,19 @@ impl PdfBar {
         dark_box.append(&gtk::Label::new(Some("Dark")));
         dark_box.append(&dark);
         dark_box.set_visible(false);
+        let export = gtk::Button::with_label("Export HTML");
+        export.set_focusable(false);
+        export.set_tooltip_text(Some("Save as a folder with index.html and images/ (Ctrl+S)"));
+        export.set_visible(false);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         root.add_css_class("viewer-pdf-bar");
-        for widget in [pages.upcast_ref::<gtk::Widget>(), continuous.upcast_ref(), page_prev.upcast_ref(), page_entry.upcast_ref(), page_total.upcast_ref(), page_next.upcast_ref(), spacer.upcast_ref(), fit.upcast_ref(), zoom_out.upcast_ref(), zoom_in.upcast_ref(), dark_box.upcast_ref(), entry.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), status.upcast_ref()] {
+        for widget in [pages.upcast_ref::<gtk::Widget>(), continuous.upcast_ref(), page_prev.upcast_ref(), page_entry.upcast_ref(), page_total.upcast_ref(), page_next.upcast_ref(), spacer.upcast_ref(), fit.upcast_ref(), zoom_out.upcast_ref(), zoom_in.upcast_ref(), dark_box.upcast_ref(), export.upcast_ref(), entry.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), status.upcast_ref()] {
             root.append(widget);
         }
         root.set_visible(false);
-        PdfBar { root, pages, continuous, page_prev, page_next, page_entry, page_total, entry, prev, next, status, fit, zoom_out, zoom_in, dark_box, dark }
+        PdfBar { root, pages, continuous, page_prev, page_next, page_entry, page_total, entry, prev, next, status, fit, zoom_out, zoom_in, dark_box, dark, export }
     }
 
     /// True while the keyboard focus is in the search field.
@@ -131,7 +138,7 @@ pub fn typed_page(text: &str, count: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -148,5 +155,15 @@ mod tests {
         assert_eq!(typed_page("abc", 10), None);
         assert_eq!(typed_page("-2", 10), None);
         assert_eq!(typed_page("3", 0), None);
+    }
+
+    /// The Export HTML button: its label, hidden until a text shows, never
+    /// taking the focus. Called by `markdown_view::tests::gtk_widgets_of_the_export`
+    /// (GTK runs on one thread only).
+    pub(crate) fn the_export_button_says_export_html_and_starts_hidden() {
+        let bar = PdfBar::new();
+        assert_eq!(bar.export.label().as_deref(), Some("Export HTML"));
+        assert!(!bar.export.is_visible());
+        assert!(!bar.export.is_focusable());
     }
 }
