@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** The viewer saves the Markdown file or EPUB book on screen as one standalone HTML file (`Ctrl+S`), and `opusdm-viewer --export-html` does the same from the command line without a window.
+**Goal:** The viewer saves the Markdown file or EPUB book on screen as a folder holding `index.html` and `images/` (`Ctrl+S`), and `opusdm-viewer --export-html` does the same from the command line without a window.
 
-**Architecture:** A new pure module `crates/markdown/src/html.rs` turns Markdown text into a full HTML page with pulldown-cmark's HTML generator: code blocks are replaced by highlighted HTML, pictures are embedded as `data:` URIs (book pictures from memory, others from disk). The viewer gets an `export` module used both by the CLI (before GTK starts) and by `Ctrl+S` in the window (save dialog, work off the GTK thread). The screen rendering (`parse.rs`, `tags.rs`, `MarkdownView::_fill`) is not changed.
+**Architecture:** A new module `crates/markdown/src/html.rs` turns Markdown text into a full HTML page with pulldown-cmark's HTML generator (code blocks replaced by highlighted HTML) and returns, with the page, the list of pictures to copy and their new names under `images/`; it writes nothing. The viewer gets an `export` module that writes the folder, used both by the CLI (before GTK starts) and by `Ctrl+S` in the window (save dialog, work off the GTK thread). The screen rendering (`parse.rs`, `tags.rs`, `MarkdownView::_fill`) is not changed.
 
-**Tech Stack:** Rust, pulldown-cmark 0.13 (`html` feature), `opusdm-highlight`, GTK4 (`gtk::FileDialog`, `gio::spawn_blocking`, `glib::base64_encode`).
+**Tech Stack:** Rust, pulldown-cmark 0.13 (`html` feature), `opusdm-highlight`, GTK4 (`gtk::FileDialog`, `gio::spawn_blocking`).
 
 **Spec:** `docs/superpowers/specs/2026-12-12-markdown-html-export-design.md`
 
@@ -14,20 +14,23 @@
 
 - The on-screen Markdown rendering must not change: no edits to `crates/markdown/src/parse.rs`, `crates/markdown/src/tags.rs` or the rendering path of `MarkdownView`.
 - Same Markdown options as the screen: `Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS`.
-- One self-contained file: CSS inside, local and book pictures as `data:` URIs, web pictures (`http://`, `https://`) and links left as they are.
+- Output: a folder `<name>/` with `index.html` (CSS inside) and, only when at least one picture is copied, `images/`.
+- Picture names in `images/`: original file name with every character other than ASCII letters, digits, `.`, `-`, `_` turned into `_`; a clash with a different picture gets `-2`, `-3`... before the extension; the same source used twice is copied once. Web pictures (`http://`, `https://`), `data:` addresses and missing files keep their address (missing: logged).
+- Relative links (`Tag::Link`) of a Markdown file get `../` in front; not touched: empty, `#anchor`, absolute paths (`/...`), anything with a scheme (`x:` before the first `/`, e.g. `https:`, `mailto:`, `file:`). EPUB links are never touched.
+- Existing output folder: `index.html` and pictures of the same name are overwritten, nothing else is deleted. An existing non-folder at the output path is an error.
 - Light theme only. Code colours: `opusdm_highlight::LIGHT_COLORS`, classes `Category::tag_name()` (`syn-*`).
 - Every failure is logged with `opusdm_ipc::err_log!("viewer", ...)` (or `"markdown"` inside the markdown crate) and shown to the user: a requester in the window, stderr plus exit code 1 in the CLI. No silent return.
-- CLI: `opusdm-viewer --export-html <file.md|book.epub> [-o <out.html>]`; default output is the input path with the extension replaced by `.html`; an existing output is overwritten; on success the output path is printed on stdout.
+- CLI: `opusdm-viewer --export-html <file.md|book.epub> [-o <folder>]`; default output folder `<folder of the input>/<file stem>/`; on success the path of `index.html` is printed on stdout.
 - `Ctrl+S` acts only when the current file is `MediaKind::Markdown` or `MediaKind::Ebook` and the `markdown` page of the stack is visible.
-- No PDF, no export of source files, no Markdown -> EPUB, no Lister change.
+- No PDF, no export of source files, no Markdown -> EPUB, no Lister change, no picture download.
 - Code rules of the repo: comments on every function, exit conditions first as one-liners, private helpers start with `_`, constants UPPERCASE, no long dash character, `CHANGES.md` updated in every task, commit + `git push` after every commit.
 
 ## Review Focus
 
-- A picture whose address is percent-escaped (`my%20pic.png`) or sits in a parent folder (`../img/a.png`) must be embedded, as the viewer shows it; covered by a test in Task 2.
-- A missing or too big picture must not abort the export: it keeps its original address and is logged; covered in Task 2.
-- Raw HTML in the Markdown (including `<img src=...>`) passes through unchanged; its pictures are NOT embedded (known limit, written in `CHANGES.md`); pinned by a test in Task 1.
-- The CLI on a missing input, a folder, or an unwritable output must exit 1 with a message and write nothing; covered in Task 3.
+- A picture whose address is percent-escaped (`my%20pic.png`) or sits in a parent folder (`../img/a.png`) must be copied, as the viewer shows it; covered by a test in Task 2.
+- Two different pictures with the same file name (`a/x.png`, `b/x.png`) must both survive; covered in Task 2.
+- A link like `other.md#part` or `docs/a b.pdf` gets `../`, while `#top`, `mailto:x@y`, `/etc/x` do not; covered in Task 2.
+- The CLI on a missing input, a folder as input, or an output path that is an existing file must exit 1 with a message and write nothing; covered in Task 3.
 - `Ctrl+S` while the search entry or the PDF page entry has the focus, or on an image/PDF/source file, must do nothing new (the old behaviour stays); checked by hand in Task 4.
 
 ---
@@ -37,13 +40,19 @@
 **Files:**
 - Modify: `crates/markdown/Cargo.toml` (`pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }`)
 - Create: `crates/markdown/src/html.rs`
-- Modify: `crates/markdown/src/lib.rs` (`pub mod html;` and `pub use html::to_html;`)
+- Modify: `crates/markdown/src/lib.rs` (`pub mod html;` and `pub use html::{to_html, HtmlDoc, ImageCopy, ImageFrom, IMAGES_DIR};`)
 - Modify: `CHANGES.md`
 
 **Interfaces:**
-- Produces: `pub fn to_html(source: &str, base: &Path, fallback_title: &str, pictures: &HashMap<String, glib::Bytes>) -> String` in `crates/markdown/src/html.rs` (`glib` is `gtk4::glib`). In this task pictures are passed through untouched (`src` unchanged); Task 2 fills in the embedding.
+- Produces, in `crates/markdown/src/html.rs` (`glib` is `gtk4::glib`):
+  - `pub const IMAGES_DIR: &str = "images";`
+  - `pub enum ImageFrom { Book(String), File(PathBuf) }` (book picture key, or file on disk), `#[derive(Debug, Clone, PartialEq, Eq, Hash)]`
+  - `pub struct ImageCopy { pub from: ImageFrom, pub name: String }` (`name`: file name inside `images/`), same derives
+  - `pub struct HtmlDoc { pub html: String, pub images: Vec<ImageCopy> }`, `#[derive(Debug)]`
+  - `pub fn to_html(source: &str, base: &Path, fallback_title: &str, book_pictures: &HashMap<String, glib::Bytes>, prefix_links: bool) -> HtmlDoc`
+  In this task addresses and links pass through untouched and `images` is always empty; Task 2 fills them in.
 
-- [ ] **Step 1: Write the failing tests** in `html.rs` `mod tests` (helper `fn page(md: &str) -> String { to_html(md, Path::new("/nowhere"), "Fallback", &HashMap::new()) }`):
+- [ ] **Step 1: Write the failing tests** in `html.rs` `mod tests` (helper `fn page(md: &str) -> String { to_html(md, Path::new("/nowhere"), "Fallback", &HashMap::new(), false).html }`):
 
 ```rust
 #[test]
@@ -120,7 +129,7 @@ Expected: all tests PASS (old `parse` tests included, unchanged).
 - [ ] **Step 5: Clippy and commit**
 
 Run: `cargo clippy -p opusdm-markdown --all-targets -- -D warnings` (expected: no warnings).
-Add an `Unreleased` entry to `CHANGES.md`: "markdown: `to_html` builds a standalone HTML page (tables, task lists, highlighted code); raw HTML passes through, its pictures are not embedded".
+Add an `Unreleased` entry to `CHANGES.md`: "markdown: `to_html` builds a standalone HTML page (tables, task lists, highlighted code); raw HTML passes through, its pictures are not copied".
 
 ```bash
 git add crates/markdown/Cargo.toml crates/markdown/src/html.rs crates/markdown/src/lib.rs Cargo.lock CHANGES.md
@@ -130,72 +139,91 @@ git push
 
 ---
 
-### Task 2: Embedded pictures
+### Task 2: Pictures to copy and relative links
 
 **Files:**
 - Modify: `crates/markdown/src/html.rs`
+- Modify: `crates/markdown/Cargo.toml` (`[dev-dependencies] tempfile.workspace = true`)
 - Modify: `CHANGES.md`
 
 **Interfaces:**
-- Consumes: `to_html` from Task 1.
-- Produces: same signature; `Event::Start(Tag::Image { dest_url, .. })` gets `dest_url` replaced by a `data:` URI when the picture can be had.
+- Consumes: `to_html`, `HtmlDoc`, `ImageCopy`, `ImageFrom`, `IMAGES_DIR` from Task 1.
+- Produces: same signature; image addresses become `images/<name>` with one `ImageCopy` per distinct source, in order of first use; links get `../` when `prefix_links` is true.
 
-- [ ] **Step 1: Write the failing tests** (pictures written to a `tempfile::tempdir()`; add `tempfile.workspace = true` to `[dev-dependencies]` of `crates/markdown/Cargo.toml`):
+- [ ] **Step 1: Write the failing tests** (helper `fn doc(md: &str, base: &Path, book: &HashMap<String, glib::Bytes>, prefix: bool) -> HtmlDoc { to_html(md, base, "t", book, prefix) }`):
 
 ```rust
 #[test]
-fn a_local_picture_is_embedded_with_its_mime_type() {
+fn a_local_picture_is_listed_with_a_safe_name() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("my pic.png"), b"PNG").unwrap();
-    let html = to_html("![a](my%20pic.png)", dir.path(), "t", &HashMap::new());
-    assert!(html.contains("src=\"data:image/png;base64,UE5H\""));
+    let d = doc("![a](my%20pic.png)", dir.path(), &HashMap::new(), true);
+    assert!(d.html.contains("src=\"images/my_pic.png\""));
+    assert_eq!(d.images, vec![ImageCopy { from: ImageFrom::File(dir.path().join("my pic.png")), name: "my_pic.png".into() }]);
 }
 
 #[test]
-fn a_picture_in_a_parent_folder_or_absolute_is_embedded() {
+fn same_name_from_two_folders_gets_a_suffix_and_a_reused_picture_is_listed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["a", "b"] { std::fs::create_dir(dir.path().join(sub)).unwrap(); std::fs::write(dir.path().join(sub).join("x.png"), b"P").unwrap(); }
+    let d = doc("![1](a/x.png) ![2](b/x.png) ![3](a/x.png)", dir.path(), &HashMap::new(), true);
+    let names: Vec<&str> = d.images.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["x.png", "x-2.png"]);
+    assert_eq!(d.html.matches("src=\"images/x.png\"").count(), 2);
+    assert!(d.html.contains("src=\"images/x-2.png\""));
+}
+
+#[test]
+fn a_picture_in_a_parent_folder_or_absolute_is_listed() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("doc")).unwrap();
     std::fs::write(dir.path().join("b.svg"), b"<svg/>").unwrap();
     let abs = dir.path().join("b.svg");
-    let html = to_html(&format!("![b](../b.svg) ![c]({})", abs.display()), &dir.path().join("doc"), "t", &HashMap::new());
-    assert_eq!(html.matches("src=\"data:image/svg+xml;base64,PHN2Zy8+\"").count(), 2);
+    let d = doc(&format!("![b](../b.svg) ![c]({})", abs.display()), &dir.path().join("doc"), &HashMap::new(), true);
+    assert_eq!(d.images.len(), 1);
+    assert_eq!(d.html.matches("src=\"images/b.svg\"").count(), 2);
 }
 
 #[test]
 fn a_book_picture_comes_from_memory_first() {
-    let mut pictures = HashMap::new();
-    pictures.insert("OEBPS/img/cover.jpg".to_string(), glib::Bytes::from_static(b"JPG"));
-    let html = to_html("![c](OEBPS/img/cover.jpg)", Path::new("/nowhere"), "t", &pictures);
-    assert!(html.contains("src=\"data:image/jpeg;base64,SlBH\""));
+    let mut book = HashMap::new();
+    book.insert("OEBPS/img/cover.jpg".to_string(), glib::Bytes::from_static(b"JPG"));
+    let d = doc("![c](OEBPS/img/cover.jpg)", Path::new("/nowhere"), &book, false);
+    assert_eq!(d.images, vec![ImageCopy { from: ImageFrom::Book("OEBPS/img/cover.jpg".into()), name: "cover.jpg".into() }]);
+    assert!(d.html.contains("src=\"images/cover.jpg\""));
 }
 
 #[test]
-fn a_missing_or_too_big_picture_keeps_its_address() {
-    let html = to_html("![m](missing.png)", Path::new("/nowhere"), "t", &HashMap::new());
-    assert!(html.contains("src=\"missing.png\""));
-    assert!(_embeddable_size(MAX_EMBED_BYTES));
-    assert!(!_embeddable_size(MAX_EMBED_BYTES + 1));
+fn missing_web_and_data_pictures_keep_their_address() {
+    let d = doc("![m](missing.png) ![w](http://x/y.png) ![d](data:image/png;base64,AA==)", Path::new("/nowhere"), &HashMap::new(), true);
+    assert!(d.images.is_empty());
+    assert!(d.html.contains("src=\"missing.png\""));
+    assert!(d.html.contains("src=\"http://x/y.png\""));
+    assert!(d.html.contains("src=\"data:image/png;base64,AA==\""));
 }
 
 #[test]
-fn data_and_web_addresses_are_not_touched() {
-    let html = to_html("![d](data:image/png;base64,AA==) ![w](http://x/y.png)", Path::new("/"), "t", &HashMap::new());
-    assert!(html.contains("src=\"data:image/png;base64,AA==\""));
-    assert!(html.contains("src=\"http://x/y.png\""));
+fn relative_links_get_a_parent_step_only_when_asked() {
+    let md = "[a](other.md#part) [b](docs/a%20b.pdf) [c](#top) [d](mailto:x@y) [e](/etc/x) [f](https://e.com)";
+    let d = doc(md, Path::new("/nowhere"), &HashMap::new(), true);
+    for href in ["../other.md#part", "../docs/a%20b.pdf", "#top", "mailto:x@y", "/etc/x", "https://e.com"] {
+        assert!(d.html.contains(&format!("href=\"{href}\"")), "{href}");
+    }
+    assert!(doc(md, Path::new("/nowhere"), &HashMap::new(), false).html.contains("href=\"other.md#part\""));
 }
 ```
 
 - [ ] **Step 2: Run the tests, they fail**
 
 Run: `cargo test -p opusdm-markdown html::`
-Expected: the five new tests FAIL (addresses unchanged).
+Expected: the six new tests FAIL.
 
 - [ ] **Step 3: Implement**
 
-- `const MAX_EMBED_BYTES: u64 = 32 * 1024 * 1024;` and `fn _embeddable_size(bytes: u64) -> bool` (`bytes <= MAX_EMBED_BYTES`).
-- `fn _picture_uri(url: &str, base: &Path, pictures: &HashMap<String, glib::Bytes>) -> Option<String>`: `None` for an address with `://` or starting with `data:`; name = `glib::Uri::unescape_string(url, None)` (this matches how `MarkdownView::_picture` looks up book pictures); bytes from `pictures.get(name)` else `std::fs::read(base.join(name))` after a metadata size check; on read failure or size over the limit: `err_log!("markdown", "cannot embed picture {}: {e}", …)` and `None`.
-- `fn _mime(name: &str) -> &'static str` by lowercase extension: png, jpg/jpeg -> image/jpeg, gif, webp, svg -> image/svg+xml, avif, bmp, ico -> image/vnd.microsoft.icon; else `application/octet-stream`.
-- URI: `format!("data:{mime};base64,{}", glib::base64_encode(&bytes))`.
+- `fn _picture_source(url: &str, base: &Path, book: &HashMap<String, glib::Bytes>) -> Option<ImageFrom>`: `None` for `data:` or an address with a scheme; name = `glib::Uri::unescape_string(url, None)` (the same lookup as `MarkdownView::_picture`); `Book(name)` when `book` has it, else `File(base.join(name))` when that `is_file()`, else `err_log!("markdown", "picture {url} not found, its address is kept")` and `None`.
+- `fn _safe_name(name: &str) -> String` (characters outside `[A-Za-z0-9._-]` -> `_`, empty -> `image`) and a small `Namer` keeping `HashMap<ImageFrom, String>` plus the set of used names (`Hash` on `ImageFrom` comes from Task 1), adding `-2`, `-3`... before the extension on a clash.
+- `fn _is_relative_link(url: &str) -> bool`: false for empty, `#...`, `/...`, or a `:` before the first `/` (or anywhere when there is no `/`); prefix `../` when `prefix_links` and true.
+- Rewrite `Tag::Image { dest_url, .. }` and `Tag::Link { dest_url, .. }` events before `push_html`.
 
 - [ ] **Step 4: Run the tests, they pass**
 
@@ -205,31 +233,30 @@ Expected: PASS.
 - [ ] **Step 5: Clippy and commit**
 
 Run: `cargo clippy -p opusdm-markdown --all-targets -- -D warnings`.
-`CHANGES.md`: "markdown: HTML export embeds local and book pictures (up to 32 MiB each); a missing one keeps its address and is logged".
+`CHANGES.md`: "markdown: HTML export lists the pictures to copy into `images/` and prefixes relative links with `../`".
 
 ```bash
 git add crates/markdown/Cargo.toml crates/markdown/src/html.rs Cargo.lock CHANGES.md
-git commit -m "markdown: embed pictures in the HTML export"
+git commit -m "markdown: pictures folder and relative links for the HTML export"
 git push
 ```
 
 ---
 
-### Task 3: `--export-html` on the command line
+### Task 3: Write the folder and `--export-html` on the command line
 
 **Files:**
 - Create: `crates/viewer/src/export.rs`
-- Modify: `crates/viewer/src/args.rs`, `crates/viewer/src/main.rs` (`mod export;` and the early branch)
+- Modify: `crates/viewer/src/args.rs`, `crates/viewer/src/main.rs` (`mod export;` and the early branch), `crates/viewer/src/markdown_view.rs` (`MAX_BYTES` becomes `pub(crate)`)
 - Modify: `CHANGES.md`
 
 **Interfaces:**
-- Consumes: `opusdm_markdown::to_html`; `crate::epub::open(path) -> Result<Book, String>` (`Book { markdown, pictures }`); test helper `crate::epub::tests::sample_epub(dir) -> PathBuf`.
+- Consumes: `opusdm_markdown::{to_html, HtmlDoc, ImageCopy, ImageFrom, IMAGES_DIR}`; `crate::epub::open(path) -> Result<Book, String>` (`Book { markdown, pictures }`); test helper `crate::epub::tests::sample_epub(dir) -> PathBuf` (cover stored as `OEBPS/img/cover.png`, bytes `PNGDATA`).
 - Produces:
-  - `args::Args` gains `pub export: Option<Export>`; `#[derive(Debug, PartialEq, Eq)] pub struct Export { pub input: String, pub output: Option<String> }`; constant `EXPORT_FLAG: &str = "--export-html"`; `-o <path>` only valid with it.
-  - `export::default_output(input: &Path) -> PathBuf` (extension replaced by `html`).
-  - `export::html_of(markdown: &str, base: &Path, name: &str, pictures: &HashMap<String, glib::Bytes>) -> String` (thin wrapper, title fallback = file stem of `name`).
-  - `export::export_file(input: &Path, output: &Path) -> Result<(), String>`: blocking; `.epub` (case-insensitive) through `epub::open`, else the file read and decoded with `crate::text_decode::decode_text` with the same `MAX_BYTES` limit as `MarkdownView::show` (make that constant `pub(crate)`); writes the HTML to `output`.
-  - `export::write_html(output: &Path, html: &str) -> Result<(), String>` used by Task 4 too.
+  - `args::Args` gains `pub export: Option<Export>`; `#[derive(Debug, PartialEq, Eq)] pub struct Export { pub input: String, pub output: Option<String> }`; constant `EXPORT_FLAG: &str = "--export-html"`; `-o <folder>` only valid with it.
+  - `export::default_output(input: &Path) -> PathBuf`: `<parent>/<file stem>`.
+  - `export::write_doc(dir: &Path, doc: &HtmlDoc, book: &HashMap<String, glib::Bytes>) -> Result<PathBuf, String>`: blocking; error when `dir` exists and is not a folder; `create_dir_all(dir)`; `images/` created only when `doc.images` is not empty; each picture copied (`std::fs::copy` for `File`, `std::fs::write` for `Book`); a picture that fails is logged with `err_log!` and the export goes on; `index.html` written last; returns the path of `index.html`.
+  - `export::export_file(input: &Path, output: &Path) -> Result<PathBuf, String>`: blocking; `.epub` (case-insensitive) through `epub::open` with `prefix_links = false`, else the file read (size limit `MAX_BYTES` of `markdown_view.rs`) and decoded with `crate::text_decode::decode_text`, `prefix_links = true`; `base` = parent of the input; title fallback = file stem; then `write_doc`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -239,11 +266,11 @@ In `args.rs`:
 #[test]
 fn export_takes_one_input_and_an_optional_output() {
     assert_eq!(p(&["--export-html", "a.md"]).unwrap().export, Some(Export { input: "a.md".into(), output: None }));
-    assert_eq!(p(&["--export-html", "a.md", "-o", "b.html"]).unwrap().export, Some(Export { input: "a.md".into(), output: Some("b.html".into()) }));
+    assert_eq!(p(&["--export-html", "a.md", "-o", "out"]).unwrap().export, Some(Export { input: "a.md".into(), output: Some("out".into()) }));
     assert!(p(&["--export-html"]).is_err());
     assert!(p(&["--export-html", "a.md", "b.md"]).is_err());
     assert!(p(&["--export-html", "a.md", "-o"]).is_err());
-    assert!(p(&["a.md", "-o", "b.html"]).is_err());
+    assert!(p(&["a.md", "-o", "out"]).is_err());
     assert!(p(&["--export-html", "a.md", "--sidecar"]).is_err());
 }
 ```
@@ -252,41 +279,55 @@ In `export.rs` (`tempfile` is already a dev-dependency of the viewer):
 
 ```rust
 #[test]
-fn the_default_output_is_the_input_with_html() {
-    assert_eq!(default_output(Path::new("/d/notes.md")), PathBuf::from("/d/notes.html"));
-    assert_eq!(default_output(Path::new("/d/book.EPUB")), PathBuf::from("/d/book.html"));
+fn the_default_output_is_a_folder_named_after_the_file() {
+    assert_eq!(default_output(Path::new("/d/notes.md")), PathBuf::from("/d/notes"));
+    assert_eq!(default_output(Path::new("/d/book.EPUB")), PathBuf::from("/d/book"));
 }
 
 #[test]
-fn a_markdown_file_becomes_a_page() {
+fn a_markdown_file_becomes_a_folder_with_index_and_images() {
     let dir = tempfile::tempdir().unwrap();
-    let (md, out) = (dir.path().join("n.md"), dir.path().join("n.html"));
-    std::fs::write(&md, "# Notes\n\n| a |\n|---|\n| 1 |\n").unwrap();
+    let md = dir.path().join("n.md");
+    std::fs::write(dir.path().join("p.png"), b"PNG").unwrap();
+    std::fs::write(&md, "# Notes\n\n![p](p.png) [x](x.md)\n").unwrap();
+    let index = export_file(&md, &dir.path().join("n")).unwrap();
+    assert_eq!(index, dir.path().join("n/index.html"));
+    let html = std::fs::read_to_string(&index).unwrap();
+    assert!(html.contains("<title>Notes</title>") && html.contains("src=\"images/p.png\"") && html.contains("href=\"../x.md\""));
+    assert_eq!(std::fs::read(dir.path().join("n/images/p.png")).unwrap(), b"PNG");
+}
+
+#[test]
+fn no_pictures_no_images_folder_and_other_files_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (md, out) = (dir.path().join("n.md"), dir.path().join("n"));
+    std::fs::write(&md, "text").unwrap();
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("keep.txt"), b"k").unwrap();
     export_file(&md, &out).unwrap();
-    let html = std::fs::read_to_string(&out).unwrap();
-    assert!(html.contains("<title>Notes</title>") && html.contains("<table>"));
+    assert!(!out.join("images").exists());
+    assert!(out.join("keep.txt").exists());
 }
 
 #[test]
-fn a_book_becomes_a_page_with_its_pictures() {
+fn a_book_becomes_a_folder_with_its_pictures() {
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("b.html");
-    export_file(&crate::epub::tests::sample_epub(dir.path()), &out).unwrap();
-    let html = std::fs::read_to_string(&out).unwrap();
-    assert!(html.contains("Chapter One"));
-    assert!(html.contains("data:image/png;base64,UE5HREFUQQ=="));
+    let index = export_file(&crate::epub::tests::sample_epub(dir.path()), &dir.path().join("b")).unwrap();
+    assert!(std::fs::read_to_string(&index).unwrap().contains("Chapter One"));
+    assert_eq!(std::fs::read(dir.path().join("b/images/cover.png")).unwrap(), b"PNGDATA");
 }
 
 #[test]
-fn errors_name_the_file_and_write_nothing() {
+fn errors_name_the_path_and_write_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("x.html");
+    let out = dir.path().join("x");
     assert!(export_file(&dir.path().join("nope.md"), &out).unwrap_err().contains("nope.md"));
     assert!(export_file(dir.path(), &out).is_err());
     assert!(!out.exists());
     let md = dir.path().join("n.md");
     std::fs::write(&md, "x").unwrap();
-    assert!(export_file(&md, &dir.path().join("no/such/dir/x.html")).unwrap_err().contains("x.html"));
+    std::fs::write(&out, b"a file").unwrap();
+    assert!(export_file(&md, &out).unwrap_err().contains("not a folder"));
 }
 ```
 
@@ -297,15 +338,15 @@ Expected: FAIL to compile.
 
 - [ ] **Step 3: Implement**
 
-- `args::parse`: recognise `EXPORT_FLAG` and `-o <path>`; with export: exactly one target, no `--sidecar`, `-o` needs a value; `-o` without export is an error. Errors carry the usage; extend `USAGE` with `opusdm-viewer --export-html <file.md|book.epub> [-o out.html]`.
-- `main`: right after `args::parse`, `if let Some(export) = parsed.export` run `export::export_file(input, output.unwrap_or(default_output(input)))` before any GTK call: on `Ok` print the output path on stdout and return `ExitCode::SUCCESS`; on `Err(msg)` `err_log!("viewer", "{msg}")`, `eprintln!("opusdm-viewer: {msg}")`, return `ExitCode::from(1)`. The `check_target` loop stays for the normal path.
-- Error messages include the path (`"cannot read {path}: {e}"`, `"cannot write {path}: {e}"`, `"{path}: not a file"`).
+- `args::parse`: recognise `EXPORT_FLAG` and `-o <folder>`; with export: exactly one target, no `--sidecar`, `-o` needs a value; `-o` without export is an error. Errors carry the usage; extend `USAGE` with `opusdm-viewer --export-html <file.md|book.epub> [-o folder]`.
+- `main`: right after `args::parse`, `if let Some(export) = parsed.export` call `export::export_file(input, output or default_output(input))` before any GTK call: on `Ok(index)` print `index` on stdout and return `ExitCode::SUCCESS`; on `Err(msg)` `err_log!("viewer", "{msg}")`, `eprintln!("opusdm-viewer: {msg}")`, return `ExitCode::from(1)`. The `check_target` loop stays for the normal path.
+- Error messages include the path (`"cannot read {path}: {e}"`, `"cannot write {path}: {e}"`, `"{path}: not a file"`, `"{path}: exists and is not a folder"`).
 
 - [ ] **Step 4: Run the tests, they pass, and run the real binary**
 
 Run: `cargo test -p opusdm-viewer` (expected: PASS, old tests unchanged).
-Run: `cargo build -p opusdm-viewer && ./target/debug/opusdm-viewer --export-html README.md -o /tmp/claude-1000/s/921084380820/scratchpad/readme.html; echo $?` (expected: path printed, `0`; open the file in Firefox and look at it).
-Run: `env -u DISPLAY -u WAYLAND_DISPLAY ./target/debug/opusdm-viewer --export-html README.md -o /tmp/claude-1000/s/921084380820/scratchpad/r2.html; echo $?` (expected: `0`, proves no display is needed).
+Run: `cargo build -p opusdm-viewer && ./target/debug/opusdm-viewer --export-html README.md -o /tmp/claude-1000/s/921084380820/scratchpad/readme; echo $?` (expected: path of `index.html` printed, `0`; open it in Firefox and look at it, pictures included).
+Run: `env -u DISPLAY -u WAYLAND_DISPLAY ./target/debug/opusdm-viewer --export-html README.md -o /tmp/claude-1000/s/921084380820/scratchpad/r2; echo $?` (expected: `0`, no display needed).
 Run: `./target/debug/opusdm-viewer --export-html /nope.md; echo $?` (expected: message on stderr, `1`).
 
 - [ ] **Step 5: Clippy and commit**
@@ -315,7 +356,7 @@ Run: `cargo clippy -p opusdm-viewer --all-targets -- -D warnings`.
 
 ```bash
 git add crates/viewer/src/export.rs crates/viewer/src/args.rs crates/viewer/src/main.rs crates/viewer/src/markdown_view.rs CHANGES.md
-git commit -m "viewer: --export-html converts Markdown and EPUB to HTML"
+git commit -m "viewer: --export-html converts Markdown and EPUB to an HTML folder"
 git push
 ```
 
@@ -329,12 +370,12 @@ git push
 - Modify: `CHANGES.md`
 
 **Interfaces:**
-- Consumes: `export::html_of`, `export::default_output`, `export::write_html` (Task 3).
+- Consumes: `opusdm_markdown::to_html`, `export::default_output`, `export::write_doc` (Task 3).
 - Produces:
-  - `MarkdownView` keeps `source: RefCell<String>`, set in `_fill` (one extra line, rendering unchanged).
-  - `pub struct ExportInput { pub markdown: String, pub base: PathBuf, pub pictures: HashMap<String, glib::Bytes> }` and `pub fn export_input(&self) -> ExportInput` on `MarkdownView` (clones of what is on screen).
+  - `MarkdownView` keeps `source: RefCell<String>` and `is_book: Cell<bool>`, set in `show` / `show_book` (one extra line each, rendering unchanged).
+  - `pub struct ExportInput { pub markdown: String, pub base: PathBuf, pub pictures: HashMap<String, glib::Bytes>, pub is_book: bool }` and `pub fn export_input(&self) -> ExportInput` on `MarkdownView` (clones of what is on screen).
 
-- [ ] **Step 1: Write the failing test** in `markdown_view.rs` (GTK test: it returns early when `gtk::init()` fails, so it runs only where a display exists):
+- [ ] **Step 1: Write the failing test** in `markdown_view.rs` (it returns early when `gtk::init()` fails, so it runs only where a display exists):
 
 ```rust
 #[test]
@@ -348,7 +389,7 @@ fn the_shown_text_is_kept_for_the_export() {
     let input = view.export_input();
     assert_eq!(input.markdown, "# A\n");
     assert_eq!(input.base, dir.path());
-    assert!(input.pictures.is_empty());
+    assert!(input.pictures.is_empty() && !input.is_book);
 }
 ```
 
@@ -359,17 +400,17 @@ Expected: FAIL to compile.
 
 - [ ] **Step 3: Implement**
 
-- `MarkdownView`: the `source` field and `export_input`.
+- `MarkdownView`: the two fields and `export_input`.
 - `window.rs` `_wire_keys`: after the `_pdf_key` line and before the Ctrl/Alt filter, `if ctrl && matches!(k, gdk::Key::s | gdk::Key::S) && this._can_export() { this._ask_export(); return glib::Propagation::Stop; }`. Every other key keeps its current path.
 - `fn _can_export(&self) -> bool`: current kind is `Markdown` or `Ebook` and `self.stack.visible_child_name()` is `"markdown"`.
-- `fn _ask_export(self: &Rc<Self>)`: `gtk::FileDialog` titled "Export as HTML", filter `*.html`, initial name and folder from `export::default_output(current path)`; same structure as `crates/player/src/snapshot.rs` (dismissed: return quietly, it is the user's choice; other dialog error: log + requester). With the chosen path: take `self.markdown.export_input()` on the GTK thread, then `gio::spawn_blocking` runs `html_of` + `write_html`; the result comes back with `glib::spawn_future_local`, holding the window by `Rc::downgrade` and logging with `err_log!` when the upgrade fails (CLAUDE.md rule 2). Report with `opusdm_ui::requester(&window, "Export", …, None, &[("OK", true)], |_| {})`: "Saved <path>" or "Cannot export: <error>" (the error also through `err_log!`).
+- `fn _ask_export(self: &Rc<Self>)`: `gtk::FileDialog` titled "Export as HTML", initial folder and name from `export::default_output(current path)`; same structure as `crates/player/src/snapshot.rs` (dismissed: return quietly, it is the user's choice; other dialog error: log + requester). The chosen path is the output folder. Take `self.markdown.export_input()` on the GTK thread, then `gio::spawn_blocking` runs `to_html(..., prefix_links = !is_book)` + `write_doc`; the result comes back with `glib::spawn_future_local`, holding the window by `Rc::downgrade` and logging with `err_log!` when the upgrade fails (CLAUDE.md rule 2). Report with `opusdm_ui::requester(&window, "Export", ..., None, &[("OK", true)], |_| {})`: "Saved <index.html path>" or "Cannot export: <error>" (the error also through `err_log!`).
 
 - [ ] **Step 4: Run tests and the real app**
 
 Run: `cargo test -p opusdm-viewer && cargo clippy -p opusdm-viewer --all-targets -- -D warnings` (expected: PASS, no warnings).
-Run the sandbox under `dbus-run-session` (the file dialog is a portal; see the memory note on sandbox D-Bus isolation) with `run-x11.sh` and check by hand:
-- a `.md` with a table, code and a local picture: `Ctrl+S`, save, open the HTML in Firefox: table, colours and picture are there;
-- an `.epub`: `Ctrl+S` while loading does nothing, after loading it exports with the cover picture;
+Run the sandbox under `dbus-run-session` (the file dialog is a portal) with `run-x11.sh` and check by hand:
+- a `.md` with a table, code, a local picture and a relative link: `Ctrl+S`, save, open `index.html` in Firefox: table, colours, picture and link work;
+- an `.epub`: `Ctrl+S` while loading does nothing, after loading it exports with the cover in `images/`;
 - `Ctrl+S` on a picture, a PDF and a source file: nothing happens; `Ctrl+F`, `Ctrl+C`, F3, `s` (slideshow), arrows still work on a Markdown file;
 - `Ctrl+S` with the search entry focused: no dialog;
 - cancel the dialog: nothing written, no message;
@@ -382,6 +423,6 @@ Then `scripts/live-update.sh --all` only after asking the owner (needs sudo); ot
 
 ```bash
 git add crates/viewer/src/markdown_view.rs crates/viewer/src/window.rs CHANGES.md
-git commit -m "viewer: Ctrl+S exports the Markdown or EPUB on screen as HTML"
+git commit -m "viewer: Ctrl+S exports the Markdown or EPUB on screen as an HTML folder"
 git push
 ```
