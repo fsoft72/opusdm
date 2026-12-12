@@ -1,8 +1,10 @@
 //! The viewer window: stage, thumbnail strip and info bar; keys, full screen,
 //! slideshow and delete. The PDF bar, page panel, search and links are in `pdf`,
-//! the continuous view of a PDF or a comic in `continuous`, the Sidecar mode (files sent by a Lister) in `sidecar`.
+//! the continuous view of a PDF or a comic in `continuous`, the Sidecar mode (files sent by a Lister) in `sidecar`,
+//! the HTML export (Ctrl+S) in `export_html`.
 
 mod continuous;
+mod export_html;
 mod pdf;
 mod pdf_detail;
 mod sidecar;
@@ -428,6 +430,10 @@ impl State {
         let this = self.clone();
         key.connect_key_pressed(move |_, k, _, mods| {
             if let Some(propagation) = this._pdf_key(k, mods) { return propagation; }
+            if mods.contains(gdk::ModifierType::CONTROL_MASK) && matches!(k, gdk::Key::s | gdk::Key::S) && this._can_export() {
+                this._ask_export();
+                return glib::Propagation::Stop;
+            }
             if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) { return glib::Propagation::Proceed; }
             // An empty Sidecar still takes the keys, so Escape can close it.
             let kind = this._current().map_or(MediaKind::Image, |(_, kind)| kind);

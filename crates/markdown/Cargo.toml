@@ -9,6 +9,9 @@ license.workspace = true
 opusdm-highlight = { path = "../highlight" }
 opusdm-ipc = { path = "../ipc" }
 gtk4.workspace = true
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 quick-xml = { version = "0.42", features = ["escape-html"] }
 unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

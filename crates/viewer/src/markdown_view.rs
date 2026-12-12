@@ -12,13 +12,13 @@ use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Biggest file shown; a larger one is more likely not a text to read.
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Margin around the text, in pixels.
 const PAGE_MARGIN: i32 = 24;
 /// Widest a picture is drawn, in pixels; a wider one is scaled down.
@@ -42,6 +42,22 @@ pub struct MarkdownView {
     base: RefCell<PathBuf>,
     /// Pictures of the book on screen, by image address; empty for a file.
     pictures: RefCell<HashMap<String, glib::Bytes>>,
+    /// Markdown text on screen, kept for the HTML export.
+    source: RefCell<String>,
+    /// True when the text on screen is an EPUB book.
+    is_book: Cell<bool>,
+    /// File whose text is on screen (empty before the first one).
+    shown: RefCell<PathBuf>,
+}
+
+/// What the HTML export needs of the text on screen.
+pub struct ExportInput {
+    pub markdown: String,
+    /// Folder relative picture addresses start from.
+    pub base: PathBuf,
+    /// Pictures of the book; empty for a file.
+    pub pictures: HashMap<String, glib::Bytes>,
+    pub is_book: bool,
 }
 
 impl MarkdownView {
@@ -60,7 +76,7 @@ impl MarkdownView {
         let root = gtk::ScrolledWindow::new();
         root.set_vexpand(true);
         root.set_child(Some(&view));
-        let this = Rc::new(MarkdownView { root, view, links: RefCell::new(Vec::new()), search: TextSearch::default(), base: RefCell::new(PathBuf::new()), pictures: RefCell::new(HashMap::new()) });
+        let this = Rc::new(MarkdownView { root, view, links: RefCell::new(Vec::new()), search: TextSearch::default(), base: RefCell::new(PathBuf::new()), pictures: RefCell::new(HashMap::new()), source: RefCell::new(String::new()), is_book: Cell::new(false), shown: RefCell::new(PathBuf::new()) });
         this._wire_links();
         this
     }
@@ -77,7 +93,11 @@ impl MarkdownView {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         *self.base.borrow_mut() = path.parent().map(Path::to_path_buf).unwrap_or_default();
         self.pictures.borrow_mut().clear();
-        self._fill(&crate::text_decode::decode_text(&bytes));
+        let text = crate::text_decode::decode_text(&bytes);
+        self._fill(&text);
+        *self.source.borrow_mut() = text;
+        self.is_book.set(false);
+        *self.shown.borrow_mut() = path.to_path_buf();
         self.view.grab_focus();
         Ok(())
     }
@@ -87,7 +107,27 @@ impl MarkdownView {
         *self.base.borrow_mut() = path.parent().map(Path::to_path_buf).unwrap_or_default();
         *self.pictures.borrow_mut() = book.pictures;
         self._fill(&book.markdown);
+        *self.source.borrow_mut() = book.markdown;
+        self.is_book.set(true);
+        *self.shown.borrow_mut() = path.to_path_buf();
         self.view.grab_focus();
+    }
+
+    /// True when the text on screen is the one of `path`. A book still being
+    /// read leaves the previous text on screen: the export must not take it.
+    pub fn is_showing(&self, path: &Path) -> bool {
+        *self.shown.borrow() == path
+    }
+
+    /// Copies of the text on screen, its folder and its pictures, for the
+    /// HTML export.
+    pub fn export_input(&self) -> ExportInput {
+        ExportInput {
+            markdown: self.source.borrow().clone(),
+            base: self.base.borrow().clone(),
+            pictures: self.pictures.borrow().clone(),
+            is_book: self.is_book.get(),
+        }
     }
 
     /// Replace the text with the rendering of `source`, scrolled to the top.
@@ -337,5 +377,43 @@ mod tests {
         std::fs::write(&garbage, b"not a picture").unwrap();
         assert!(_gtk_texture(None, &garbage).is_none());
         assert!(_gtk_texture(Some(&glib::Bytes::from_static(b"nope")), &garbage).is_none());
+    }
+
+    /// The GTK checks of the viewer, in one test: GTK runs on one thread
+    /// only, and the test harness gives each test its own. Runs only where a
+    /// display exists: GTK cannot start without one.
+    #[test]
+    fn gtk_widgets_of_the_export() {
+        if gtk::init().is_err() { return; }
+        the_shown_text_is_kept_for_the_export();
+        the_view_knows_which_file_it_shows();
+        crate::pdf_bar::tests::the_export_button_says_export_html_and_starts_hidden();
+    }
+
+    /// The text on screen, its folder and its kind are kept for the export.
+    fn the_shown_text_is_kept_for_the_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, "# A\n").unwrap();
+        let view = MarkdownView::new();
+        view.show(&md).unwrap();
+        let input = view.export_input();
+        assert_eq!(input.markdown, "# A\n");
+        assert_eq!(input.base, dir.path());
+        assert!(input.pictures.is_empty() && !input.is_book);
+    }
+
+    /// The view knows which file it shows, and a failed show keeps the old one.
+    fn the_view_knows_which_file_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        std::fs::write(&a, "a").unwrap();
+        let view = MarkdownView::new();
+        assert!(!view.is_showing(&a));
+        view.show(&a).unwrap();
+        assert!(view.is_showing(&a));
+        assert!(!view.is_showing(&b));
+        assert!(view.show(&b).is_err());
+        assert!(view.is_showing(&a));
     }
 }
