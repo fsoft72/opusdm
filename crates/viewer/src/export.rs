@@ -19,6 +19,15 @@ pub fn default_output(input: &Path) -> PathBuf {
     input.parent().unwrap_or(Path::new("")).join(stem)
 }
 
+/// The output folder for the location `chosen` in the save dialog while
+/// `input` is on screen. The GTK file chooser completes the proposed name
+/// into the file itself (`notes` -> `notes.md`): that choice means the
+/// default folder, so the file is never taken as the output.
+pub fn output_for_choice(input: &Path, chosen: &Path) -> PathBuf {
+    if chosen == input { return default_output(input); }
+    chosen.to_path_buf()
+}
+
 /// Read `input` (a Markdown file or an EPUB book) and write it as HTML into
 /// the folder `output`; the path of `index.html`. Blocking.
 pub fn export_file(input: &Path, output: &Path) -> Result<PathBuf, String> {
@@ -80,6 +89,13 @@ mod tests {
     fn the_default_output_is_a_folder_named_after_the_file() {
         assert_eq!(default_output(Path::new("/d/notes.md")), PathBuf::from("/d/notes"));
         assert_eq!(default_output(Path::new("/d/book.EPUB")), PathBuf::from("/d/book"));
+    }
+
+    #[test]
+    fn choosing_the_file_itself_means_its_default_folder() {
+        let input = Path::new("/d/notes.md");
+        assert_eq!(output_for_choice(input, Path::new("/d/notes.md")), PathBuf::from("/d/notes"));
+        assert_eq!(output_for_choice(input, Path::new("/d/other")), PathBuf::from("/d/other"));
     }
 
     #[test]

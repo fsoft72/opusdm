@@ -12,7 +12,7 @@ use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,6 +42,20 @@ pub struct MarkdownView {
     base: RefCell<PathBuf>,
     /// Pictures of the book on screen, by image address; empty for a file.
     pictures: RefCell<HashMap<String, glib::Bytes>>,
+    /// Markdown text on screen, kept for the HTML export.
+    source: RefCell<String>,
+    /// True when the text on screen is an EPUB book.
+    is_book: Cell<bool>,
+}
+
+/// What the HTML export needs of the text on screen.
+pub struct ExportInput {
+    pub markdown: String,
+    /// Folder relative picture addresses start from.
+    pub base: PathBuf,
+    /// Pictures of the book; empty for a file.
+    pub pictures: HashMap<String, glib::Bytes>,
+    pub is_book: bool,
 }
 
 impl MarkdownView {
@@ -60,7 +74,7 @@ impl MarkdownView {
         let root = gtk::ScrolledWindow::new();
         root.set_vexpand(true);
         root.set_child(Some(&view));
-        let this = Rc::new(MarkdownView { root, view, links: RefCell::new(Vec::new()), search: TextSearch::default(), base: RefCell::new(PathBuf::new()), pictures: RefCell::new(HashMap::new()) });
+        let this = Rc::new(MarkdownView { root, view, links: RefCell::new(Vec::new()), search: TextSearch::default(), base: RefCell::new(PathBuf::new()), pictures: RefCell::new(HashMap::new()), source: RefCell::new(String::new()), is_book: Cell::new(false) });
         this._wire_links();
         this
     }
@@ -77,7 +91,10 @@ impl MarkdownView {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         *self.base.borrow_mut() = path.parent().map(Path::to_path_buf).unwrap_or_default();
         self.pictures.borrow_mut().clear();
-        self._fill(&crate::text_decode::decode_text(&bytes));
+        let text = crate::text_decode::decode_text(&bytes);
+        self._fill(&text);
+        *self.source.borrow_mut() = text;
+        self.is_book.set(false);
         self.view.grab_focus();
         Ok(())
     }
@@ -87,7 +104,20 @@ impl MarkdownView {
         *self.base.borrow_mut() = path.parent().map(Path::to_path_buf).unwrap_or_default();
         *self.pictures.borrow_mut() = book.pictures;
         self._fill(&book.markdown);
+        *self.source.borrow_mut() = book.markdown;
+        self.is_book.set(true);
         self.view.grab_focus();
+    }
+
+    /// Copies of the text on screen, its folder and its pictures, for the
+    /// HTML export.
+    pub fn export_input(&self) -> ExportInput {
+        ExportInput {
+            markdown: self.source.borrow().clone(),
+            base: self.base.borrow().clone(),
+            pictures: self.pictures.borrow().clone(),
+            is_book: self.is_book.get(),
+        }
     }
 
     /// Replace the text with the rendering of `source`, scrolled to the top.
@@ -337,5 +367,20 @@ mod tests {
         std::fs::write(&garbage, b"not a picture").unwrap();
         assert!(_gtk_texture(None, &garbage).is_none());
         assert!(_gtk_texture(Some(&glib::Bytes::from_static(b"nope")), &garbage).is_none());
+    }
+
+    /// Runs only where a display exists: GTK cannot start without one.
+    #[test]
+    fn the_shown_text_is_kept_for_the_export() {
+        if gtk::init().is_err() { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, "# A\n").unwrap();
+        let view = MarkdownView::new();
+        view.show(&md).unwrap();
+        let input = view.export_input();
+        assert_eq!(input.markdown, "# A\n");
+        assert_eq!(input.base, dir.path());
+        assert!(input.pictures.is_empty() && !input.is_book);
     }
 }
