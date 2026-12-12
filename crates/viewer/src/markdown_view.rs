@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Biggest file shown; a larger one is more likely not a text to read.
-const MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Margin around the text, in pixels.
 const PAGE_MARGIN: i32 = 24;
 /// Widest a picture is drawn, in pixels; a wider one is scaled down.

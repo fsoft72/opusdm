@@ -8,6 +8,7 @@ mod comic;
 mod continuous;
 mod delete;
 mod epub;
+mod export;
 mod font_scale;
 mod gallery;
 use opusdm_highlight as highlight;
@@ -57,6 +58,24 @@ fn apply_theme() {
     opusdm_ui::install_app_css("opusdm-viewer", VIEWER_CSS);
 }
 
+/// Run an `--export-html` command line: no window, the path of the page on
+/// stdout, the error on stderr and in the log.
+fn _export(export: &args::Export) -> ExitCode {
+    let input = std::path::Path::new(&export.input);
+    let output = export.output.as_ref().map(PathBuf::from).unwrap_or_else(|| export::default_output(input));
+    match export::export_file(input, &output) {
+        Ok(index) => {
+            println!("{}", index.display());
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            opusdm_ipc::err_log!("viewer", "{msg}");
+            eprintln!("opusdm-viewer: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let parsed = match args::parse(std::env::args().skip(1)).and_then(|a| a.targets.iter().try_for_each(|t| args::check_target(t)).map(|_| a)) {
         Ok(a) => a,
@@ -65,6 +84,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(export) = &parsed.export { return _export(export); }
     let sidecar = parsed.sidecar;
     let targets: Vec<PathBuf> = parsed.targets.iter().map(PathBuf::from).collect();
     // A Sidecar may start empty: the Lister sends what to show on stdin.
