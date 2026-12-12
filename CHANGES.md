@@ -1,6 +1,7 @@
 # Changes
 
 ## 2026-12-12
+- Branch `html-export`, step 2: `to_html` lists the pictures to copy into `images/` (`HtmlDoc::images`, `ImageCopy`, `ImageFrom::Book` / `File`) and points the page at `images/<name>`: book pictures first, else files from the folder of the text (percent-escaped names, `../` and absolute paths resolved; one file copied once). Names keep only ASCII letters, digits, `.`, `-`, `_` (others become `_`); a clash gets `-2`, `-3`... Web, `data:` and missing pictures keep their address (missing ones are logged). With `prefix_links` relative links get `../` (not anchors, absolute paths or `scheme:` links). Checked: `cargo test -p opusdm-markdown` (41 passed, 6 new), clippy clean. NOT verified: nothing uses it yet.
 - Branch `html-export`, step 1: new `opusdm_markdown::html` (`to_html`): a Markdown text becomes a standalone HTML page with pulldown-cmark's HTML generator (feature `html` turned on), same flavour as the screen (tables, strikethrough, task lists), code blocks coloured with `opusdm-highlight` (`syn-*` classes, light colours), CSS inside the page, title from the first heading. Raw HTML passes through unchanged (its `<img>` pictures will not be copied by the export). The screen rendering (`parse.rs`, `tags.rs`) is not touched. Checked: `cargo test -p opusdm-markdown` (35 passed, 7 new), clippy clean. NOT verified: nothing uses it yet.
 
 ## 2026-12-11
