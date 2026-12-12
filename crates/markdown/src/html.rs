@@ -5,7 +5,7 @@
 
 use gtk4::glib;
 use opusdm_highlight::{pieces, syntax_for_token, LIGHT_COLORS};
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use quick_xml::escape::escape;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -90,7 +90,7 @@ pub fn to_html(source: &str, base: &Path, fallback_title: &str, book_pictures: &
                 };
                 Event::Start(Tag::Image { link_type, dest_url, title, id })
             }
-            Event::Start(Tag::Link { link_type, dest_url, title, id }) if prefix_links && _is_relative_link(&dest_url) => {
+            Event::Start(Tag::Link { link_type, dest_url, title, id }) if prefix_links && !matches!(link_type, LinkType::Email | LinkType::Autolink) && _is_relative_link(&dest_url) => {
                 Event::Start(Tag::Link { link_type, dest_url: CowStr::from(format!("../{dest_url}")), title, id })
             }
             other => other,
@@ -367,5 +367,12 @@ mod tests {
             assert!(d.html.contains(&format!("href=\"{href}\"")), "{href}");
         }
         assert!(doc(md, Path::new("/nowhere"), &HashMap::new(), false).html.contains("href=\"other.md#part\""));
+    }
+
+    #[test]
+    fn email_and_auto_links_never_get_a_parent_step() {
+        let d = doc("<me@x.org> <https://e.com/a>", Path::new("/nowhere"), &HashMap::new(), true);
+        assert!(d.html.contains("href=\"mailto:me@x.org\""), "{}", d.html);
+        assert!(d.html.contains("href=\"https://e.com/a\""));
     }
 }

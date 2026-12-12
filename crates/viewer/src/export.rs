@@ -54,12 +54,24 @@ fn _read_markdown(path: &Path) -> Result<String, String> {
     Ok(crate::text_decode::decode_text(&bytes))
 }
 
+/// True when a picture of `doc` comes from `dir/images/`: copying into it
+/// could empty that picture (a file copied onto itself) or replace it with
+/// another one of the same name before it is read.
+fn _overwrites_a_source(dir: &Path, doc: &HtmlDoc) -> bool {
+    let Ok(images) = dir.join(IMAGES_DIR).canonicalize() else { return false };
+    doc.images.iter().any(|image| match &image.from {
+        ImageFrom::File(path) => path.canonicalize().is_ok_and(|p| p.starts_with(&images)),
+        ImageFrom::Book(_) => false,
+    })
+}
+
 /// Write `doc` into the folder `dir`: its pictures into `images/` (from
 /// `book` or from disk), then `index.html`, whose path is returned. Files
 /// already in `dir` stay; a picture that cannot be copied is logged and the
 /// export goes on. Blocking.
 pub fn write_doc(dir: &Path, doc: &HtmlDoc, book: &HashMap<String, glib::Bytes>) -> Result<PathBuf, String> {
     if dir.exists() && !dir.is_dir() { return Err(format!("{}: exists and is not a folder", dir.display())); }
+    if _overwrites_a_source(dir, doc) { return Err(format!("{}: its {IMAGES_DIR} folder holds pictures of the text, choose another folder", dir.display())); }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     if !doc.images.is_empty() {
         let images = dir.join(IMAGES_DIR);
@@ -142,5 +154,19 @@ mod tests {
         std::fs::write(&md, "x").unwrap();
         std::fs::write(&out, b"a file").unwrap();
         assert!(export_file(&md, &out).unwrap_err().contains("not a folder"));
+    }
+
+    #[test]
+    fn exporting_over_the_pictures_of_the_text_is_refused_and_they_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("images")).unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("images/x.png"), b"REAL").unwrap();
+        std::fs::write(dir.path().join("a/x.png"), b"OTHER").unwrap();
+        let md = dir.path().join("n.md");
+        std::fs::write(&md, "![1](a/x.png) ![2](images/x.png)").unwrap();
+        assert!(export_file(&md, dir.path()).unwrap_err().contains("pictures of the text"));
+        assert_eq!(std::fs::read(dir.path().join("images/x.png")).unwrap(), b"REAL");
+        assert!(!dir.path().join("index.html").exists());
     }
 }

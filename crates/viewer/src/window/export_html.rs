@@ -19,10 +19,11 @@ const MARKDOWN_PAGE: &str = "markdown";
 
 impl State {
     /// True when the text on screen can be exported: a Markdown file or an
-    /// EPUB book, already shown (a book still loading is not).
+    /// EPUB book, already shown (a book still loading is not: the view still
+    /// holds the previous text).
     pub(super) fn _can_export(&self) -> bool {
-        let Some((_, kind)) = self._current() else { return false };
-        matches!(kind, MediaKind::Markdown | MediaKind::Ebook) && self.stack.visible_child_name().as_deref() == Some(MARKDOWN_PAGE)
+        let Some((path, kind)) = self._current() else { return false };
+        matches!(kind, MediaKind::Markdown | MediaKind::Ebook) && self.stack.visible_child_name().as_deref() == Some(MARKDOWN_PAGE) && self.markdown.is_showing(&path)
     }
 
     /// Ask for the output folder, proposed next to the file and named after
@@ -48,6 +49,8 @@ impl State {
     /// Write the text on screen (read from `path`) into `folder` on a worker
     /// and report the result.
     fn _export_to(self: &Rc<Self>, path: &Path, folder: PathBuf) {
+        // The dialog is modal but a Sidecar can get a new file meanwhile.
+        if !self.markdown.is_showing(path) { return self._export_failed(&format!("{} is no longer on screen", path.display())); }
         let input = self.markdown.export_input();
         let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let handle = gio::spawn_blocking(move || {

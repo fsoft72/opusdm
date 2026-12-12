@@ -46,6 +46,8 @@ pub struct MarkdownView {
     source: RefCell<String>,
     /// True when the text on screen is an EPUB book.
     is_book: Cell<bool>,
+    /// File whose text is on screen (empty before the first one).
+    shown: RefCell<PathBuf>,
 }
 
 /// What the HTML export needs of the text on screen.
@@ -74,7 +76,7 @@ impl MarkdownView {
         let root = gtk::ScrolledWindow::new();
         root.set_vexpand(true);
         root.set_child(Some(&view));
-        let this = Rc::new(MarkdownView { root, view, links: RefCell::new(Vec::new()), search: TextSearch::default(), base: RefCell::new(PathBuf::new()), pictures: RefCell::new(HashMap::new()), source: RefCell::new(String::new()), is_book: Cell::new(false) });
+        let this = Rc::new(MarkdownView { root, view, links: RefCell::new(Vec::new()), search: TextSearch::default(), base: RefCell::new(PathBuf::new()), pictures: RefCell::new(HashMap::new()), source: RefCell::new(String::new()), is_book: Cell::new(false), shown: RefCell::new(PathBuf::new()) });
         this._wire_links();
         this
     }
@@ -95,6 +97,7 @@ impl MarkdownView {
         self._fill(&text);
         *self.source.borrow_mut() = text;
         self.is_book.set(false);
+        *self.shown.borrow_mut() = path.to_path_buf();
         self.view.grab_focus();
         Ok(())
     }
@@ -106,7 +109,14 @@ impl MarkdownView {
         self._fill(&book.markdown);
         *self.source.borrow_mut() = book.markdown;
         self.is_book.set(true);
+        *self.shown.borrow_mut() = path.to_path_buf();
         self.view.grab_focus();
+    }
+
+    /// True when the text on screen is the one of `path`. A book still being
+    /// read leaves the previous text on screen: the export must not take it.
+    pub fn is_showing(&self, path: &Path) -> bool {
+        *self.shown.borrow() == path
     }
 
     /// Copies of the text on screen, its folder and its pictures, for the
@@ -382,5 +392,21 @@ mod tests {
         assert_eq!(input.markdown, "# A\n");
         assert_eq!(input.base, dir.path());
         assert!(input.pictures.is_empty() && !input.is_book);
+    }
+
+    /// Runs only where a display exists: GTK cannot start without one.
+    #[test]
+    fn the_view_knows_which_file_it_shows() {
+        if gtk::init().is_err() { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        std::fs::write(&a, "a").unwrap();
+        let view = MarkdownView::new();
+        assert!(!view.is_showing(&a));
+        view.show(&a).unwrap();
+        assert!(view.is_showing(&a));
+        assert!(!view.is_showing(&b));
+        assert!(view.show(&b).is_err());
+        assert!(view.is_showing(&a));
     }
 }
