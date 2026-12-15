@@ -888,6 +888,10 @@ fn wire_icon_view(ui: &Rc<Ui>, view_toggle: &gtk::ToggleButton) {
             ui.view.mode.set(if on { ViewMode::Icons } else { ViewMode::Details });
             ui.view.stack
                 .set_visible_child_name(if on { "icons" } else { "details" });
+            // The details box of the icons follows the desktop setting, read
+            // each time the view opens; the details view has none.
+            let delay = if on { crate::config_cache::desktop().icon_info_delay_ms } else { 0 };
+            ui.view.icon_field.set_hover_info_delay_ms(delay);
             if on {
                 ui.refresh_icon_view();
             }

@@ -432,7 +432,8 @@ pub struct DesktopSettings {
     /// Whether dragging a window to a screen edge snaps it to a zone (half
     /// screen, quarters, thirds, maximized), with a preview of the zone.
     pub snap_enabled: bool,
-    /// How long the pointer rests on a desktop icon before a box with its
+    /// How long the pointer rests on an icon (on the desktop and in the
+    /// Lister icon view) before a box with its
     /// name, path, size and permissions appears, in milliseconds. 0 means the
     /// box never appears.
     pub icon_info_delay_ms: u32,

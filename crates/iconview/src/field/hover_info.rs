@@ -170,9 +170,15 @@ pub(super) fn details(entry: &IconEntry) -> Details {
     let meta = std::fs::metadata(&entry.path).or_else(|_| std::fs::symlink_metadata(&entry.path));
     let (size, permissions) = match &meta {
         Ok(m) => (size_text(m), permissions_text(entry.kind, m.permissions().mode())),
+        // A path that is not on disk (inside an archive, on a server) is
+        // expected: show the name and path only. Any other error is logged.
         Err(e) => {
-            opusdm_ipc::err_log!("iconview", "hover info: cannot stat {}: {e}", entry.path.display());
-            ("unavailable".to_string(), "unavailable".to_string())
+            if e.kind() == std::io::ErrorKind::NotFound {
+                crate::dbg_log!("hover info: {} is not on disk", entry.path.display());
+            } else {
+                opusdm_ipc::err_log!("iconview", "hover info: cannot stat {}: {e}", entry.path.display());
+            }
+            ("-".to_string(), "-".to_string())
         }
     };
     Details { name: entry.name.clone(), path: entry.path.display().to_string(), size, permissions }

@@ -77,9 +77,22 @@ thread_local! {
     /// The user file types.
     static FILETYPES: FileCache<opusdm_ipc::filetypes::FileTypes> =
         FileCache::new(opusdm_ipc::filetypes::filetypes_path(), opusdm_ipc::filetypes::load_filetypes_from);
+    /// The desktop settings (`desktop.json`).
+    static DESKTOP: FileCache<opusdm_ipc::DesktopSettings> =
+        FileCache::new(opusdm_ipc::settings::desktop_settings_path(), load_desktop);
     /// The user bookmarks.
     static BOOKMARKS: FileCache<opusdm_ipc::bookmarks::Bookmarks> =
         FileCache::new(opusdm_ipc::bookmarks::bookmarks_path(), opusdm_ipc::bookmarks::load_bookmarks_from);
+}
+
+/// Read `desktop.json` at `path`, sanitized.
+fn load_desktop(path: &Path) -> opusdm_ipc::DesktopSettings {
+    opusdm_ipc::settings::load_desktop_settings_from(path, "opusdm-lister")
+}
+
+/// The desktop settings, from the cache (a change of the file is seen at once).
+pub fn desktop() -> Rc<opusdm_ipc::DesktopSettings> {
+    DESKTOP.with(FileCache::get)
 }
 
 /// The user file types, from the cache.
