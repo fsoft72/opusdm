@@ -11,6 +11,12 @@ pub const CSS: &str = "\
 .icon-item.selected { background-color: alpha(@accent_bg_color, 0.35); }
 .icon-item.drop-target { background-color: alpha(@accent_bg_color, 0.55); outline: 2px solid @accent_bg_color; outline-offset: -2px; }
 .icon-item.cursor { outline: 1px dashed alpha(@accent_bg_color, 0.8); outline-offset: -2px; }
+.icon-info > contents { padding: 0; border-radius: 10px; box-shadow: 0 4px 16px alpha(black, 0.45); }
+.icon-info-card { padding: 12px 16px 14px 16px; }
+.icon-info-title { font-weight: 800; font-size: 15px; }
+.icon-info-key { font-weight: 700; font-size: 11px; letter-spacing: 1px; opacity: 0.6; }
+.icon-info-value { font-weight: 500; }
+.icon-info-mono { font-family: monospace; font-weight: 700; color: @accent_color; }
 .icon-item-badge { background-color: alpha(black, 0.6); color: white; border-radius: 8px; padding: 0 4px; font-size: 11px; }
 ";
 

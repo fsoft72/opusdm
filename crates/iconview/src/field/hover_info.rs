@@ -1,4 +1,4 @@
-//! Details box shown when the pointer rests on an icon: full name, absolute
+//! Details card shown when the pointer rests on an icon: full name, absolute
 //! path, size and permissions. Off unless the consumer sets a delay with
 //! `IconField::set_hover_info_delay_ms` (the desktop does, a file manager has
 //! its own columns).
@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 /// Widest the path line gets before it wraps, in characters.
-const MAX_WIDTH_CHARS: i32 = 60;
+const MAX_WIDTH_CHARS: i32 = 56;
 
 /// State of the details box: the delay, the wait in progress and the box.
 pub(crate) struct HoverInfo {
@@ -121,17 +121,10 @@ impl IconField {
         // A group has a virtual path: there is nothing to stat.
         if entry.group { return; }
         let Some(&(rx, ry, rw, rh)) = self.inner.layout.item_rects.borrow().get(index) else { return };
-        let label = gtk::Label::new(Some(&info_text(&entry)));
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        label.set_max_width_chars(MAX_WIDTH_CHARS);
-        label.set_margin_top(6);
-        label.set_margin_bottom(6);
-        label.set_margin_start(8);
-        label.set_margin_end(8);
+        let card = info_card(&details(&entry));
         let popover = gtk::Popover::new();
-        popover.set_child(Some(&label));
+        popover.set_child(Some(&card));
+        popover.add_css_class("icon-info");
         popover.set_autohide(false);
         popover.set_has_arrow(false);
         popover.set_can_target(false);
@@ -163,17 +156,62 @@ impl IconField {
     }
 }
 
-/// The lines of the box for `entry`: name, path, size and permissions.
-pub(super) fn info_text(entry: &IconEntry) -> String {
+/// What the box says about one icon, as the texts it shows.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Details {
+    pub(super) name: String,
+    pub(super) path: String,
+    pub(super) size: String,
+    pub(super) permissions: String,
+}
+
+/// The texts of the box for `entry`, read from the file now.
+pub(super) fn details(entry: &IconEntry) -> Details {
     let meta = std::fs::metadata(&entry.path).or_else(|_| std::fs::symlink_metadata(&entry.path));
-    let (size, perms) = match &meta {
+    let (size, permissions) = match &meta {
         Ok(m) => (size_text(m), permissions_text(entry.kind, m.permissions().mode())),
         Err(e) => {
             opusdm_ipc::err_log!("iconview", "hover info: cannot stat {}: {e}", entry.path.display());
             ("unavailable".to_string(), "unavailable".to_string())
         }
     };
-    format!("Name: {}\nPath: {}\nSize: {size}\nPermissions: {perms}", entry.name, entry.path.display())
+    Details { name: entry.name.clone(), path: entry.path.display().to_string(), size, permissions }
+}
+
+/// The card: the name in bold on top, a rule, then a table of bold labels and
+/// their values (the permissions in monospace).
+fn info_card(d: &Details) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("icon-info-card");
+    let title = gtk::Label::new(Some(&d.name));
+    title.add_css_class("icon-info-title");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    title.set_max_width_chars(MAX_WIDTH_CHARS);
+    card.append(&title);
+    card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let table = gtk::Grid::new();
+    table.set_column_spacing(16);
+    table.set_row_spacing(6);
+    let rows = [("Path", &d.path, false), ("Size", &d.size, false), ("Permissions", &d.permissions, true)];
+    for (row, (key, value, mono)) in rows.into_iter().enumerate() {
+        let key_label = gtk::Label::new(Some(key));
+        key_label.add_css_class("icon-info-key");
+        key_label.set_xalign(0.0);
+        key_label.set_yalign(0.0);
+        let value_label = gtk::Label::new(Some(value));
+        value_label.add_css_class("icon-info-value");
+        if mono { value_label.add_css_class("icon-info-mono"); }
+        value_label.set_xalign(0.0);
+        value_label.set_wrap(true);
+        value_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        value_label.set_max_width_chars(MAX_WIDTH_CHARS);
+        table.attach(&key_label, 0, row as i32, 1, 1);
+        table.attach(&value_label, 1, row as i32, 1, 1);
+    }
+    card.append(&table);
+    card
 }
 
 /// The size of a file in the shared human form; a folder has none.
@@ -211,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn the_box_lists_name_path_size_and_permissions() {
+    fn the_card_lists_name_path_size_and_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a file.txt");
         std::fs::write(&path, vec![0u8; 2048]).unwrap();
@@ -226,7 +264,12 @@ mod tests {
             left_out: false,
             group: false,
         };
-        let text = info_text(&entry);
-        assert_eq!(text, format!("Name: a file.txt\nPath: {}\nSize: 2.0 KiB\nPermissions: -rw-r----- (0640)", path.display()));
+        let expected = Details {
+            name: "a file.txt".into(),
+            path: path.display().to_string(),
+            size: "2.0 KiB".into(),
+            permissions: "-rw-r----- (0640)".into(),
+        };
+        assert_eq!(details(&entry), expected);
     }
 }
