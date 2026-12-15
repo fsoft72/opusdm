@@ -41,6 +41,13 @@ pub const GRID_SPACING_RANGE: (i32, i32) = (24, 320);
 /// Lower/upper bound for [`DesktopSettings::grid_gap`], in pixels.
 pub const GRID_GAP_RANGE: (i32, i32) = (0, 64);
 
+/// Lower/upper bound for [`DesktopSettings::icon_info_delay_ms`], in
+/// milliseconds. 0 turns the details box off.
+pub const ICON_INFO_DELAY_RANGE: (u32, u32) = (0, 5000);
+
+/// Default for [`DesktopSettings::icon_info_delay_ms`], in milliseconds.
+pub const DEFAULT_ICON_INFO_DELAY_MS: u32 = 200;
+
 /// Largest accepted gradient angle, in degrees.
 pub const GRADIENT_ANGLE_MAX: u16 = 360;
 
@@ -425,6 +432,10 @@ pub struct DesktopSettings {
     /// Whether dragging a window to a screen edge snaps it to a zone (half
     /// screen, quarters, thirds, maximized), with a preview of the zone.
     pub snap_enabled: bool,
+    /// How long the pointer rests on a desktop icon before a box with its
+    /// name, path, size and permissions appears, in milliseconds. 0 means the
+    /// box never appears.
+    pub icon_info_delay_ms: u32,
 }
 
 impl Default for DesktopSettings {
@@ -443,6 +454,7 @@ impl Default for DesktopSettings {
             startup_apps: Vec::new(),
             open_lister_at_start: false,
             snap_enabled: true,
+            icon_info_delay_ms: DEFAULT_ICON_INFO_DELAY_MS,
         }
     }
 }
@@ -457,6 +469,8 @@ impl DesktopSettings {
         self.grid_spacing = self.grid_spacing.clamp(lo, hi);
         let (lo, hi) = GRID_GAP_RANGE;
         self.grid_gap = self.grid_gap.clamp(lo, hi);
+        let (lo, hi) = ICON_INFO_DELAY_RANGE;
+        self.icon_info_delay_ms = self.icon_info_delay_ms.clamp(lo, hi);
         let (lo, hi) = VIRTUAL_SCREENS_RANGE;
         self.virtual_screens = self.virtual_screens.clamp(lo, hi);
         let (lo, hi) = WINDOW_OPACITY_RANGE;
@@ -576,6 +590,7 @@ mod tests {
         assert_eq!(d.icon_size, 64);
         assert_eq!(d.grid_spacing, 96);
         assert_eq!(d.grid_gap, 4);
+        assert_eq!(d.icon_info_delay_ms, 200);
         assert_eq!(d.desktop_dir, None);
 
         let bg = Background::default();

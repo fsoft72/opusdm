@@ -12,6 +12,7 @@
 //! so none of it needs to know whether an index is currently realized.
 
 mod controllers;
+mod hover_info;
 mod navigation;
 mod virtualization;
 
@@ -94,6 +95,8 @@ pub(super) struct LayoutState {
     pub(super) file_drag: RefCell<Vec<PathBuf>>,
     /// Folder item lit as the drop target of a drag from this field.
     pub(super) drop_hover: Cell<Option<usize>>,
+    /// The details box shown when the pointer rests on an icon.
+    pub(super) hover: hover_info::HoverInfo,
 }
 
 /// Selection and keyboard-cursor state, independent of how items are laid out.
@@ -188,6 +191,7 @@ impl IconField {
                 drag_bases: RefCell::new(Vec::new()),
                 file_drag: RefCell::new(Vec::new()),
                 drop_hover: Cell::new(None),
+                hover: hover_info::HoverInfo::new(),
             },
             selection: SelectionState {
                 selected: RefCell::new(BTreeSet::new()),
@@ -242,6 +246,7 @@ impl IconField {
 
         // Install interaction controllers (click, drag, key, dnd, context menu, scroll, reposition).
         controllers::install_controllers(&field);
+        hover_info::install(&field);
 
         field
     }
@@ -261,6 +266,7 @@ impl IconField {
 
     /// Replace all entries. Rebuilds the item widgets and re-lays-out.
     pub fn set_entries(&self, entries: &[IconEntry]) {
+        self.hover_reset();
         for it in self.inner.layout.realized.borrow_mut().drain() {
             self.inner.layout.fixed.remove(it.1.widget());
         }
@@ -285,6 +291,7 @@ impl IconField {
     /// entries that actually changed get their widget rebuilt and their
     /// thumbnail re-requested. Use `set_entries` for a different directory.
     pub fn refresh_entries(&self, entries: &[IconEntry]) {
+        self.hover_reset();
         self.cancel_reposition();
         let old = std::mem::replace(&mut *self.inner.layout.entries.borrow_mut(), entries.to_vec());
         let new_index_of: HashMap<&std::path::Path, usize> = entries

@@ -550,6 +550,9 @@ fn apply_desktop_settings(widgets: &Rc<Widgets>, ds: opusdm_ipc::DesktopSettings
             field.set_grid_spacing(ds.grid_spacing);
             field.set_grid_gap(ds.grid_gap);
         }
+        if changes.icon_info {
+            field.set_hover_info_delay_ms(ds.icon_info_delay_ms);
+        }
         if changes.panel_position {
             keep_clear_of_panel(field.widget(), ds.panel_position);
         }

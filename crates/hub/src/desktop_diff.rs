@@ -18,6 +18,8 @@ pub struct DesktopChanges {
     pub icon_size: bool,
     /// Grid spacing or gap of the desktop icon field.
     pub grid: bool,
+    /// Delay of the icon details box.
+    pub icon_info: bool,
     /// Panel edge: moves the panel and the icon area margin.
     pub panel_position: bool,
     /// Folder shown as the desktop.
@@ -41,6 +43,7 @@ pub fn diff(old: &DesktopSettings, new: &DesktopSettings) -> DesktopChanges {
         snap: old.snap_enabled != new.snap_enabled,
         icon_size: old.icon_size != new.icon_size,
         grid: old.grid_spacing != new.grid_spacing || old.grid_gap != new.grid_gap,
+        icon_info: old.icon_info_delay_ms != new.icon_info_delay_ms,
         panel_position: old.panel_position != new.panel_position,
         desktop_dir: old.desktop_dir != new.desktop_dir,
     }
@@ -88,6 +91,13 @@ mod tests {
         assert_eq!(diff(&old, &size), DesktopChanges { icon_size: true, ..DesktopChanges::default() });
         let gap = DesktopSettings { grid_gap: old.grid_gap + 2, ..old.clone() };
         assert_eq!(diff(&old, &gap), DesktopChanges { grid: true, ..DesktopChanges::default() });
+    }
+
+    #[test]
+    fn the_icon_info_delay_is_flagged_alone() {
+        let old = DesktopSettings::default();
+        let new = DesktopSettings { icon_info_delay_ms: old.icon_info_delay_ms + 100, ..old.clone() };
+        assert_eq!(diff(&old, &new), DesktopChanges { icon_info: true, ..DesktopChanges::default() });
     }
 
     #[test]

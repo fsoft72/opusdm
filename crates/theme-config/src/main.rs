@@ -92,6 +92,7 @@ impl Sections {
             icon_size: self.grid.icon_size(),
             grid_spacing: self.grid.grid_spacing(),
             grid_gap: self.grid.grid_gap(),
+            icon_info_delay_ms: self.grid.info_delay_ms(),
             desktop_dir: self.folder.override_dir(),
             panel_position: self.panel.position(),
             virtual_screens: self.screens.count(),
@@ -257,7 +258,7 @@ fn build_desktop_page(
     look.append(&icon_set.borrow().root);
     look.append(&row);
 
-    let grid = Rc::new(GridSection::new(desktop.icon_size, desktop.grid_spacing, desktop.grid_gap));
+    let grid = Rc::new(GridSection::new(desktop.icon_size, desktop.grid_spacing, desktop.grid_gap, desktop.icon_info_delay_ms));
     let folder = Rc::new(FolderSection::new(desktop.desktop_dir.as_deref()));
     let panel = Rc::new(PanelSection::new(desktop.panel_position));
     let screens = Rc::new(VirtualScreensSection::new(desktop.virtual_screens, desktop.wrap_desktops));

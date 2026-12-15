@@ -107,6 +107,7 @@ impl ColorRow {
 const ICON_PRESETS: [(&str, i32); 3] = [("S", 48), ("M", 64), ("L", 96)];
 const SPACING_PRESETS: [(&str, i32); 3] = [("S", 56), ("M", 96), ("L", 140)];
 const GAP_PRESETS: [(&str, i32); 3] = [("0", 0), ("4", 4), ("12", 12)];
+const INFO_DELAY_PRESETS: [(&str, i32); 3] = [("Off", 0), ("200", 200), ("600", 600)];
 
 /// The ICON GRID section: three spin buttons (icon size, grid spacing, grid
 /// gap), each with preset buttons that fill the spin value. The pitch of the
@@ -116,11 +117,12 @@ pub struct GridSection {
     icon_spin: gtk::SpinButton,
     spacing_spin: gtk::SpinButton,
     gap_spin: gtk::SpinButton,
+    info_delay_spin: gtk::SpinButton,
 }
 
 impl GridSection {
     /// Build the section seeded from the current values.
-    pub fn new(icon_size: i32, grid_spacing: i32, grid_gap: i32) -> Self {
+    pub fn new(icon_size: i32, grid_spacing: i32, grid_gap: i32, info_delay_ms: u32) -> Self {
         let (imin, imax) = opusdm_ipc::ICON_SIZE_RANGE;
         let (smin, smax) = opusdm_ipc::GRID_SPACING_RANGE;
         let (gmin, gmax) = opusdm_ipc::GRID_GAP_RANGE;
@@ -140,7 +142,13 @@ impl GridSection {
         gap_spin.set_value(grid_gap.clamp(gmin, gmax) as f64);
         root.append(&preset_row("Grid gap", &gap_spin, &GAP_PRESETS));
 
-        Self { root, icon_spin, spacing_spin, gap_spin }
+        let (dmin, dmax) = opusdm_ipc::ICON_INFO_DELAY_RANGE;
+        let info_delay_spin = gtk::SpinButton::with_range(dmin as f64, dmax as f64, 50.0);
+        info_delay_spin.set_value(info_delay_ms.clamp(dmin, dmax) as f64);
+        info_delay_spin.set_tooltip_text(Some("Milliseconds the pointer rests on an icon before its details appear (0 = never)"));
+        root.append(&preset_row("Info delay", &info_delay_spin, &INFO_DELAY_PRESETS));
+
+        Self { root, icon_spin, spacing_spin, gap_spin, info_delay_spin }
     }
 
     /// Current icon size in pixels.
@@ -156,6 +164,11 @@ impl GridSection {
     /// Current grid gap (space between cells) in pixels.
     pub fn grid_gap(&self) -> i32 {
         self.gap_spin.value() as i32
+    }
+
+    /// Current delay of the icon details box in milliseconds (0 = off).
+    pub fn info_delay_ms(&self) -> u32 {
+        self.info_delay_spin.value() as u32
     }
 
     #[cfg(test)]
@@ -653,10 +666,11 @@ mod tests {
     #[test]
     fn grid_section_reports_seeded_then_edited_values() {
         crate::gtk_test::run(|| {
-            let s = GridSection::new(64, 96, 4);
+            let s = GridSection::new(64, 96, 4, 200);
             assert_eq!(s.icon_size(), 64);
             assert_eq!(s.grid_spacing(), 96);
             assert_eq!(s.grid_gap(), 4);
+            assert_eq!(s.info_delay_ms(), 200);
             s.set_icon_size_for_test(120);
             assert_eq!(s.icon_size(), 120);
         });

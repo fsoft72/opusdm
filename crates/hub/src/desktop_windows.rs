@@ -191,6 +191,7 @@ pub(crate) fn build_one_desktop_window(
             f.set_icon_size(ds.icon_size);
             f.set_grid_spacing(ds.grid_spacing);
             f.set_grid_gap(ds.grid_gap);
+            f.set_hover_info_delay_ms(ds.icon_info_delay_ms);
             drop(ds);
             wire_primary_icon_field(widgets, &f);
             crate::desktop_host::attach_keys(&window, widgets);
