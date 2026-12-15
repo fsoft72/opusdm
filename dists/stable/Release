@@ -1,0 +1,23 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Tue, 15 Dec 2026 13:39:20 +0000
+Label: OpusDM
+Origin: OpusDM
+Suite: stable
+MD5Sum:
+ 8bd77bcae7c97d95f07095e4bf7667d6              136 Release
+ 93f590a838b2e32ff04dd7bad29b6353            14039 main/binary-amd64/Packages
+ 31d45b21ce970af40135102d2908acd5             2971 main/binary-amd64/Packages.gz
+SHA1:
+ 7c4623e6b78744f918879e0889c6dae01ff5e7f0              136 Release
+ 03e453499bc28c75fa7ffafb92e98844f6622c01            14039 main/binary-amd64/Packages
+ caea1c15dffd480dd51ebdb593b528ca9a0afde5             2971 main/binary-amd64/Packages.gz
+SHA256:
+ 1997900d990f24dd8c0ee9f53e5f7b374d5aadeb3950a8edbeb15df0ecc30200              136 Release
+ eec24b228216d52650a04d6b60d29e6bc29fd3fc4b84691a74f859686d64961d            14039 main/binary-amd64/Packages
+ 4a605a5558f55c4a37862b3bde83e12bb83dbacade5ff6de82524b34c61ddd5f             2971 main/binary-amd64/Packages.gz
+SHA512:
+ 74501af46bc94fc2c66b4e1328373b0b49d80f955bbc47bd577e3f708ef1736d7434230a9abd3fd57d38b1c5caf5ede0cd92e9e1780b4f9d00c5ddd4a33f40f4              136 Release
+ f2f4cd2b15e5cf3f108faee8de044d9a463d50aede3ef1a44767ede29b4c908d39ad6e0685bd0b4c868be082f1bda372e777575b874d5f2258ad85b757d2e1a9            14039 main/binary-amd64/Packages
+ d3732891fa3bc31d249961a43b889a433d9919433c26f2d50d645b02803b44d9f45736746c917562a9ba1eba706f267acaf6de8546bd738e54a12f18bf2b1377             2971 main/binary-amd64/Packages.gz
