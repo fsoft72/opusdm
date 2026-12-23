@@ -95,6 +95,7 @@ impl Sections {
             icon_info_delay_ms: self.grid.info_delay_ms(),
             desktop_dir: self.folder.override_dir(),
             panel_position: self.panel.position(),
+            panel_button_min_width: self.panel.button_min_width(),
             virtual_screens: self.screens.count(),
             wrap_desktops: self.screens.wrap(),
             transparency_enabled: self.windows.enabled(),
@@ -260,7 +261,7 @@ fn build_desktop_page(
 
     let grid = Rc::new(GridSection::new(desktop.icon_size, desktop.grid_spacing, desktop.grid_gap, desktop.icon_info_delay_ms));
     let folder = Rc::new(FolderSection::new(desktop.desktop_dir.as_deref()));
-    let panel = Rc::new(PanelSection::new(desktop.panel_position));
+    let panel = Rc::new(PanelSection::new(desktop.panel_position, desktop.panel_button_min_width));
     let screens = Rc::new(VirtualScreensSection::new(desktop.virtual_screens, desktop.wrap_desktops));
     // Reading dock.json also moves the old dock keys out of desktop.json.
     let dock_shown = DockShownSection::new(opusdm_ipc::dock::load_dock_config().visible);

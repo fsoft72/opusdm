@@ -256,16 +256,21 @@ impl FolderSection {
     }
 }
 
+/// Quick values for the minimum width of the panel window buttons, in pixels.
+const BUTTON_WIDTH_PRESETS: [(&str, i32); 4] = [("Off", 0), ("S", 80), ("M", 120), ("L", 200)];
+
 /// The PANEL section: a drop-down choosing which screen edge the panel is
-/// docked to.
+/// docked to, and the minimum width of its window buttons.
 pub struct PanelSection {
     pub root: gtk::Box,
     position: gtk::DropDown,
+    button_width_spin: gtk::SpinButton,
 }
 
 impl PanelSection {
-    /// Build the section seeded with the current panel position.
-    pub fn new(initial: PanelPosition) -> Self {
+    /// Build the section seeded with the current panel position and minimum
+    /// width of the window buttons.
+    pub fn new(initial: PanelPosition, button_min_width: i32) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.append(&section_heading("PANEL"));
 
@@ -276,7 +281,13 @@ impl PanelSection {
         });
 
         root.append(&labeled_row("Position", LabelWidth::Pixels(90), 8, &position));
-        Self { root, position }
+
+        let (min, max) = opusdm_ipc::PANEL_BUTTON_MIN_WIDTH_RANGE;
+        let button_width_spin = gtk::SpinButton::with_range(min as f64, max as f64, 10.0);
+        button_width_spin.set_value(button_min_width.clamp(min, max) as f64);
+        button_width_spin.set_tooltip_text(Some("Minimum width in pixels of the window buttons (0 = as wide as the title). They get narrower when the bar is full"));
+        root.append(&preset_row("Button width", &button_width_spin, &BUTTON_WIDTH_PRESETS));
+        Self { root, position, button_width_spin }
     }
 
     /// Call `f` with the new panel position whenever the drop-down changes,
@@ -294,6 +305,11 @@ impl PanelSection {
             1 => PanelPosition::Bottom,
             _ => PanelPosition::Top,
         }
+    }
+
+    /// The chosen minimum width of the window buttons, in pixels.
+    pub fn button_min_width(&self) -> i32 {
+        self.button_width_spin.value() as i32
     }
 
     /// The chosen panel position.

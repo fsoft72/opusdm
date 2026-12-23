@@ -48,6 +48,13 @@ pub const ICON_INFO_DELAY_RANGE: (u32, u32) = (0, 5000);
 /// Default for [`DesktopSettings::icon_info_delay_ms`], in milliseconds.
 pub const DEFAULT_ICON_INFO_DELAY_MS: u32 = 200;
 
+/// Lower/upper bound for [`DesktopSettings::panel_button_min_width`], in
+/// pixels. 0 means every button is as wide as its title.
+pub const PANEL_BUTTON_MIN_WIDTH_RANGE: (i32, i32) = (0, 400);
+
+/// Default for [`DesktopSettings::panel_button_min_width`], in pixels.
+pub const DEFAULT_PANEL_BUTTON_MIN_WIDTH: i32 = 120;
+
 /// Largest accepted gradient angle, in degrees.
 pub const GRADIENT_ANGLE_MAX: u16 = 360;
 
@@ -412,6 +419,9 @@ pub struct DesktopSettings {
     pub desktop_dir: Option<PathBuf>,
     /// Screen edge the panel is docked to.
     pub panel_position: PanelPosition,
+    /// Minimum width in pixels of the window buttons of the panel. The
+    /// buttons still get narrower when they do not all fit in the bar.
+    pub panel_button_min_width: i32,
     /// Number of virtual screens (desktops) the window manager offers.
     pub virtual_screens: u32,
     /// Whether the next/previous desktop steps wrap around: from the last
@@ -447,6 +457,7 @@ impl Default for DesktopSettings {
             grid_gap: 4,
             desktop_dir: None,
             panel_position: PanelPosition::Top,
+            panel_button_min_width: DEFAULT_PANEL_BUTTON_MIN_WIDTH,
             virtual_screens: DEFAULT_VIRTUAL_SCREENS,
             wrap_desktops: true,
             transparency_enabled: true,
@@ -472,6 +483,8 @@ impl DesktopSettings {
         self.grid_gap = self.grid_gap.clamp(lo, hi);
         let (lo, hi) = ICON_INFO_DELAY_RANGE;
         self.icon_info_delay_ms = self.icon_info_delay_ms.clamp(lo, hi);
+        let (lo, hi) = PANEL_BUTTON_MIN_WIDTH_RANGE;
+        self.panel_button_min_width = self.panel_button_min_width.clamp(lo, hi);
         let (lo, hi) = VIRTUAL_SCREENS_RANGE;
         self.virtual_screens = self.virtual_screens.clamp(lo, hi);
         let (lo, hi) = WINDOW_OPACITY_RANGE;
@@ -694,6 +707,14 @@ mod tests {
         // An older desktop.json without the field keeps the panel on top.
         let old: DesktopSettings = serde_json::from_str("{\"icon_size\":64}").unwrap();
         assert_eq!(old.panel_position, PanelPosition::Top);
+    }
+
+    #[test]
+    fn panel_button_min_width_is_clamped_and_old_files_get_the_default() {
+        let old: DesktopSettings = serde_json::from_str(r#"{"icon_size":64}"#).unwrap();
+        assert_eq!(old.panel_button_min_width, DEFAULT_PANEL_BUTTON_MIN_WIDTH);
+        let width = |w| DesktopSettings { panel_button_min_width: w, ..Default::default() }.sanitized().panel_button_min_width;
+        assert_eq!((width(-5), width(0), width(9999)), (0, 0, PANEL_BUTTON_MIN_WIDTH_RANGE.1));
     }
 
     #[test]

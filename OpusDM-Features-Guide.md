@@ -1138,8 +1138,10 @@ Editor** (step 19.6).
    `L` o con il campo numerico.
 5. **DESKTOP FOLDER**: scegli una cartella diversa per le icone del desktop.
    **Reset to default** torna a quella predefinita.
-6. **PANEL**: posizione del pannello (**Top** o **Bottom**) e **Show the dock**
-   per accendere o spegnere il dock.
+6. **PANEL**: posizione del pannello (**Top** o **Bottom**), **Button width**
+   (larghezza minima in pixel dei bottoni delle finestre, `0` = larghi quanto il
+   titolo; a barra piena si stringono comunque) e **Show the dock** per
+   accendere o spegnere il dock.
 7. Clicca **Apply** per vedere subito il risultato.
 
 ### Step 19.3 - Impostazioni del dock

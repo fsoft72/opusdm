@@ -224,6 +224,7 @@ fn build_ui(
     opusdm_ui::apply_title_height(initial_settings.appearance.title_height_px());
     // Before the panel is attached: its bars read the look when built.
     opusdm_panel::set_hub_look(&initial_settings.hub);
+    opusdm_panel::set_button_min_width(desktop_settings.panel_button_min_width);
 
     let desired_desktop_dir = opusdm_hub::desktop_files::effective_desktop_dir(
         desktop_settings.desktop_dir.as_deref(),
@@ -561,6 +562,9 @@ fn apply_desktop_settings(widgets: &Rc<Widgets>, ds: opusdm_ipc::DesktopSettings
         if let Some(set_position) = widgets.set_panel_position.borrow().as_ref() {
             set_position(ds.panel_position);
         }
+    }
+    if changes.panel_button_min_width {
+        opusdm_panel::set_button_min_width(ds.panel_button_min_width);
     }
     if changes.desktop_dir {
         follow_desktop_dir(widgets, field.as_ref(), ds.desktop_dir.as_deref());

@@ -22,6 +22,8 @@ pub struct DesktopChanges {
     pub icon_info: bool,
     /// Panel edge: moves the panel and the icon area margin.
     pub panel_position: bool,
+    /// Minimum width of the window buttons of the panel.
+    pub panel_button_min_width: bool,
     /// Folder shown as the desktop.
     pub desktop_dir: bool,
 }
@@ -45,6 +47,7 @@ pub fn diff(old: &DesktopSettings, new: &DesktopSettings) -> DesktopChanges {
         grid: old.grid_spacing != new.grid_spacing || old.grid_gap != new.grid_gap,
         icon_info: old.icon_info_delay_ms != new.icon_info_delay_ms,
         panel_position: old.panel_position != new.panel_position,
+        panel_button_min_width: old.panel_button_min_width != new.panel_button_min_width,
         desktop_dir: old.desktop_dir != new.desktop_dir,
     }
 }
@@ -82,6 +85,13 @@ mod tests {
         let old = DesktopSettings { panel_position: PanelPosition::Top, ..DesktopSettings::default() };
         let new = DesktopSettings { panel_position: PanelPosition::Bottom, ..old.clone() };
         assert_eq!(diff(&old, &new), DesktopChanges { panel_position: true, ..DesktopChanges::default() });
+    }
+
+    #[test]
+    fn the_panel_button_width_is_flagged_alone() {
+        let old = DesktopSettings::default();
+        let new = DesktopSettings { panel_button_min_width: old.panel_button_min_width + 10, ..old.clone() };
+        assert_eq!(diff(&old, &new), DesktopChanges { panel_button_min_width: true, ..DesktopChanges::default() });
     }
 
     #[test]

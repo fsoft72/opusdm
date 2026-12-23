@@ -44,6 +44,7 @@ mod wl_windows;
 pub mod widgets;
 
 pub use hub_look::set_hub_look;
+pub use widgets::tasklist::set_button_min_width;
 pub use window::PANEL_HEIGHT;
 
 use window::Placement;

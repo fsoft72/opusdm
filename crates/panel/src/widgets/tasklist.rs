@@ -19,6 +19,80 @@ const TITLE_CHARS: i32 = 22;
 /// Size of the window icon in a button.
 const ICON_PX: i32 = 18;
 
+thread_local! {
+    /// Minimum width of a window button, in pixels.
+    static BUTTON_MIN_WIDTH: Cell<i32> = const { Cell::new(0) };
+    /// The window lists of the bars that are alive.
+    static LISTS: RefCell<Vec<glib::WeakRef<gtk::Box>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Make every window button at least `width` pixels wide, on the bars that
+/// are alive and on the ones built later. The buttons still get narrower when
+/// they do not all fit in the bar.
+pub fn set_button_min_width(width: i32) {
+    if BUTTON_MIN_WIDTH.replace(width) == width { return; }
+    LISTS.with(|lists| {
+        for list in lists.borrow().iter().filter_map(|w| w.upgrade()) {
+            let mut slot = list.first_child();
+            while let Some(widget) = slot {
+                widget.queue_resize();
+                slot = widget.next_sibling();
+            }
+        }
+    });
+}
+
+/// The layout of a button slot: the natural width of its only child is at
+/// least the configured minimum. The minimum GTK sees stays the one of the
+/// button: a hard minimum would make the bar wider than the monitor with many
+/// windows open.
+mod slot_layout {
+    use super::{glib, gtk, BUTTON_MIN_WIDTH};
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct SlotLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SlotLayout {
+        const NAME: &'static str = "OpusdmTasklistSlotLayout";
+        type Type = super::SlotLayout;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for SlotLayout {}
+
+    impl LayoutManagerImpl for SlotLayout {
+        /// The size of the button, its natural width raised to the minimum.
+        fn measure(&self, slot: &gtk::Widget, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let Some(button) = slot.first_child() else { return (0, 0, -1, -1) };
+            let (min, natural, min_baseline, natural_baseline) = button.measure(orientation, for_size);
+            if orientation == gtk::Orientation::Vertical { return (min, natural, min_baseline, natural_baseline); }
+            (min, natural.max(BUTTON_MIN_WIDTH.get()), min_baseline, natural_baseline)
+        }
+
+        /// Give the button the whole slot.
+        fn allocate(&self, slot: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+            let Some(button) = slot.first_child() else { return };
+            button.allocate(width, height, baseline, None);
+        }
+    }
+}
+
+glib::wrapper! {
+    /// See [`slot_layout`].
+    pub struct SlotLayout(ObjectSubclass<slot_layout::SlotLayout>) @extends gtk::LayoutManager;
+}
+
+/// Wrap `button` in a slot that follows [`set_button_min_width`].
+fn _new_slot(button: &gtk::Button) -> gtk::Box {
+    let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    slot.append(button);
+    slot.set_layout_manager(Some(glib::Object::new::<SlotLayout>()));
+    slot
+}
+
 /// How a window's button follows a new snapshot of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonChange {
@@ -48,6 +122,8 @@ fn display_title(c: &ClientWin) -> &str {
 struct Entry {
     client: ClientWin,
     active: bool,
+    /// The child of the list, holding `button` (see [`_new_slot`]).
+    slot: gtk::Box,
     button: gtk::Button,
     label: gtk::Label,
     /// Whether a click minimises (the shown active window) or activates.
@@ -68,7 +144,7 @@ impl Entry {
     /// Take the button and its menu out of `root`.
     fn release(self, root: &gtk::Box) {
         self.popover.unparent();
-        root.remove(&self.button);
+        root.remove(&self.slot);
     }
 }
 
@@ -82,16 +158,18 @@ pub struct Tasklist {
 }
 
 impl Tasklist {
-    /// Build an empty, horizontally expanding list. All the buttons have the
-    /// same width: the one the longest title needs (at most `TITLE_CHARS`),
-    /// less when the bar is full.
+    /// Build an empty, horizontally expanding list. Its buttons follow
+    /// [`set_button_min_width`].
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         root.add_css_class("opusdm-panel-tasklist");
         root.set_hexpand(true);
-        root.set_homogeneous(true);
-        // Without this the buttons would stretch to fill the whole bar.
-        root.set_halign(gtk::Align::Start);
+        LISTS.with(|lists| {
+            let mut lists = lists.borrow_mut();
+            // The lists of the bars closed by a rebuild (monitor change).
+            lists.retain(|w| w.upgrade().is_some());
+            lists.push(root.downgrade());
+        });
         Tasklist { root, entries: RefCell::new(HashMap::new()), menu_desktops: RefCell::new((0, Vec::new())) }
     }
 
@@ -142,13 +220,13 @@ impl Tasklist {
                 ButtonChange::Rebuild => {
                     if let Some(old) = entries.remove(&c.xid) { old.release(&self.root); }
                     let entry = new_entry(c, is_active, desktop_count, desktop_names);
-                    self.root.append(&entry.button);
+                    self.root.append(&entry.slot);
                     entries.insert(c.xid, entry);
                 }
             }
             let Some(entry) = entries.get(&c.xid) else { continue };
-            self.root.reorder_child_after(&entry.button, previous.as_ref());
-            previous = Some(entry.button.clone().upcast());
+            self.root.reorder_child_after(&entry.slot, previous.as_ref());
+            previous = Some(entry.slot.clone().upcast());
         }
     }
 }
@@ -157,7 +235,7 @@ impl Tasklist {
 fn new_entry(c: &ClientWin, is_active: bool, desktop_count: u32, desktop_names: &[String]) -> Entry {
     let (button, label, iconify) = new_button(c, is_active);
     let popover = context_menu(&button, c, desktop_count, desktop_names);
-    Entry { client: c.clone(), active: is_active, button, label, iconify, popover }
+    Entry { client: c.clone(), active: is_active, slot: _new_slot(&button), button, label, iconify, popover }
 }
 
 /// One window button: `[icon] title`, click activates or (if already the
@@ -351,34 +429,51 @@ mod tests {
         assert_eq!(display_title(&win("x")), "x");
     }
 
-    /// The widths of the buttons of `list`, laid out in `width` pixels.
+    /// The widths of the buttons of `list`, in window order, laid out in
+    /// `width` pixels. The slot is measured: `width()` of the button itself
+    /// leaves out its CSS padding.
     fn button_widths(list: &Tasklist, width: i32) -> Vec<i32> {
         let height = list.root.measure(gtk::Orientation::Vertical, -1).1;
         list.root.allocate(width, height, -1, None);
         let entries = list.entries.borrow();
-        entries.values().map(|e| e.button.width()).collect()
+        (1..=entries.len() as u32).map(|xid| entries[&xid].slot.width()).collect()
+    }
+
+    /// The minimum and natural width of `list`.
+    fn list_width(list: &Tasklist) -> (i32, i32) {
+        let (min, natural, ..) = list.root.measure(gtk::Orientation::Horizontal, -1);
+        (min, natural)
     }
 
     /// The only test of this crate that starts GTK: GTK runs on one thread.
     #[test]
-    fn every_button_has_the_same_width() {
+    fn the_buttons_follow_the_minimum_width() {
         if gtk::init().is_err() { return; }
         let list = Tasklist::new();
-        let titles = ["Hylki", "(7) WhatsApp - Brave Origin", "Meet - xio-zcwr-jvp - Brave Origin", ""];
-        let clients: Vec<ClientWin> = titles
+        let clients: Vec<ClientWin> = ["x", "Meet - xio-zcwr-jvp - Brave Origin", "y"]
             .iter()
             .enumerate()
             .map(|(i, title)| ClientWin { xid: i as u32 + 1, ..win(title) })
             .collect();
         list.update(&clients, 0, Some(1), 1, &[]);
-        let (min, natural, ..) = list.root.measure(gtk::Orientation::Horizontal, -1);
-        assert!(min < natural, "the buttons can shrink: {min} < {natural}");
-        // GTK hands out the pixels a division leaves over one by one.
-        for width in [natural, (min + natural) / 2] {
-            let widths = button_widths(&list, width);
-            let (low, high) = (widths.iter().min().unwrap(), widths.iter().max().unwrap());
-            assert!(high - low <= 1, "{widths:?} in {width} px");
-        }
+
+        // No minimum: every button as wide as its title.
+        let (free_min, free_natural) = list_width(&list);
+        let free = button_widths(&list, free_natural);
+        assert!(free[0] < 100 && free[1] > 100, "{free:?}");
+
+        // A live change widens the short buttons only.
+        set_button_min_width(100);
+        let (min, natural) = list_width(&list);
+        assert_eq!(button_widths(&list, natural), vec![100, free[1], 100]);
+
+        // The bar never needs more room than before: a full one shrinks them.
+        assert_eq!(min, free_min);
+        let full = button_widths(&list, min);
+        assert!(full[0] < 100, "{full:?}");
+
+        set_button_min_width(0);
+        assert_eq!(button_widths(&list, list_width(&list).1), free);
         list.update(&[], 0, None, 1, &[]);
     }
 }
