@@ -82,11 +82,16 @@ pub struct Tasklist {
 }
 
 impl Tasklist {
-    /// Build an empty, horizontally expanding list.
+    /// Build an empty, horizontally expanding list. All the buttons have the
+    /// same width: the one the longest title needs (at most `TITLE_CHARS`),
+    /// less when the bar is full.
     pub fn new() -> Self {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         root.add_css_class("opusdm-panel-tasklist");
         root.set_hexpand(true);
+        root.set_homogeneous(true);
+        // Without this the buttons would stretch to fill the whole bar.
+        root.set_halign(gtk::Align::Start);
         Tasklist { root, entries: RefCell::new(HashMap::new()), menu_desktops: RefCell::new((0, Vec::new())) }
     }
 
@@ -344,5 +349,36 @@ mod tests {
     fn an_empty_title_shows_untitled() {
         assert_eq!(display_title(&win("")), "(untitled)");
         assert_eq!(display_title(&win("x")), "x");
+    }
+
+    /// The widths of the buttons of `list`, laid out in `width` pixels.
+    fn button_widths(list: &Tasklist, width: i32) -> Vec<i32> {
+        let height = list.root.measure(gtk::Orientation::Vertical, -1).1;
+        list.root.allocate(width, height, -1, None);
+        let entries = list.entries.borrow();
+        entries.values().map(|e| e.button.width()).collect()
+    }
+
+    /// The only test of this crate that starts GTK: GTK runs on one thread.
+    #[test]
+    fn every_button_has_the_same_width() {
+        if gtk::init().is_err() { return; }
+        let list = Tasklist::new();
+        let titles = ["Hylki", "(7) WhatsApp - Brave Origin", "Meet - xio-zcwr-jvp - Brave Origin", ""];
+        let clients: Vec<ClientWin> = titles
+            .iter()
+            .enumerate()
+            .map(|(i, title)| ClientWin { xid: i as u32 + 1, ..win(title) })
+            .collect();
+        list.update(&clients, 0, Some(1), 1, &[]);
+        let (min, natural, ..) = list.root.measure(gtk::Orientation::Horizontal, -1);
+        assert!(min < natural, "the buttons can shrink: {min} < {natural}");
+        // GTK hands out the pixels a division leaves over one by one.
+        for width in [natural, (min + natural) / 2] {
+            let widths = button_widths(&list, width);
+            let (low, high) = (widths.iter().min().unwrap(), widths.iter().max().unwrap());
+            assert!(high - low <= 1, "{widths:?} in {width} px");
+        }
+        list.update(&[], 0, None, 1, &[]);
     }
 }

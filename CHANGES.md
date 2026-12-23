@@ -1,5 +1,8 @@
 # Changes
 
+## 2026-12-23
+- Panel, window list: all the window buttons have the same width (`widgets/tasklist.rs`: the box is homogeneous and aligned to the start). The width is the one the longest title on the current desktop needs, at most 22 characters as before; when the bar is full all the buttons shrink together. Before, each button was as wide as its own title. Checked: 199 panel tests (new `every_button_has_the_same_width`, fails without the change), clippy (nothing on this file), release build, and in the sandbox (`run-x11.sh`, Xephyr 1920x1080): 3 windows with short and long titles, 15 windows (all shrink equally, the trays keep their place), back to 3; a click on the empty part of a short-title button activates the window, a second click minimises it. NOT verified: middle click and the context menu, a Wayland session, the Lister and the global hotkeys (not touched), the live session (`live-update.sh`, needs sudo).
+
 ## 2026-12-15
 - Version bump to **0.32.4** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 
