@@ -1,6 +1,7 @@
 # Changes
 
 ## 2026-12-24
+- Panel, CPU monitor: the temperature line is drawn 20 degrees lower (`TEMP_GRAPH_OFFSET`, meter and details graph), at the owner's request; the numbers still show the real temperature. Checked: panel tests and release build. NOT verified: on screen, the live session.
 - Panel, CPU monitor: the CPU temperature is shown as a red number at the top left of the graph (right of the memory bar) and as a red line on the meter and in the details graph (same 0..100 scale, degrees Celsius); the details popup shows the number at the top right. New `sysmon_model::read_cpu_temp` (`coretemp` package sensor, else `k10temp` / `zenpower`, else `cpu_thermal`, else the CPU thermal zone), read on the same worker thread as `/proc`; without a sensor the number is empty and this is logged once. "Busiest processes" always has 5 rows (blank when there is nothing to show, also while measuring) and a long name is cut with an ellipsis, so the popup does not change size. Checked: 205 panel tests (new: sensor selection, format, row count), clippy (nothing on the panel), release build, and in Xephyr: number and red line on the meter, number in the popup, same popup height while "measuring..." and with the list. NOT verified: the no-sensor case by hand, AMD / ARM sensors on real hardware, a Wayland session, the Lister and the global hotkeys (not touched), the live session (`live-update.sh`, needs sudo).
 
 ## 2026-12-23

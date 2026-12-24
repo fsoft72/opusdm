@@ -27,6 +27,9 @@ const READ_STUCK_AFTER: Duration = Duration::from_secs(5);
 /// together never divide by zero.
 const MIN_RATE_SECS: f64 = 1e-3;
 const HISTORY: usize = 60;
+/// Degrees taken off the temperature line, only in the graphs, so it stays
+/// clear of the numbers. The numbers show the real temperature.
+const TEMP_GRAPH_OFFSET: f64 = 20.0;
 /// Where the temperature sensors are read from.
 const SYS_ROOT: &str = "/sys";
 /// Busiest processes listed in the CPU details.
@@ -341,7 +344,7 @@ impl Meters {
             }
             return;
         };
-        self.temp_trace.borrow_mut().push(temp);
+        self.temp_trace.borrow_mut().push(temp - TEMP_GRAPH_OFFSET);
     }
 }
 
@@ -432,7 +435,8 @@ fn top_between(prev: &ProcSample, now: &ProcSample) -> Vec<ProcUsage> {
 /// Trace colours. CPU is one green line; network download ("in") is green,
 /// upload ("out") is blue.
 const CPU_RGB: (f64, f64, f64) = (0.55, 0.79, 0.29);
-/// The CPU temperature line, on the same 0..100 scale (degrees Celsius).
+/// The CPU temperature line, on the same 0..100 scale (degrees Celsius,
+/// lowered by [`TEMP_GRAPH_OFFSET`]).
 /// Same red as the `.opusdm-panel-temp` text.
 const TEMP_RGB: (f64, f64, f64) = (0.94, 0.33, 0.31);
 const NET_IN_RGB: (f64, f64, f64) = (0.45, 0.82, 0.38);
