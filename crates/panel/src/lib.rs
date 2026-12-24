@@ -507,6 +507,7 @@ fn install_css() {
          .opusdm-panel-meter { background-color: #14161a; border-radius: 4px; }\n\
          .opusdm-panel-meter-val { font-size: 9px; text-shadow: 0 1px 2px #000000; }\n\
          .opusdm-panel-net-in { color: #74d161; }\n\
+         .opusdm-panel-temp { color: #f0544f; }\n\
          .opusdm-panel-net-out { color: #5c99e6; }",
     );
     provider.load_from_data(&css);

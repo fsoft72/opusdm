@@ -1,5 +1,6 @@
 //! CPU and network monitors: a small text readout plus a sparkline of the
 //! last minute, sampled from `/proc/stat` and `/proc/net/dev` once a second.
+//! The CPU meter also shows the CPU temperature, read from `/sys`.
 //! A click on either meter opens a borderless details popup below it.
 //!
 //! The `/proc` files are read on a worker thread, never on the GTK main
@@ -14,6 +15,7 @@ use gtk::{gio, glib};
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,8 @@ const READ_STUCK_AFTER: Duration = Duration::from_secs(5);
 /// together never divide by zero.
 const MIN_RATE_SECS: f64 = 1e-3;
 const HISTORY: usize = 60;
+/// Where the temperature sensors are read from.
+const SYS_ROOT: &str = "/sys";
 /// Busiest processes listed in the CPU details.
 const TOP_PROCESSES: usize = 5;
 /// Size of the graph in the details popups.
@@ -110,6 +114,8 @@ fn install_sparkline(
 
 /// Width of the memory level bar left of the CPU graph, in pixels.
 const MEM_BAR_W: i32 = 6;
+/// Space around the memory level bar, in pixels.
+const MEM_BAR_MARGIN: i32 = 3;
 /// Colour of the memory level.
 const MEM_RGB: (f64, f64, f64) = (0.36, 0.60, 0.90);
 
@@ -135,6 +141,8 @@ struct Reading {
     stat: String,
     meminfo: String,
     net: String,
+    /// CPU temperature in degrees Celsius, `None` without a readable sensor.
+    temp: Option<f64>,
     /// `/proc/loadavg`, read only while the CPU details are open.
     loadavg: Option<String>,
 }
@@ -146,7 +154,8 @@ fn read_files(with_load: bool) -> Reading {
     let net = read("/proc/net/dev");
     let at = Instant::now();
     let loadavg = with_load.then(|| read("/proc/loadavg"));
-    Reading { at, stat, meminfo, net, loadavg }
+    let temp = model::read_cpu_temp(Path::new(SYS_ROOT));
+    Reading { at, stat, meminfo, net, temp, loadavg }
 }
 
 /// The counters of the previous reading.
@@ -167,6 +176,8 @@ struct Tick {
     cpu: Option<(f64, Vec<f64>)>,
     /// Used and total memory in KiB.
     mem: Option<(u64, u64)>,
+    /// CPU temperature in degrees Celsius.
+    temp: Option<f64>,
     load: Option<LoadAvg>,
     /// Download and upload, bytes per second.
     rx: f64,
@@ -210,7 +221,7 @@ impl Sampler {
         prev.ifaces = ifaces_now;
         let mem = model::parse_mem_usage(&reading.meminfo);
         let load = reading.loadavg.as_deref().and_then(model::parse_loadavg);
-        Some(Tick { cpu, mem, load, rx, tx, ifaces })
+        Some(Tick { cpu, mem, temp: reading.temp, load, rx, tx, ifaces })
     }
 }
 
@@ -259,6 +270,7 @@ impl ReadWatch {
 /// timer (until the bar is destroyed) and by the reading in flight.
 struct Meters {
     cpu_label: gtk::Label,
+    temp_label: gtk::Label,
     cpu_spark: gtk::DrawingArea,
     mem_bar: gtk::DrawingArea,
     mem_level: Rc<Cell<f64>>,
@@ -269,6 +281,9 @@ struct Meters {
     net_details: NetDetails,
     procs: Rc<RefCell<ProcWatch>>,
     cpu_trace: Rc<RefCell<Trace>>,
+    temp_trace: Rc<RefCell<Trace>>,
+    /// Whether the missing temperature sensor was already logged.
+    temp_missing_logged: Cell<bool>,
     rx_trace: Rc<RefCell<Trace>>,
     tx_trace: Rc<RefCell<Trace>>,
     sampler: RefCell<Sampler>,
@@ -280,13 +295,15 @@ impl Meters {
     fn show(&self, reading: &Reading) {
         let Some(tick) = self.sampler.borrow_mut().next(reading) else { return };
 
+        self._show_temp(tick.temp);
+
         if let Some((pct, per_core)) = &tick.cpu {
             self.cpu_trace.borrow_mut().push(*pct);
             self.cpu_label.set_text(&format!("{pct:.0}%"));
             self.cpu_spark.queue_draw();
             if self.cpu_details.popover.is_visible() {
                 scan_processes(&self.procs);
-                self.cpu_details.update(*pct, per_core, tick.load, self.procs.borrow().top.as_deref());
+                self.cpu_details.update(*pct, per_core, tick.temp, tick.load, self.procs.borrow().top.as_deref());
             }
         }
 
@@ -312,6 +329,19 @@ impl Meters {
             let peaks = (peak(&self.rx_trace.borrow()), peak(&self.tx_trace.borrow()));
             self.net_details.update(tick.rx, tick.tx, &tick.ifaces, peaks);
         }
+    }
+
+    /// Show the CPU temperature on the meter and add it to its trace. Without
+    /// a sensor the number is empty, and this is logged once.
+    fn _show_temp(&self, temp: Option<f64>) {
+        self.temp_label.set_text(&format_temp(temp));
+        let Some(temp) = temp else {
+            if !self.temp_missing_logged.replace(true) {
+                opusdm_ipc::err_log!("opusdm-panel", "sysmon: no readable CPU temperature sensor under {SYS_ROOT}/class");
+            }
+            return;
+        };
+        self.temp_trace.borrow_mut().push(temp);
     }
 }
 
@@ -402,6 +432,9 @@ fn top_between(prev: &ProcSample, now: &ProcSample) -> Vec<ProcUsage> {
 /// Trace colours. CPU is one green line; network download ("in") is green,
 /// upload ("out") is blue.
 const CPU_RGB: (f64, f64, f64) = (0.55, 0.79, 0.29);
+/// The CPU temperature line, on the same 0..100 scale (degrees Celsius).
+/// Same red as the `.opusdm-panel-temp` text.
+const TEMP_RGB: (f64, f64, f64) = (0.94, 0.33, 0.31);
 const NET_IN_RGB: (f64, f64, f64) = (0.45, 0.82, 0.38);
 const NET_OUT_RGB: (f64, f64, f64) = (0.36, 0.60, 0.90);
 
@@ -436,6 +469,12 @@ fn meter_label(align: gtk::Align, extra_class: Option<&str>) -> gtk::Label {
 /// Load average as shown in the CPU details.
 pub fn format_load(load: &LoadAvg) -> String {
     format!("Load {:.2}  {:.2}  {:.2}    Tasks {}/{}", load.one, load.five, load.fifteen, load.running, load.total)
+}
+
+/// CPU temperature as shown on the meter and in the details, empty when
+/// unknown.
+fn format_temp(temp: Option<f64>) -> String {
+    temp.map(|t| format!("{t:.0}\u{b0}C")).unwrap_or_default()
 }
 
 /// Highest value of a trace, zero when empty.
@@ -479,41 +518,53 @@ struct CpuDetails {
     popover: gtk::Popover,
     graph: gtk::DrawingArea,
     summary: gtk::Label,
+    temp: gtk::Label,
     cores: gtk::Grid,
     load: gtk::Label,
     procs: gtk::Grid,
 }
 
 impl CpuDetails {
-    /// Build the popup under `anchor`, drawing `trace`.
-    fn new(anchor: &gtk::Overlay, trace: &Rc<RefCell<Trace>>) -> Self {
+    /// Build the popup under `anchor`, drawing the usage and temperature
+    /// traces.
+    fn new(anchor: &gtk::Overlay, trace: &Rc<RefCell<Trace>>, temps: &Rc<RefCell<Trace>>) -> Self {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let graph = gtk::DrawingArea::new();
         graph.set_content_width(DETAILS_GRAPH_W);
         graph.set_content_height(DETAILS_GRAPH_H);
         graph.add_css_class("opusdm-panel-meter");
-        install_sparkline(&graph, vec![(trace.clone(), CPU_RGB)], Some(100.0));
+        install_sparkline(&graph, vec![(trace.clone(), CPU_RGB), (temps.clone(), TEMP_RGB)], Some(100.0));
         let summary = text_label("CPU --%", Some("heading"));
+        // The temperature sits at the top right, on the line of the summary.
+        summary.set_hexpand(true);
+        let temp = text_label("", Some("heading"));
+        temp.add_css_class("opusdm-panel-temp");
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        header.append(&summary);
+        header.append(&temp);
         let cores = gtk::Grid::new();
         cores.set_column_spacing(8);
         cores.set_row_spacing(2);
         let load = text_label("", None);
         let procs = gtk::Grid::new();
         procs.set_column_spacing(12);
-        content.append(&summary);
+        content.append(&header);
         content.append(&graph);
         content.append(&cores);
         content.append(&load);
         content.append(&text_label("Busiest processes", Some("heading")));
         content.append(&procs);
+        // The rows are there before the first sample, so the popup keeps its height.
+        _fill_procs(&procs, None);
         let popover = details_popover(anchor, &content);
-        Self { popover, graph, summary, cores, load, procs }
+        Self { popover, graph, summary, temp, cores, load, procs }
     }
 
-    /// Show one sample: the total, each core, the load and the processes
-    /// (`None` while they are still being measured).
-    fn update(&self, total: f64, cores: &[f64], load: Option<LoadAvg>, procs: Option<&[ProcUsage]>) {
+    /// Show one sample: the total, each core, the temperature, the load and
+    /// the processes (`None` while they are still being measured).
+    fn update(&self, total: f64, cores: &[f64], temp: Option<f64>, load: Option<LoadAvg>, procs: Option<&[ProcUsage]>) {
         self.summary.set_text(&format!("CPU {total:.0}%  ({} cores)", cores.len()));
+        self.temp.set_text(&format_temp(temp));
         self.graph.queue_draw();
         _clear_grid(&self.cores);
         for (i, pct) in cores.iter().enumerate() {
@@ -527,17 +578,46 @@ impl CpuDetails {
             self.cores.attach(&text_label(&format!("{pct:>3.0}%"), Some("monospace")), col + 2, row, 1, 1);
         }
         self.load.set_text(&load.map(|l| format_load(&l)).unwrap_or_default());
-        _clear_grid(&self.procs);
-        let Some(procs) = procs else {
-            self.procs.attach(&text_label("measuring...", Some("dim-label")), 0, 0, 1, 1);
-            return;
-        };
-        for (row, p) in procs.iter().enumerate() {
-            let row = row as i32;
-            self.procs.attach(&text_label(&format!("{:.1}%", p.percent), Some("monospace")), 0, row, 1, 1);
-            self.procs.attach(&text_label(&p.pid.to_string(), Some("dim-label")), 1, row, 1, 1);
-            self.procs.attach(&text_label(&p.name, None), 2, row, 1, 1);
+        _fill_procs(&self.procs, procs);
+    }
+}
+
+/// The texts (percent, pid, name) of the process rows: always
+/// [`TOP_PROCESSES`] of them, blank where there is nothing to show, so the
+/// popup never changes height. `None` means still measuring.
+fn _proc_rows(procs: Option<&[ProcUsage]>) -> Vec<[String; 3]> {
+    let mut rows: Vec<[String; 3]> = procs
+        .unwrap_or_default()
+        .iter()
+        .take(TOP_PROCESSES)
+        .map(|p| [format!("{:.1}%", p.percent), p.pid.to_string(), p.name.clone()])
+        .collect();
+    rows.resize_with(TOP_PROCESSES, Default::default);
+    rows
+}
+
+/// Fill the process grid with the rows of [`_proc_rows`].
+fn _fill_procs(grid: &gtk::Grid, procs: Option<&[ProcUsage]>) {
+    _clear_grid(grid);
+    for (row, [percent, pid, name]) in _proc_rows(procs).iter().enumerate() {
+        let row = row as i32;
+        // While measuring, the first row holds the message across the columns;
+        // a blank monospace cell beside it keeps the row as high as the others.
+        if row == 0 && procs.is_none() {
+            grid.attach(&text_label("measuring...", Some("dim-label")), 0, row, 3, 1);
+            grid.attach(&text_label(" ", Some("monospace")), 3, row, 1, 1);
+            continue;
         }
+        // A blank cell holds a space, so it is as high as a used one.
+        let cell = |text: &str, class| text_label(if text.is_empty() { " " } else { text }, class);
+        grid.attach(&cell(percent, Some("monospace")), 0, row, 1, 1);
+        grid.attach(&cell(pid, Some("dim-label")), 1, row, 1, 1);
+        // A long name is cut instead of widening the popup.
+        let name = cell(name, None);
+        name.set_hexpand(true);
+        name.set_max_width_chars(1);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        grid.attach(&name, 2, row, 1, 1);
     }
 }
 
@@ -616,14 +696,18 @@ pub fn build() -> gtk::Widget {
     let cpu_label = meter_label(gtk::Align::End, None);
     cpu_label.set_text("--%");
     cpu_box.add_overlay(&cpu_label);
+    // The temperature sits at the top left of the graph, right of the memory bar.
+    let temp_label = meter_label(gtk::Align::Start, Some("opusdm-panel-temp"));
+    temp_label.set_margin_start(MEM_BAR_W + 2 * MEM_BAR_MARGIN + 2);
+    cpu_box.add_overlay(&temp_label);
     // Memory: one vertical level bar to the left of the CPU graph. The graph
     // moves into a box next to it, so the bar never covers the graph.
     let mem_bar = gtk::DrawingArea::new();
     mem_bar.set_content_width(MEM_BAR_W);
-    mem_bar.set_margin_start(3);
-    mem_bar.set_margin_end(3);
-    mem_bar.set_margin_top(3);
-    mem_bar.set_margin_bottom(3);
+    mem_bar.set_margin_start(MEM_BAR_MARGIN);
+    mem_bar.set_margin_end(MEM_BAR_MARGIN);
+    mem_bar.set_margin_top(MEM_BAR_MARGIN);
+    mem_bar.set_margin_bottom(MEM_BAR_MARGIN);
     cpu_box.set_child(None::<&gtk::Widget>);
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     inner.append(&mem_bar);
@@ -647,6 +731,7 @@ pub fn build() -> gtk::Widget {
     root.append(&net_box);
 
     let cpu_trace = Rc::new(RefCell::new(Trace::new()));
+    let temp_trace = Rc::new(RefCell::new(Trace::new()));
     let rx_trace = Rc::new(RefCell::new(Trace::new()));
     let tx_trace = Rc::new(RefCell::new(Trace::new()));
     let mem_level = Rc::new(Cell::new(0.0_f64));
@@ -654,14 +739,14 @@ pub fn build() -> gtk::Widget {
 
     // One draw function per meter, reading the shared traces; a tick only
     // queues a redraw.
-    install_sparkline(&cpu_spark, vec![(cpu_trace.clone(), CPU_RGB)], Some(100.0));
+    install_sparkline(&cpu_spark, vec![(cpu_trace.clone(), CPU_RGB), (temp_trace.clone(), TEMP_RGB)], Some(100.0));
     install_sparkline(
         &net_spark,
         vec![(rx_trace.clone(), NET_IN_RGB), (tx_trace.clone(), NET_OUT_RGB)],
         None,
     );
 
-    let cpu_details = CpuDetails::new(&cpu_box, &cpu_trace);
+    let cpu_details = CpuDetails::new(&cpu_box, &cpu_trace, &temp_trace);
     let net_details = NetDetails::new(&net_box, &rx_trace, &tx_trace);
 
     // Opening the CPU details starts a first process sample, so a later one
@@ -681,6 +766,7 @@ pub fn build() -> gtk::Widget {
 
     let meters = Rc::new(Meters {
         cpu_label,
+        temp_label,
         cpu_spark,
         mem_bar,
         mem_level,
@@ -691,6 +777,8 @@ pub fn build() -> gtk::Widget {
         net_details,
         procs,
         cpu_trace,
+        temp_trace,
+        temp_missing_logged: Cell::new(false),
         rx_trace,
         tx_trace,
         sampler: RefCell::new(Sampler::default()),
@@ -736,6 +824,24 @@ mod tests {
     fn load_is_formatted_with_two_decimals_and_tasks() {
         let load = LoadAvg { one: 0.5, five: 1.25, fifteen: 2.0, running: 3, total: 400 };
         assert_eq!(format_load(&load), "Load 0.50  1.25  2.00    Tasks 3/400");
+    }
+
+    #[test]
+    fn temperature_is_formatted_in_whole_degrees() {
+        assert_eq!(format_temp(Some(56.4)), "56\u{b0}C");
+        assert_eq!(format_temp(None), "");
+    }
+
+    #[test]
+    fn there_are_always_five_process_rows() {
+        let one = [ProcUsage { pid: 7, name: "x".to_string(), percent: 1.25 }];
+        let many: Vec<ProcUsage> = (0..9).map(|pid| ProcUsage { pid, name: "y".to_string(), percent: 1.0 }).collect();
+        for procs in [None, Some(&[][..]), Some(&one[..]), Some(&many[..])] {
+            assert_eq!(_proc_rows(procs).len(), TOP_PROCESSES);
+        }
+        let rows = _proc_rows(Some(&one));
+        assert_eq!(rows[0], ["1.2%".to_string(), "7".to_string(), "x".to_string()]);
+        assert_eq!(rows[1], <[String; 3]>::default());
     }
 
     #[test]
@@ -785,6 +891,7 @@ mod tests {
             stat: format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\ncpu0 {busy} 0 0 {idle} 0 0 0 0\n"),
             meminfo: "MemTotal:       1000 kB\nMemAvailable:    250 kB\n".to_string(),
             net: format!("Inter-|\n face |\n    lo: 9999 1 0 0 0 0 0 0 9999 1\n  wlan0: {rx} 1 0 0 0 0 0 0 {tx} 1\n"),
+            temp: None,
             loadavg: None,
         }
     }

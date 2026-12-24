@@ -1,8 +1,63 @@
 //! Pure parsing and arithmetic behind the CPU and network monitors and their
 //! details popups: `/proc/stat`, `/proc/loadavg`, `/proc/net/dev` and
-//! `/proc/<pid>/stat`. No GTK here, so everything is unit tested.
+//! `/proc/<pid>/stat`, and the CPU temperature sensors under `/sys`. No GTK
+//! here, so everything is unit tested.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Millidegrees per degree Celsius, the unit of the `/sys` sensors.
+const MILLIDEGREES: f64 = 1000.0;
+
+/// The directories inside `dir`, sorted by name; empty when unreadable.
+fn _subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    dirs
+}
+
+/// The trimmed text of a `/sys` file, empty when unreadable.
+fn _sys_text(path: &Path) -> String {
+    std::fs::read_to_string(path).map(|t| t.trim().to_string()).unwrap_or_default()
+}
+
+/// A temperature file in degrees Celsius.
+fn _sys_temp(path: &Path) -> Option<f64> {
+    _sys_text(path).parse::<f64>().ok().map(|milli| milli / MILLIDEGREES)
+}
+
+/// The hottest `tempN` input of hwmon device `dir` whose label starts with
+/// `label`.
+fn _labelled_temp(dir: &Path, label: &str) -> Option<f64> {
+    _subdirs(dir)
+        .iter()
+        .filter_map(|path| {
+            let stem = path.file_name()?.to_str()?.strip_suffix("_label")?;
+            if !_sys_text(path).starts_with(label) { return None; }
+            _sys_temp(&dir.join(format!("{stem}_input")))
+        })
+        .reduce(f64::max)
+}
+
+/// The CPU temperature in degrees Celsius, `sys` being `/sys`: the package
+/// sensor of Intel (`coretemp`) or AMD (`k10temp`, `zenpower`), else the CPU
+/// sensor of ARM boards, else the CPU thermal zone. Other sensors (disk,
+/// network card, ACPI) are never used.
+pub fn read_cpu_temp(sys: &Path) -> Option<f64> {
+    let hwmon = _subdirs(&sys.join("class/hwmon")).into_iter().find_map(|dir| match _sys_text(&dir.join("name")).as_str() {
+        "coretemp" => _labelled_temp(&dir, "Package id"),
+        "k10temp" | "zenpower" => _labelled_temp(&dir, "Tdie").or_else(|| _labelled_temp(&dir, "Tctl")),
+        "cpu_thermal" => _sys_temp(&dir.join("temp1_input")),
+        _ => None,
+    });
+    hwmon.or_else(|| {
+        _subdirs(&sys.join("class/thermal"))
+            .into_iter()
+            .filter(|dir| matches!(_sys_text(&dir.join("type")).as_str(), "x86_pkg_temp" | "cpu-thermal" | "cpu_thermal"))
+            .find_map(|dir| _sys_temp(&dir.join("temp")))
+    })
+}
 
 /// CPU times of one `cpu` line of `/proc/stat`.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -225,6 +280,68 @@ mod tests {
     use super::*;
 
     const STAT: &str = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 10 0 5 80 5 0 0 0\ncpu1 20 0 0 70 10 0 0 0\nintr 1 2 3\n";
+
+    /// A fake `/sys` in a new temporary folder holding `files`.
+    fn fake_sys(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("opusdm-sysmon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    /// The temperature read from a fake `/sys`, which is then removed.
+    fn temp_of(name: &str, files: &[(&str, &str)]) -> Option<f64> {
+        let root = fake_sys(name, files);
+        let temp = read_cpu_temp(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        temp
+    }
+
+    #[test]
+    fn intel_temperature_is_the_package_one() {
+        let temp = temp_of("intel", &[
+            ("class/hwmon/hwmon0/name", "nvme\n"),
+            ("class/hwmon/hwmon0/temp1_input", "39000\n"),
+            ("class/hwmon/hwmon1/name", "coretemp\n"),
+            ("class/hwmon/hwmon1/temp1_label", "Package id 0\n"),
+            ("class/hwmon/hwmon1/temp1_input", "56000\n"),
+            ("class/hwmon/hwmon1/temp2_label", "Core 0\n"),
+            ("class/hwmon/hwmon1/temp2_input", "71000\n"),
+        ]);
+        assert_eq!(temp, Some(56.0));
+    }
+
+    #[test]
+    fn amd_temperature_prefers_tdie_over_tctl() {
+        let temp = temp_of("amd", &[
+            ("class/hwmon/hwmon0/name", "k10temp\n"),
+            ("class/hwmon/hwmon0/temp1_label", "Tctl\n"),
+            ("class/hwmon/hwmon0/temp1_input", "72500\n"),
+            ("class/hwmon/hwmon0/temp2_label", "Tdie\n"),
+            ("class/hwmon/hwmon0/temp2_input", "62500\n"),
+        ]);
+        assert_eq!(temp, Some(62.5));
+    }
+
+    #[test]
+    fn the_cpu_thermal_zone_is_the_fallback() {
+        let temp = temp_of("zone", &[
+            ("class/thermal/thermal_zone0/type", "acpitz\n"),
+            ("class/thermal/thermal_zone0/temp", "58000\n"),
+            ("class/thermal/thermal_zone1/type", "x86_pkg_temp\n"),
+            ("class/thermal/thermal_zone1/temp", "51000\n"),
+        ]);
+        assert_eq!(temp, Some(51.0));
+    }
+
+    #[test]
+    fn no_cpu_sensor_gives_no_temperature() {
+        assert_eq!(temp_of("none", &[("class/hwmon/hwmon0/name", "nvme\n"), ("class/hwmon/hwmon0/temp1_input", "39000\n")]), None);
+    }
 
     #[test]
     fn parse_proc_stat_reads_the_summary_line() {
