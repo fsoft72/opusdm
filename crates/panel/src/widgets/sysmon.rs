@@ -1,6 +1,7 @@
 //! CPU and network monitors: a small text readout plus a sparkline of the
 //! last minute, sampled from `/proc/stat` and `/proc/net/dev` once a second.
-//! The CPU meter also shows the CPU temperature, read from `/sys`.
+//! The CPU meter also shows the CPU temperature, read from `/sys`, and a line
+//! with the GPU temperature (see [`crate::gpu_temp`]).
 //! A click on either meter opens a borderless details popup below it.
 //!
 //! The `/proc` files are read on a worker thread, never on the GTK main
@@ -9,6 +10,7 @@
 //! a read is still running the next ticks are skipped; one blocked for
 //! [`READ_STUCK_AFTER`] is logged, and so is its return.
 
+use crate::gpu_temp::read_gpu_temp;
 use crate::sysmon_model::{self as model, CpuTimes, IfaceBytes, IfaceRate, LoadAvg, ProcSample, ProcUsage};
 use gtk4 as gtk;
 use gtk::{gio, glib};
@@ -27,7 +29,7 @@ const READ_STUCK_AFTER: Duration = Duration::from_secs(5);
 /// together never divide by zero.
 const MIN_RATE_SECS: f64 = 1e-3;
 const HISTORY: usize = 60;
-/// Degrees taken off the temperature line, only in the graphs, so it stays
+/// Degrees taken off the temperature lines, only in the graphs, so it stays
 /// clear of the numbers. The numbers show the real temperature.
 const TEMP_GRAPH_OFFSET: f64 = 20.0;
 /// Where the temperature sensors are read from.
@@ -146,11 +148,14 @@ struct Reading {
     net: String,
     /// CPU temperature in degrees Celsius, `None` without a readable sensor.
     temp: Option<f64>,
+    /// GPU temperature, `None` when no GPU may be read or has a sensor.
+    gpu_temp: Option<f64>,
     /// `/proc/loadavg`, read only while the CPU details are open.
     loadavg: Option<String>,
 }
 
 /// Read the files of one tick. Runs on a worker thread (see the module doc).
+/// `with_load` is true while the CPU details are open.
 fn read_files(with_load: bool) -> Reading {
     let stat = read("/proc/stat");
     let meminfo = read("/proc/meminfo");
@@ -158,7 +163,8 @@ fn read_files(with_load: bool) -> Reading {
     let at = Instant::now();
     let loadavg = with_load.then(|| read("/proc/loadavg"));
     let temp = model::read_cpu_temp(Path::new(SYS_ROOT));
-    Reading { at, stat, meminfo, net, temp, loadavg }
+    let gpu_temp = read_gpu_temp(Path::new(SYS_ROOT), with_load);
+    Reading { at, stat, meminfo, net, temp, gpu_temp, loadavg }
 }
 
 /// The counters of the previous reading.
@@ -181,6 +187,8 @@ struct Tick {
     mem: Option<(u64, u64)>,
     /// CPU temperature in degrees Celsius.
     temp: Option<f64>,
+    /// GPU temperature in degrees Celsius.
+    gpu_temp: Option<f64>,
     load: Option<LoadAvg>,
     /// Download and upload, bytes per second.
     rx: f64,
@@ -224,7 +232,7 @@ impl Sampler {
         prev.ifaces = ifaces_now;
         let mem = model::parse_mem_usage(&reading.meminfo);
         let load = reading.loadavg.as_deref().and_then(model::parse_loadavg);
-        Some(Tick { cpu, mem, temp: reading.temp, load, rx, tx, ifaces })
+        Some(Tick { cpu, mem, temp: reading.temp, gpu_temp: reading.gpu_temp, load, rx, tx, ifaces })
     }
 }
 
@@ -274,6 +282,7 @@ impl ReadWatch {
 struct Meters {
     cpu_label: gtk::Label,
     temp_label: gtk::Label,
+    gpu_temp_label: gtk::Label,
     cpu_spark: gtk::DrawingArea,
     mem_bar: gtk::DrawingArea,
     mem_level: Rc<Cell<f64>>,
@@ -285,6 +294,7 @@ struct Meters {
     procs: Rc<RefCell<ProcWatch>>,
     cpu_trace: Rc<RefCell<Trace>>,
     temp_trace: Rc<RefCell<Trace>>,
+    gpu_trace: Rc<RefCell<Trace>>,
     /// Whether the missing temperature sensor was already logged.
     temp_missing_logged: Cell<bool>,
     rx_trace: Rc<RefCell<Trace>>,
@@ -299,6 +309,7 @@ impl Meters {
         let Some(tick) = self.sampler.borrow_mut().next(reading) else { return };
 
         self._show_temp(tick.temp);
+        self._show_gpu_temp(tick.gpu_temp);
 
         if let Some((pct, per_core)) = &tick.cpu {
             self.cpu_trace.borrow_mut().push(*pct);
@@ -306,7 +317,7 @@ impl Meters {
             self.cpu_spark.queue_draw();
             if self.cpu_details.popover.is_visible() {
                 scan_processes(&self.procs);
-                self.cpu_details.update(*pct, per_core, tick.temp, tick.load, self.procs.borrow().top.as_deref());
+                self.cpu_details.update(*pct, per_core, (tick.temp, tick.gpu_temp), tick.load, self.procs.borrow().top.as_deref());
             }
         }
 
@@ -331,6 +342,18 @@ impl Meters {
         if self.net_details.popover.is_visible() {
             let peaks = (peak(&self.rx_trace.borrow()), peak(&self.tx_trace.borrow()));
             self.net_details.update(tick.rx, tick.tx, &tick.ifaces, peaks);
+        }
+    }
+
+    /// Show the GPU temperature on the meter and add it to its trace. Without
+    /// one the number is empty and so is the trace: old samples would be drawn
+    /// as if they were current.
+    fn _show_gpu_temp(&self, temp: Option<f64>) {
+        self.gpu_temp_label.set_text(&format_temp(temp));
+        let mut trace = self.gpu_trace.borrow_mut();
+        match temp {
+            Some(temp) => trace.push(temp - TEMP_GRAPH_OFFSET),
+            None => trace.samples.clear(),
         }
     }
 
@@ -439,6 +462,8 @@ const CPU_RGB: (f64, f64, f64) = (0.55, 0.79, 0.29);
 /// lowered by [`TEMP_GRAPH_OFFSET`]).
 /// Same red as the `.opusdm-panel-temp` text.
 const TEMP_RGB: (f64, f64, f64) = (0.94, 0.33, 0.31);
+/// The GPU temperature line, on the same scale as the CPU one.
+const GPU_TEMP_RGB: (f64, f64, f64) = (0.98, 0.80, 0.10);
 const NET_IN_RGB: (f64, f64, f64) = (0.45, 0.82, 0.38);
 const NET_OUT_RGB: (f64, f64, f64) = (0.36, 0.60, 0.90);
 
@@ -523,29 +548,39 @@ struct CpuDetails {
     graph: gtk::DrawingArea,
     summary: gtk::Label,
     temp: gtk::Label,
+    /// The "/" between the two temperatures.
+    temp_separator: gtk::Label,
+    gpu_temp: gtk::Label,
     cores: gtk::Grid,
     load: gtk::Label,
     procs: gtk::Grid,
 }
 
 impl CpuDetails {
-    /// Build the popup under `anchor`, drawing the usage and temperature
-    /// traces.
-    fn new(anchor: &gtk::Overlay, trace: &Rc<RefCell<Trace>>, temps: &Rc<RefCell<Trace>>) -> Self {
+    /// Build the popup under `anchor`, drawing the usage and the CPU and GPU
+    /// temperature traces.
+    fn new(anchor: &gtk::Overlay, trace: &Rc<RefCell<Trace>>, temps: &Rc<RefCell<Trace>>, gpu_temps: &Rc<RefCell<Trace>>) -> Self {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let graph = gtk::DrawingArea::new();
         graph.set_content_width(DETAILS_GRAPH_W);
         graph.set_content_height(DETAILS_GRAPH_H);
         graph.add_css_class("opusdm-panel-meter");
-        install_sparkline(&graph, vec![(trace.clone(), CPU_RGB), (temps.clone(), TEMP_RGB)], Some(100.0));
+        install_sparkline(&graph, vec![(trace.clone(), CPU_RGB), (temps.clone(), TEMP_RGB), (gpu_temps.clone(), GPU_TEMP_RGB)], Some(100.0));
         let summary = text_label("CPU --%", Some("heading"));
-        // The temperature sits at the top right, on the line of the summary.
+        // The CPU / GPU temperatures sit at the top right, on the line of the
+        // summary.
         summary.set_hexpand(true);
         let temp = text_label("", Some("heading"));
         temp.add_css_class("opusdm-panel-temp");
+        let temp_separator = text_label("/", Some("dim-label"));
+        temp_separator.set_visible(false);
+        let gpu_temp = text_label("", Some("heading"));
+        gpu_temp.add_css_class("opusdm-panel-gpu-temp");
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         header.append(&summary);
         header.append(&temp);
+        header.append(&temp_separator);
+        header.append(&gpu_temp);
         let cores = gtk::Grid::new();
         cores.set_column_spacing(8);
         cores.set_row_spacing(2);
@@ -561,14 +596,16 @@ impl CpuDetails {
         // The rows are there before the first sample, so the popup keeps its height.
         _fill_procs(&procs, None);
         let popover = details_popover(anchor, &content);
-        Self { popover, graph, summary, temp, cores, load, procs }
+        Self { popover, graph, summary, temp, temp_separator, gpu_temp, cores, load, procs }
     }
 
-    /// Show one sample: the total, each core, the temperature, the load and
-    /// the processes (`None` while they are still being measured).
-    fn update(&self, total: f64, cores: &[f64], temp: Option<f64>, load: Option<LoadAvg>, procs: Option<&[ProcUsage]>) {
+    /// Show one sample: the total, each core, the (CPU, GPU) temperatures,
+    /// the load and the processes (`None` while they are still being measured).
+    fn update(&self, total: f64, cores: &[f64], (temp, gpu_temp): (Option<f64>, Option<f64>), load: Option<LoadAvg>, procs: Option<&[ProcUsage]>) {
         self.summary.set_text(&format!("CPU {total:.0}%  ({} cores)", cores.len()));
         self.temp.set_text(&format_temp(temp));
+        self.gpu_temp.set_text(&format_temp(gpu_temp));
+        self.temp_separator.set_visible(temp.is_some() && gpu_temp.is_some());
         self.graph.queue_draw();
         _clear_grid(&self.cores);
         for (i, pct) in cores.iter().enumerate() {
@@ -704,6 +741,11 @@ pub fn build() -> gtk::Widget {
     let temp_label = meter_label(gtk::Align::Start, Some("opusdm-panel-temp"));
     temp_label.set_margin_start(MEM_BAR_W + 2 * MEM_BAR_MARGIN + 2);
     cpu_box.add_overlay(&temp_label);
+    // The GPU temperature sits under it, at the bottom left.
+    let gpu_temp_label = meter_label(gtk::Align::Start, Some("opusdm-panel-gpu-temp"));
+    gpu_temp_label.set_margin_start(MEM_BAR_W + 2 * MEM_BAR_MARGIN + 2);
+    gpu_temp_label.set_valign(gtk::Align::End);
+    cpu_box.add_overlay(&gpu_temp_label);
     // Memory: one vertical level bar to the left of the CPU graph. The graph
     // moves into a box next to it, so the bar never covers the graph.
     let mem_bar = gtk::DrawingArea::new();
@@ -736,6 +778,7 @@ pub fn build() -> gtk::Widget {
 
     let cpu_trace = Rc::new(RefCell::new(Trace::new()));
     let temp_trace = Rc::new(RefCell::new(Trace::new()));
+    let gpu_trace = Rc::new(RefCell::new(Trace::new()));
     let rx_trace = Rc::new(RefCell::new(Trace::new()));
     let tx_trace = Rc::new(RefCell::new(Trace::new()));
     let mem_level = Rc::new(Cell::new(0.0_f64));
@@ -743,14 +786,14 @@ pub fn build() -> gtk::Widget {
 
     // One draw function per meter, reading the shared traces; a tick only
     // queues a redraw.
-    install_sparkline(&cpu_spark, vec![(cpu_trace.clone(), CPU_RGB), (temp_trace.clone(), TEMP_RGB)], Some(100.0));
+    install_sparkline(&cpu_spark, vec![(cpu_trace.clone(), CPU_RGB), (temp_trace.clone(), TEMP_RGB), (gpu_trace.clone(), GPU_TEMP_RGB)], Some(100.0));
     install_sparkline(
         &net_spark,
         vec![(rx_trace.clone(), NET_IN_RGB), (tx_trace.clone(), NET_OUT_RGB)],
         None,
     );
 
-    let cpu_details = CpuDetails::new(&cpu_box, &cpu_trace, &temp_trace);
+    let cpu_details = CpuDetails::new(&cpu_box, &cpu_trace, &temp_trace, &gpu_trace);
     let net_details = NetDetails::new(&net_box, &rx_trace, &tx_trace);
 
     // Opening the CPU details starts a first process sample, so a later one
@@ -771,6 +814,7 @@ pub fn build() -> gtk::Widget {
     let meters = Rc::new(Meters {
         cpu_label,
         temp_label,
+        gpu_temp_label,
         cpu_spark,
         mem_bar,
         mem_level,
@@ -782,6 +826,7 @@ pub fn build() -> gtk::Widget {
         procs,
         cpu_trace,
         temp_trace,
+        gpu_trace,
         temp_missing_logged: Cell::new(false),
         rx_trace,
         tx_trace,
@@ -896,6 +941,7 @@ mod tests {
             meminfo: "MemTotal:       1000 kB\nMemAvailable:    250 kB\n".to_string(),
             net: format!("Inter-|\n face |\n    lo: 9999 1 0 0 0 0 0 0 9999 1\n  wlan0: {rx} 1 0 0 0 0 0 0 {tx} 1\n"),
             temp: None,
+            gpu_temp: None,
             loadavg: None,
         }
     }

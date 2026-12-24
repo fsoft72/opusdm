@@ -4335,6 +4335,7 @@ dependencies = [
  "gio-unix",
  "gtk4",
  "libc",
+ "libloading 0.9.1",
  "opusdm-apps",
  "opusdm-audio",
  "opusdm-bluetooth",

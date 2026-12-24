@@ -32,6 +32,7 @@ mod notify_center;
 mod printer_center;
 mod notify_client;
 mod sysmon_model;
+mod gpu_temp;
 mod devices_model;
 mod ewmh;
 mod hub_look;
@@ -508,6 +509,7 @@ fn install_css() {
          .opusdm-panel-meter-val { font-size: 9px; text-shadow: 0 1px 2px #000000; }\n\
          .opusdm-panel-net-in { color: #74d161; }\n\
          .opusdm-panel-temp { color: #f0544f; }\n\
+         .opusdm-panel-gpu-temp { color: #facc1a; }\n\
          .opusdm-panel-net-out { color: #5c99e6; }",
     );
     provider.load_from_data(&css);

@@ -10,6 +10,7 @@ name = "opusdm_panel"
 path = "src/lib.rs"
 
 [dependencies]
+libloading.workspace = true
 opusdm-ui = { path = "../ui" }
 opusdm-ipc = { path = "../ipc" }
 opusdm-apps = { path = "../apps" }
