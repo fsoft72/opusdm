@@ -232,33 +232,17 @@ impl SlideBin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gtk_test::{pump, run_for, Animations};
     use gtk::glib;
     use std::cell::{Cell, RefCell};
     use std::io::Write;
     use std::rc::Rc;
-    use std::time::{Duration, Instant};
 
     /// Run `body` on the GTK thread; say so on stderr when it is skipped.
     fn _gtk(name: &str, body: impl FnOnce() + Send + 'static) {
         if !crate::gtk_test::run(body) {
             let _ = writeln!(std::io::stderr(), "SKIPPED: no display, {name} did not run");
         }
-    }
-
-    /// Iterate the main context until `done` answers true; fail after 5 s.
-    fn _pump(what: &str, done: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !done() {
-            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
-            glib::MainContext::default().iteration(false);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// Iterate the main context for `ms` milliseconds.
-    fn _run_for(ms: u64) {
-        let start = Instant::now();
-        _pump("the time to pass", || start.elapsed() >= Duration::from_millis(ms));
     }
 
     /// An undecorated 400x200 window showing a `SlideBin` around `child`,
@@ -270,31 +254,8 @@ mod tests {
         window.present();
         // The width of a child with CSS padding (an entry) is less than 400.
         let child = child.clone().upcast::<gtk::Widget>();
-        _pump("the first allocation", || bin.width() == 400 && bin.height() == 200 && child.width() > 0);
+        pump("the first allocation", || bin.width() == 400 && bin.height() == 200 && child.width() > 0);
         (window, bin)
-    }
-
-    /// Sets `gtk-enable-animations` and puts the old value back when dropped:
-    /// all GTK tests share one `Settings` object.
-    struct Animations(bool);
-
-    impl Animations {
-        /// Turn the animations on or off until the returned value is dropped.
-        fn set(on: bool) -> Self {
-            let settings = gtk::Settings::default().expect("GTK settings");
-            let before = settings.is_gtk_enable_animations();
-            settings.set_gtk_enable_animations(on);
-            Self(before)
-        }
-    }
-
-    impl Drop for Animations {
-        /// Restore the value found by [`Animations::set`].
-        fn drop(&mut self) {
-            if let Some(settings) = gtk::Settings::default() {
-                settings.set_gtk_enable_animations(self.0);
-            }
-        }
     }
 
     /// A counter and an `on_end` callback that increments it.
@@ -352,7 +313,7 @@ mod tests {
             for (position, y) in [(0.0, -200.0), (0.3, -140.0), (1.0, 0.0)] {
                 bin.set_position(position);
                 assert_eq!(bin.position(), position);
-                _pump("the child to move", || area.compute_bounds(&bin).is_some_and(|b| (b.y() - y).abs() < 0.5));
+                pump("the child to move", || area.compute_bounds(&bin).is_some_and(|b| (b.y() - y).abs() < 0.5));
                 assert_eq!((area.width(), area.height()), (400, 200));
             }
             assert_eq!(resizes.get(), 1);
@@ -373,10 +334,10 @@ mod tests {
                 let (ends, on_end) = _counter();
                 bin.slide_to(target, on_end);
                 assert_eq!(ends.get(), 0, "the slide to {target} is animated");
-                _pump("the slide to end", || ends.get() == 1);
+                pump("the slide to end", || ends.get() == 1);
                 assert_eq!((area.width(), area.height()), (400, 200));
             }
-            _run_for(50);
+            run_for(50);
             assert_eq!(resizes.get(), 1, "only the first allocation");
             window.destroy();
         });
@@ -402,7 +363,7 @@ mod tests {
                 if how != "destroy" { window.destroy(); }
                 let weak = bin.downgrade();
                 drop((window, bin));
-                _pump("the bin to be finalized", || weak.upgrade().is_none());
+                pump("the bin to be finalized", || weak.upgrade().is_none());
             }
         });
     }
@@ -416,7 +377,7 @@ mod tests {
                 let (ends, on_end) = _counter();
                 bin.slide_to(0.0, on_end);
                 assert_eq!((bin.position(), ends.get()), (0.0, 1));
-                _run_for(50);
+                run_for(50);
                 assert_eq!(ends.get(), 1);
             }
             let _on = Animations::set(true);
@@ -433,11 +394,11 @@ mod tests {
             _advance(&bin);
             assert!(bin.position() > from, "the second slide goes the other way");
             let lowest = Cell::new(from);
-            _pump("the second slide to end", || {
+            pump("the second slide to end", || {
                 lowest.set(lowest.get().min(bin.position()));
                 second.get() > 0
             });
-            _run_for(SLIDE_MS as u64 * 2);
+            run_for(SLIDE_MS as u64 * 2);
             assert_eq!((first.get(), second.get(), bin.position(), lowest.get()), (0, 1, 1.0, from));
             window.destroy();
         });
@@ -465,7 +426,7 @@ mod tests {
             bin.slide_to(0.0, on_end);
             _advance(&bin);
             bin.set_position(1.0);
-            _run_for(SLIDE_MS as u64 * 2);
+            run_for(SLIDE_MS as u64 * 2);
             assert_eq!((ends.get(), bin.position()), (0, 1.0));
 
             let (ends, on_end) = _counter();
@@ -474,7 +435,7 @@ mod tests {
             window.set_visible(false);
             let stopped = bin.position();
             window.set_visible(true);
-            _run_for(SLIDE_MS as u64 * 2);
+            run_for(SLIDE_MS as u64 * 2);
             assert_eq!((ends.get(), bin.position()), (0, stopped));
             window.destroy();
 
@@ -483,7 +444,7 @@ mod tests {
             bin.slide_to(0.0, on_end);
             _advance(&bin);
             window.destroy();
-            _run_for(SLIDE_MS as u64 * 2);
+            run_for(SLIDE_MS as u64 * 2);
             assert_eq!(ends.get(), 0);
         });
     }
@@ -516,8 +477,8 @@ mod tests {
                     bin.set_position(0.5);
                 });
             });
-            _pump("both slides to end", || log.borrow().len() == 2);
-            _run_for(SLIDE_MS as u64 * 2);
+            pump("both slides to end", || log.borrow().len() == 2);
+            run_for(SLIDE_MS as u64 * 2);
             assert_eq!((log.borrow().clone(), bin.position()), (vec![0.0, 1.0], 0.5));
             window.destroy();
         });

@@ -117,6 +117,8 @@ pub fn see_through(window: &gtk::ApplicationWindow) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use x11rb::protocol::xproto::AtomEnum;
 
     #[test]
     fn the_window_is_half_the_monitor_under_a_top_panel() {
@@ -131,5 +133,30 @@ mod tests {
         assert_eq!(_monitor_at((1920, 0), &[left, right]), Some(right));
         assert_eq!(_monitor_at((1920, 1050), &[left, right]), None);
         assert_eq!(_monitor_at((0, 0), &[]), None);
+    }
+
+    #[test]
+    fn the_unmapped_window_gets_its_x11_properties() {
+        let ran = crate::gtk_test::run(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            gtk::prelude::WidgetExt::realize(&window);
+            let xid = opusdm_ui::x11_window_id(&window).expect("an X11 window");
+            // Left by an earlier map on another desktop.
+            opusdm_ui::with_x11(|x11| x11.set_cardinal(xid, "_NET_WM_DESKTOP", Some(3))).unwrap();
+            before_map(&window, (0, 40, 640, 200));
+            let read = |name: &'static str| {
+                opusdm_ui::with_x11(|x11| {
+                    let reply = x11.conn().get_property(false, xid, x11.atom(name)?, AtomEnum::ANY, 0, 16)?.reply()?;
+                    Ok(reply.value32().map(|values| values.collect::<Vec<u32>>()))
+                })
+                .unwrap()
+            };
+            let states = STATES.map(|name| opusdm_ui::with_x11(|x11| x11.atom(name)).unwrap());
+            assert_eq!(read(MARK), Some(vec![1]));
+            assert_eq!(read("_NET_WM_STATE"), Some(states.to_vec()));
+            assert_eq!(read("_NET_WM_DESKTOP"), None);
+            window.destroy();
+        });
+        if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, the X11 properties were not read"); }
     }
 }

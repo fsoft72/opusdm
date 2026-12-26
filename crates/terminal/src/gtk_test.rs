@@ -9,6 +9,7 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// A test body and where to send how it ended.
 type Job = (Box<dyn FnOnce() + Send>, mpsc::Sender<std::thread::Result<()>>);
@@ -54,4 +55,43 @@ fn gtk_thread() -> Option<&'static mpsc::Sender<Job>> {
             ready_rx.recv().unwrap_or(false).then_some(jobs_tx)
         })
         .as_ref()
+}
+
+/// Iterate the main context until `done` answers true; fail after 5 s.
+pub fn pump(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+        gtk4::glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Iterate the main context for `ms` milliseconds.
+pub fn run_for(ms: u64) {
+    let start = Instant::now();
+    pump("the time to pass", || start.elapsed() >= Duration::from_millis(ms));
+}
+
+/// Sets `gtk-enable-animations` and puts the old value back when dropped, also
+/// by a failed assertion: all GTK tests share one `Settings` object.
+pub struct Animations(bool);
+
+impl Animations {
+    /// Turn the animations on or off until the returned value is dropped.
+    pub fn set(on: bool) -> Self {
+        let settings = gtk4::Settings::default().expect("GTK settings");
+        let before = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(on);
+        Self(before)
+    }
+}
+
+impl Drop for Animations {
+    /// Restore the value found by [`Animations::set`].
+    fn drop(&mut self) {
+        if let Some(settings) = gtk4::Settings::default() {
+            settings.set_gtk_enable_animations(self.0);
+        }
+    }
 }

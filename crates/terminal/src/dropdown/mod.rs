@@ -2,6 +2,7 @@
 //! at the top of the monitor, shown and hidden by every
 //! `opusdm-terminal --drop-down`.
 
+pub mod log;
 mod place;
 pub(crate) mod slide;
 mod state;
@@ -169,7 +170,7 @@ fn _now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::gtk_test::{pump, run_for, Animations};
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
 
@@ -182,32 +183,18 @@ mod tests {
         let ran = crate::gtk_test::run(move || {
             let app = gtk::Application::builder().application_id(id).flags(gtk::gio::ApplicationFlags::NON_UNIQUE).build();
             app.register(None::<&gtk::gio::Cancellable>).expect("the test application registers");
-            let settings = gtk::Settings::default().expect("GTK settings");
-            let animations = settings.is_gtk_enable_animations();
-            settings.set_gtk_enable_animations(false);
+            let _off = Animations::set(false);
             let drop_down = DropDown::new(&Shared::new(&app));
             let window = drop_down.content.window.clone();
             body(drop_down);
             window.destroy();
-            settings.set_gtk_enable_animations(animations);
         });
         if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, {name} did not run"); }
     }
 
-    /// Iterate the main context until `done` answers true; fail after 5 s.
-    fn _pump(what: &str, done: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !done() {
-            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
-            glib::MainContext::default().iteration(false);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// Toggle after the time in which a press counts as the repeat of a key.
     fn _press(drop_down: &Rc<DropDown>) {
-        let start = Instant::now();
-        _pump("the repeat time to pass", || start.elapsed() > Duration::from_millis(state::TOGGLE_REPEAT_MS + 10));
+        run_for(state::TOGGLE_REPEAT_MS + 10);
         drop_down.toggle();
     }
 
@@ -244,7 +231,7 @@ mod tests {
             assert_eq!(_seen(&drop_down), (Phase::Shown, true));
             let (window, page) = (drop_down.content.window.clone(), drop_down.content.notebook.nth_page(Some(0)));
             let term = _terminal(&drop_down);
-            _pump("the shell to start", || crate::agent::exec::shell_pid(&term).is_some());
+            pump("the shell to start", || crate::agent::exec::shell_pid(&term).is_some());
             let pid = crate::agent::exec::shell_pid(&term);
 
             for close in [false, true] {
@@ -271,12 +258,12 @@ mod tests {
 
             // The same with the toggle while the window is still sliding up.
             let _compositor = _compositor();
-            gtk::Settings::default().unwrap().set_gtk_enable_animations(true);
+            let _on = Animations::set(true);
             notebook.remove_page(Some(0));
             assert_eq!((_seen(&drop_down), notebook.n_pages()), ((Phase::Hiding, true), 0));
             drop_down._request(|machine| machine.toggle(u64::MAX));
             assert_eq!((_seen(&drop_down).1, notebook.n_pages()), (true, 1));
-            _pump("the window to be down", || _seen(&drop_down).0 == Phase::Shown);
+            pump("the window to be down", || _seen(&drop_down).0 == Phase::Shown);
             assert_eq!((drop_down.slide.position(), notebook.n_pages()), (1.0, 1));
         });
     }
@@ -300,11 +287,11 @@ mod tests {
     fn an_unmap_during_a_slide_does_not_block_the_next_toggle() {
         _gtk("an_unmap_during_a_slide_does_not_block_the_next_toggle", |drop_down| {
             let _compositor = _compositor();
-            gtk::Settings::default().unwrap().set_gtk_enable_animations(true);
+            let _on = Animations::set(true);
             for phase in [Phase::Showing, Phase::Hiding] {
                 _press(&drop_down);
                 if phase == Phase::Hiding {
-                    _pump("the window to be down", || _seen(&drop_down).0 == Phase::Shown);
+                    pump("the window to be down", || _seen(&drop_down).0 == Phase::Shown);
                     _press(&drop_down);
                 }
                 assert_eq!(_seen(&drop_down), (phase, true));
@@ -312,7 +299,7 @@ mod tests {
                 assert_eq!((_seen(&drop_down), drop_down.slide.position()), ((Phase::Hidden, false), 0.0), "{phase:?}");
             }
             _press(&drop_down);
-            _pump("the window to be down", || _seen(&drop_down).0 == Phase::Shown);
+            pump("the window to be down", || _seen(&drop_down).0 == Phase::Shown);
             assert_eq!((_seen(&drop_down), drop_down.slide.position()), ((Phase::Shown, true), 1.0));
         });
     }

@@ -59,13 +59,9 @@ fn set_icons(app: &gtk::Application) {
     opusdm_ui::set_app_window_icon(app, "opusdm-terminal", include_bytes!("../../../assets/apps/icons/terminal.svg"));
 }
 
-/// Run `--drop-down`: the first launch stays resident and owns the window,
-/// every later one only activates it, which toggles the window, and exits.
-fn run_drop_down() -> gtk::glib::ExitCode {
-    let app = gtk::Application::builder().application_id(dropdown::APP_ID).build();
-    set_icons(&app);
-    // The activate closure, owned by the application, owns the drop-down for
-    // the whole run.
+/// Create the drop-down on the first activation of `app` and toggle it on every
+/// one. The activate closure, owned by `app`, owns it for the whole run.
+fn toggle_on_activate(app: &gtk::Application) {
     let drop_down = RefCell::new(None::<Rc<DropDown>>);
     app.connect_activate(move |app| {
         let current = drop_down.borrow_mut().get_or_insert_with(|| {
@@ -74,6 +70,14 @@ fn run_drop_down() -> gtk::glib::ExitCode {
         }).clone();
         current.toggle();
     });
+}
+
+/// Run `--drop-down`: the first launch stays resident and owns the window,
+/// every later one only activates it, which toggles the window, and exits.
+fn run_drop_down() -> gtk::glib::ExitCode {
+    let app = gtk::Application::builder().application_id(dropdown::APP_ID).build();
+    set_icons(&app);
+    toggle_on_activate(&app);
     // Explicit, so that a failure is logged like every other one of ours.
     if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
         opusdm_ipc::err_log!("opusdm-terminal", "--drop-down: cannot register {}: {e}", dropdown::APP_ID);
@@ -90,7 +94,12 @@ fn run_drop_down() -> gtk::glib::ExitCode {
 
 fn main() -> gtk::glib::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let options = match cli::parse_args(&args) {
+    let parsed = cli::parse_args(&args);
+    // First of all, so nothing said by a drop-down launch is lost: refused
+    // arguments included.
+    let drop_down = parsed.as_ref().map_or_else(|_| args.iter().any(|a| a == "--drop-down"), |o| o.drop_down);
+    if drop_down { dropdown::log::keep_stderr(); }
+    let options = match parsed {
         Ok(o) => o,
         Err(e) => {
             eprintln!("opusdm-terminal: {e}\n{}", cli::USAGE);
@@ -150,4 +159,41 @@ fn main() -> gtk::glib::ExitCode {
     });
     // The arguments were parsed above; GApplication must not see them.
     app.run_with_args(&["opusdm-terminal"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn every_activation_toggles_the_same_drop_down() {
+        let ran = gtk_test::run(|| {
+            let _off = gtk_test::Animations::set(false);
+            let app = gtk::Application::builder()
+                .application_id("org.opusdm.Terminal.test.activation")
+                .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gtk::gio::Cancellable>).expect("the test application registers");
+            toggle_on_activate(&app);
+            app.activate();
+            let window = app.windows().into_iter().next().expect("the first activation creates the window");
+            assert!(window.is_mapped(), "and shows it");
+            for shown in [false, true, false] {
+                // Longer than the time of a key repeat; an object nobody owns
+                // would be gone by now.
+                gtk_test::run_for(200);
+                app.activate();
+                assert_eq!(app.windows(), std::slice::from_ref(&window), "never a second window");
+                assert_eq!(window.is_mapped(), shown);
+            }
+            gtk_test::run_for(200);
+            app.activate();
+            // Answered by a handler of the drop-down: it is still alive.
+            window.close();
+            assert_eq!((app.windows().len(), window.is_mapped()), (1, false));
+            window.destroy();
+        });
+        if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, the activation was not tested"); }
+    }
 }
