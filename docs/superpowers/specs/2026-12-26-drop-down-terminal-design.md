@@ -15,12 +15,12 @@ the top of the screen with a global hotkey (like Guake) and goes away by itself.
   hotkeys and Preferences, from the same code.
 - Hiding never stops the shells or the programs that run in them.
 - A global hotkey, `Ctrl+1` by default, edited in the same place as the others.
+- The terminal slides down when shown and up when hidden, from the first version.
 
 ## Non-goals
 
 - No change to a plain `opusdm-terminal` launch, to `Ctrl+\`, or to the F4
   drawer of the Lister.
-- No slide animation in the first version: the window appears at once.
 - The contents do not survive a logout.
 
 ## Anti-goals
@@ -46,7 +46,8 @@ the top of the screen with a global hotkey (like Guake) and goes away by itself.
 
 ## Behaviour
 
-Decided by the owner: approach A, a configurable hotkey, default `Ctrl+1`.
+Decided by the owner: approach A, a configurable hotkey, default `Ctrl+1`, the
+slide animation in the first version.
 The rest was proposed in the conversation, or is a call made here (marked *).
 
 - **Placement:** top of the monitor, full width, half height, above the other
@@ -55,6 +56,13 @@ The rest was proposed in the conversation, or is a call made here (marked *).
   compositor picks (the focused one)*, because a client cannot ask where the
   pointer is.
 - **Toggle:** visible -> hide; hidden -> show and focus the last used terminal.
+- **Animation:** about 150 ms* in both directions. The window itself does not
+  move: it is transparent, already at its final place and size, and the content
+  slides inside it. So nothing crosses the panel or another monitor, and the
+  terminal keeps its size (no resize, no redraw of the running programs).
+  Typing works from the first frame*. A key press during the slide reverses it*.
+  With no X11 compositor (no transparency) or with the GTK animations turned
+  off, the window appears and disappears at once*.
 - **Focus loss:** hides the window, except when the focus goes to one of its own
   dialogs (Preferences, export, confirmations). A Preferences checkbox, "Hide
   the drop-down terminal when it loses the focus", on by default, turns this off.
@@ -80,6 +88,10 @@ The rest was proposed in the conversation, or is a call made here (marked *).
 - On X11 a global key grab can make the window lose the focus for a moment. The
   focus-loss rule must not hide the window just before the toggle shows it
   again: the toggle has to win.
+- picom may add its own shadow or fade to the window, which would show around the
+  still empty area during the slide: check it and exclude the window if needed.
+- The window may be unmapped only after the slide up has ended, and never when a
+  new toggle has reversed it in the meantime.
 - Ownership: the primary process must own the drop-down state for its whole run,
   also while the window is hidden and has no tabs. A dead object is logged.
 - The existing "last page removed closes the window" rule must stay as it is for
@@ -90,9 +102,11 @@ The rest was proposed in the conversation, or is a call made here (marked *).
 
 ## Verification
 
-- Unit tests: arguments, geometry, hotkey upgrade, toggle and focus-loss rules.
+- Unit tests: arguments, geometry, hotkey upgrade, toggle (also during a slide)
+  and focus-loss rules.
 - GTK test: the window survives hide/show and the closing of its last tab.
-- Real app, X11 and native: toggle, focus loss, dialogs, `exit`, a long command
+- Real app, X11 and native: toggle, smooth slide with no terminal
+  resize, fast repeated presses, focus loss, dialogs, `exit`, a long command
   while hidden, two monitors, plus the hotkey list in `CLAUDE.md`. Multi-monitor
   checks on the real display only after asking the owner.
 - Toggle delay measured; anything not exercised is listed in `CHANGES.md`.
