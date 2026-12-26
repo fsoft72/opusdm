@@ -37,6 +37,9 @@ pub enum Effect {
     None,
     /// Map the window if needed and slide it down from where it is.
     SlideDown,
+    /// Move the mapped window to the current virtual desktop, then as
+    /// [`Effect::SlideDown`].
+    BringHere,
     /// Slide the window up from where it is.
     SlideUp,
     /// Unmap the window: it is completely up.
@@ -69,10 +72,7 @@ impl Machine {
     /// [`TOGGLE_REPEAT_MS`] after the previous toggle) and right after a focus
     /// loss hide (less than [`FOCUS_TOGGLE_GRACE_MS`]).
     pub fn toggle(&mut self, now_ms: u64) -> Effect {
-        let repeated = _is_within(self.last_toggle_ms, now_ms, TOGGLE_REPEAT_MS);
-        self.last_toggle_ms = Some(now_ms);
-        if repeated { return Effect::None; }
-        if _is_within(self.focus_hide_ms, now_ms, FOCUS_TOGGLE_GRACE_MS) { return Effect::None; }
+        if !self._accepts_toggle(now_ms) { return Effect::None; }
 
         match self.phase {
             Phase::Hidden | Phase::Hiding => {
@@ -81,6 +81,23 @@ impl Machine {
             }
             Phase::Showing | Phase::Shown => self._start_hiding(),
         }
+    }
+
+    /// Hotkey press while the window is mapped on another virtual desktop: it
+    /// comes here instead of hiding where nobody sees it. Ignored in the same
+    /// cases as [`Machine::toggle`].
+    pub fn toggle_elsewhere(&mut self, now_ms: u64) -> Effect {
+        if !self._accepts_toggle(now_ms) { return Effect::None; }
+        self.phase = Phase::Showing;
+        Effect::BringHere
+    }
+
+    /// Record a hotkey press; false when it must be ignored (see
+    /// [`Machine::toggle`]).
+    fn _accepts_toggle(&mut self, now_ms: u64) -> bool {
+        let repeated = _is_within(self.last_toggle_ms, now_ms, TOGGLE_REPEAT_MS);
+        self.last_toggle_ms = Some(now_ms);
+        !repeated && !_is_within(self.focus_hide_ms, now_ms, FOCUS_TOGGLE_GRACE_MS)
     }
 
     /// Explicit hide (Alt+F4, last tab closed): slide up a shown or showing
@@ -139,6 +156,22 @@ mod tests {
         machine.toggle(0);
         machine.slide_ended();
         machine
+    }
+
+    #[test]
+    fn a_toggle_from_another_desktop_brings_the_window_here() {
+        let mut machine = shown();
+        assert_eq!(machine.toggle_elsewhere(1000), Effect::BringHere);
+        assert_eq!(machine.phase(), Phase::Showing);
+        assert_eq!(machine.toggle(1050), Effect::None, "the repeat of the same key press");
+        assert_eq!(machine.slide_ended(), Effect::None);
+        assert_eq!(machine.phase(), Phase::Shown);
+        assert_eq!(machine.toggle(1200), Effect::SlideUp);
+
+        // Going up over there: it comes back down here.
+        assert_eq!(machine.toggle_elsewhere(1400), Effect::BringHere);
+        assert_eq!(machine.focus_lost(2000), Effect::SlideUp);
+        assert_eq!(machine.toggle_elsewhere(2000 + FOCUS_TOGGLE_GRACE_MS - 1), Effect::None);
     }
 
     #[test]

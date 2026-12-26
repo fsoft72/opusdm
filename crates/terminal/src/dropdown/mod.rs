@@ -76,9 +76,12 @@ impl DropDown {
         drop_down
     }
 
-    /// Show the window when it is hidden or going up, hide it otherwise.
+    /// Show the window when it is hidden, going up or on another virtual
+    /// desktop, hide it otherwise.
     pub fn toggle(self: &Rc<Self>) {
-        self._request(|machine| machine.toggle(_now_ms()));
+        let window = &self.content.window;
+        let elsewhere = window.is_visible() && place::on_another_desktop(window);
+        self._request(|machine| if elsewhere { machine.toggle_elsewhere(_now_ms()) } else { machine.toggle(_now_ms()) });
     }
 
     /// A callback running `run` on the drop-down behind `weak`; when it is
@@ -98,9 +101,19 @@ impl DropDown {
         match effect {
             Effect::None => {}
             Effect::SlideDown => self._slide_down(),
+            Effect::BringHere => self._bring_here(),
             Effect::SlideUp => self._slide_to(0.0),
             Effect::Unmap => self.content.window.set_visible(false),
         }
+    }
+
+    /// Bring the mapped window to the current virtual desktop and the monitor
+    /// under the pointer, down and with the focus.
+    fn _bring_here(self: &Rc<Self>) {
+        self.geometry.set(place::current_geometry(&self.content.window));
+        place::to_current_desktop(&self.content.window);
+        self._slide_down();
+        self._keep_placed();
     }
 
     /// Map the window if needed, slide it down from where it is and focus the
@@ -139,10 +152,12 @@ impl DropDown {
     }
 
     /// Slide the content to `target` and tell the machine at the end; at once
-    /// when the window cannot be see-through.
+    /// when the window cannot be see-through, or is on another virtual desktop:
+    /// it gets no frames there and the slide would only end once seen again.
     fn _slide_to(self: &Rc<Self>, target: f64) {
         let ended = Self::_handler(&Rc::downgrade(self), "end of a slide", |d| d._request(Machine::slide_ended));
-        if place::see_through(&self.content.window) { return self.slide.slide_to(target, ended); }
+        let window = &self.content.window;
+        if place::see_through(window) && !place::on_another_desktop(window) { return self.slide.slide_to(target, ended); }
         self.slide.set_position(target);
         ended();
     }
@@ -313,6 +328,27 @@ mod tests {
             drop_down.content.window.destroy();
             assert_eq!(drop_down.machine.borrow().phase(), Phase::Hidden);
             assert_eq!(Rc::strong_count(&drop_down), 1);
+        });
+    }
+
+    #[test]
+    fn a_press_on_another_desktop_brings_the_window_here() {
+        _gtk("a_press_on_another_desktop_brings_the_window_here", |drop_down| {
+            let xid = |drop_down: &DropDown| opusdm_ui::x11_window_id(&drop_down.content.window).expect("an X11 window");
+            // The test plays the window manager, which writes both.
+            let set = |window: Option<u32>, name: &'static str, value: Option<u32>| {
+                opusdm_ui::with_x11(|x11| x11.set_cardinal(window.unwrap_or(x11.root()), name, value)).unwrap();
+            };
+            drop_down.toggle();
+            set(None, "_NET_CURRENT_DESKTOP", Some(1));
+            set(Some(xid(&drop_down)), "_NET_WM_DESKTOP", Some(0));
+            _press(&drop_down);
+            let after_first = _seen(&drop_down);
+            set(Some(xid(&drop_down)), "_NET_WM_DESKTOP", Some(1));
+            _press(&drop_down);
+            let after_second = _seen(&drop_down);
+            set(None, "_NET_CURRENT_DESKTOP", None);
+            assert_eq!((after_first, after_second), ((Phase::Shown, true), (Phase::Hidden, false)));
         });
     }
 }

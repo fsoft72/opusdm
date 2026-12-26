@@ -6,7 +6,7 @@ use gtk::gdk;
 use gtk::prelude::*;
 use opusdm_ipc::{PanelPosition, PANEL_HEIGHT};
 use opusdm_ui::MonitorRect;
-use x11rb::protocol::xproto::ConnectionExt;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
 
 /// Tag of the log lines.
 const TAG: &str = "opusdm-terminal";
@@ -95,6 +95,44 @@ pub fn after_map(window: &gtk::ApplicationWindow, geometry: MonitorRect) {
     }
 }
 
+/// True when the mapped `window` is on a virtual desktop that is not the
+/// current one, so nobody sees it. False outside X11, and when the window
+/// manager cannot be asked (logged).
+pub fn on_another_desktop(window: &gtk::ApplicationWindow) -> bool {
+    if !opusdm_ipc::session::is_x11() { return false; }
+    let Some(xid) = _xid(window) else { return false };
+    let desktops = opusdm_ui::with_x11(|x11| {
+        let read = |target: u32, name: &'static str| -> Result<Option<u32>, opusdm_ui::X11Error> {
+            let reply = x11.conn().get_property(false, target, x11.atom(name)?, AtomEnum::CARDINAL, 0, 1)?.reply()?;
+            Ok(reply.value32().and_then(|mut values| values.next()))
+        };
+        Ok((read(xid, "_NET_WM_DESKTOP")?, read(x11.root(), "_NET_CURRENT_DESKTOP")?))
+    });
+    match desktops {
+        Ok((of_window, current)) => _is_elsewhere(of_window, current),
+        Err(e) => {
+            opusdm_ipc::err_log!(TAG, "drop-down: cannot read the virtual desktop of the window: {e}");
+            false
+        }
+    }
+}
+
+/// Whether a window on the desktop `of_window` is not on the `current` one. A
+/// desktop the window manager does not tell counts as the current one, and a
+/// window on all of them is never elsewhere.
+fn _is_elsewhere(of_window: Option<u32>, current: Option<u32>) -> bool {
+    let (Some(of_window), Some(current)) = (of_window, current) else { return false };
+    of_window != opusdm_ui::ALL_DESKTOPS && of_window != current
+}
+
+/// Move the mapped `window`, with its dialogs, to the current virtual desktop.
+pub fn to_current_desktop(window: &gtk::ApplicationWindow) {
+    let Some(xid) = _xid(window) else { return };
+    if let Err(e) = opusdm_ui::with_x11(|x11| x11.unstick_to_current_desktop(xid)) {
+        opusdm_ipc::err_log!(TAG, "drop-down: cannot move the window to the current desktop: {e}");
+    }
+}
+
 /// The X11 id of `window`; a missing one is logged.
 fn _xid(window: &gtk::ApplicationWindow) -> Option<u32> {
     let xid = opusdm_ui::x11_window_id(window);
@@ -118,7 +156,6 @@ pub fn see_through(window: &gtk::ApplicationWindow) -> bool {
 mod tests {
     use super::*;
     use std::io::Write;
-    use x11rb::protocol::xproto::AtomEnum;
 
     #[test]
     fn the_window_is_half_the_monitor_under_a_top_panel() {
@@ -133,6 +170,15 @@ mod tests {
         assert_eq!(_monitor_at((1920, 0), &[left, right]), Some(right));
         assert_eq!(_monitor_at((1920, 1050), &[left, right]), None);
         assert_eq!(_monitor_at((0, 0), &[]), None);
+    }
+
+    #[test]
+    fn a_window_is_elsewhere_only_on_a_known_other_desktop() {
+        assert!(_is_elsewhere(Some(0), Some(1)));
+        assert!(!_is_elsewhere(Some(1), Some(1)));
+        assert!(!_is_elsewhere(Some(opusdm_ui::ALL_DESKTOPS), Some(1)));
+        assert!(!_is_elsewhere(None, Some(1)));
+        assert!(!_is_elsewhere(Some(0), None));
     }
 
     #[test]

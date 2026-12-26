@@ -36,4 +36,4 @@ pub use shell::DialogShell;
 pub use theme_mode::{app_css, apply_theme_mode, chrome_css, install_app_css, title_bar_css, ACCENT_COLOR_NAME, apply_title_height};
 pub use version::VERSION;
 pub use window_icon::set_app_window_icon;
-pub use x11::{retry_after_map, with_x11, x11_window_id, wrapped_desktop, x11_sync, X11Error, PLACEMENT_RETRY_MS, X11};
+pub use x11::{retry_after_map, with_x11, x11_window_id, wrapped_desktop, x11_sync, X11Error, ALL_DESKTOPS, PLACEMENT_RETRY_MS, X11};

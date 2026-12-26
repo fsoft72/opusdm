@@ -2,7 +2,7 @@
 //! `opusdm-x11` (no GTK) and is re-exported here; only what needs the GTK main
 //! loop is defined in this module.
 
-pub use opusdm_x11::{with_x11, wrapped_desktop, x11_sync, X11Error, PLACEMENT_RETRY_MS, X11};
+pub use opusdm_x11::{with_x11, wrapped_desktop, x11_sync, X11Error, ALL_DESKTOPS, PLACEMENT_RETRY_MS, X11};
 
 use gtk4::prelude::*;
 
