@@ -217,6 +217,17 @@ fn _set_keyboard_kept(layer: &LayerSurface, kept: bool) {
     }
 }
 
+/// The mapped layer of `surface` when it is on demand after having been
+/// exclusive; `None` for every other surface (the panel, a window).
+fn _keyboard_kept_layer(state: &State, surface: &WlSurface) -> Option<LayerSurface> {
+    let output = state.layer_output(surface)?;
+    let map = layer_map_for_output(&output);
+    let layer = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)?;
+    let kept = layer.user_data().get::<KeyboardKept>().is_some_and(|mark| mark.0.get());
+    let on_demand = layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand;
+    (kept && on_demand).then(|| layer.clone())
+}
+
 /// The owner of the menu that held the keyboard and is gone, when it is a
 /// mapped layer on demand after having been exclusive: the keyboard goes back
 /// to it and not to the topmost window, as after a menu of a window or of an
@@ -225,12 +236,20 @@ fn _set_keyboard_kept(layer: &LayerSurface, kept: bool) {
 pub fn menu_owner_with_keyboard(state: &State) -> Option<WlSurface> {
     if state.exclusive_layer.is_some() { return None; }
     let root = state.seat.get_keyboard()?.grab_start_data()?.focus?;
-    let output = state.layer_output(&root)?;
-    let map = layer_map_for_output(&output);
-    let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
-    let kept = layer.user_data().get::<KeyboardKept>().is_some_and(|mark| mark.0.get());
-    let on_demand = layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand;
-    (kept && on_demand).then_some(root)
+    _keyboard_kept_layer(state, &root).map(|_| root)
+}
+
+/// Asks the layer with the keyboard (or whose menu has it) to close, when it
+/// is on demand after having been exclusive: for its user it is the active
+/// window, and the one below must not be closed. False when there is none.
+pub fn close_focused_layer(state: &State) -> bool {
+    let Some(keyboard) = state.seat.get_keyboard() else { return false };
+    let menu_owner = keyboard.grab_start_data().and_then(|grab| grab.focus);
+    let Some(focused) = menu_owner.or_else(|| keyboard.current_focus()) else { return false };
+    let Some(layer) = _keyboard_kept_layer(state, &focused) else { return false };
+    opusdm_ipc::debug_log!(LOG_TAG, "close: asked to layer {}, which has the keyboard", focused.id());
+    layer.layer_surface().send_close();
+    true
 }
 
 /// True once the initial configure of the layer surface `surface` was sent;

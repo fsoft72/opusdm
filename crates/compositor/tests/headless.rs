@@ -1897,6 +1897,37 @@ fn super_d_then_alt_f4_under_an_exclusive_layer_closes_no_window() {
 }
 
 #[test]
+fn alt_f4_closes_the_layer_no_longer_exclusive_and_not_the_window_below() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    key(&comp, "Alt+F4");
+    assert!(!c.wait_close_request(&w, Duration::from_millis(300)), "the window below is not closed");
+    assert!(c.layer_closed(&layer), "the layer with the keyboard is asked to close");
+    // The user goes to the window: it is the one closed again.
+    let (x, y) = window_geometry(&comp, 1);
+    click(&comp, x + 200, y + 200);
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    key(&comp, "Alt+F4");
+    assert!(c.wait_close_request(&w, Duration::from_secs(2)));
+}
+
+#[test]
+fn alt_f4_with_the_keyboard_on_a_panel_closes_the_active_window() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let panel = map_panel(&mut c);
+    let w = c.map_toplevel((400, 300));
+    click(&comp, 960, 20);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(panel.wl_surface().clone()));
+    key(&comp, "Alt+F4");
+    assert!(c.wait_close_request(&w, Duration::from_secs(2)));
+    assert!(!c.layer_closed(&panel));
+}
+
+#[test]
 fn a_window_mapped_while_the_desktop_is_shown_ends_show_desktop_without_restoring() {
     let comp = Compositor::start();
     let mut c = TestClient::new(&comp);

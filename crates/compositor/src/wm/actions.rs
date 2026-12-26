@@ -91,8 +91,9 @@ fn _double_centre(rect: Rect) -> (i64, i64) {
 
 impl State {
     /// Runs the built-in `action`. The actions on a window act on the
-    /// active window; with none they only write a `debug_log!` line. A
-    /// failure is logged with `err_log!`.
+    /// active window; with none they only write a `debug_log!` line. Close
+    /// goes first to a layer that kept the keyboard (`close_focused_layer`).
+    /// A failure is logged with `err_log!`.
     pub fn run_action(&mut self, action: Action) {
         let result = match action {
             Action::SwitcherNext => {
@@ -114,6 +115,7 @@ impl State {
                 self.toggle_show_desktop();
                 Ok(())
             }
+            Action::Close if crate::shell::layer::close_focused_layer(self) => Ok(()),
             Action::Close | Action::SendLeft | Action::SendRight | Action::Lower | Action::Focus(_) => {
                 let Some(id) = self.active_window else {
                     opusdm_ipc::debug_log!(LOG_TAG, "{}: no active window, nothing to do", _action_name(action));
