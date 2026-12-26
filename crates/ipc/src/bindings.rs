@@ -592,23 +592,37 @@ pub const LOCK_ID: &str = "builtin-lock";
 /// Key of the default lock hotkey.
 pub const LOCK_KEY: &str = "Ctrl+Shift+L";
 
-/// The saved functions the default hotkeys run: the two desktop switches and
-/// the screen lock.
+/// Id of the saved function that shows or hides the drop-down terminal.
+pub const DROP_DOWN_ID: &str = "builtin-drop-down-terminal";
+
+/// Key of the default drop-down terminal hotkey.
+pub const DROP_DOWN_KEY: &str = "Ctrl+1";
+
+/// The saved functions the default hotkeys run: the two desktop switches, the
+/// screen lock and the drop-down terminal.
 pub fn default_desktop_functions() -> Vec<crate::function::Function> {
-    use crate::function::{FnStep, Function, InternalArgs, InternalCmd};
-    [(DESKTOP_PREV_ID, InternalCmd::DesktopPrev), (DESKTOP_NEXT_ID, InternalCmd::DesktopNext), (LOCK_ID, InternalCmd::Lock)]
+    use crate::function::{keys, FnStep, Function, InternalArgs, InternalCmd};
+    let mut functions: Vec<Function> = [(DESKTOP_PREV_ID, InternalCmd::DesktopPrev), (DESKTOP_NEXT_ID, InternalCmd::DesktopNext), (LOCK_ID, InternalCmd::Lock)]
         .into_iter()
         .map(|(id, cmd)| Function {
             id: id.to_string(),
             name: cmd.label().to_string(),
             steps: vec![FnStep::Internal { cmd, args: InternalArgs::default() }],
         })
-        .collect()
+        .collect();
+    let command = (keys::COMMAND.to_string(), "opusdm-terminal --drop-down".to_string());
+    functions.push(Function {
+        id: DROP_DOWN_ID.to_string(),
+        name: "Drop-down terminal".to_string(),
+        steps: vec![FnStep::Internal { cmd: InternalCmd::Run, args: InternalArgs([command].into()) }],
+    });
+    functions
 }
 
 /// The default global hotkeys: `Alt+1` for the previous desktop, `Alt+2` for
 /// the next one, `Ctrl+\` for `opusdm-terminal`, `Ctrl+Print` for a screenshot,
-/// `Ctrl+Shift+Space` for the run dialog and `Ctrl+Shift+L` to lock the screen.
+/// `Ctrl+Shift+Space` for the run dialog, `Ctrl+Shift+L` to lock the screen and
+/// `Ctrl+1` for the drop-down terminal.
 pub fn default_hotkeys() -> Vec<Hotkey> {
     vec![
         Hotkey { key: "Alt+1".into(), function: DESKTOP_PREV_ID.into(), global: true },
@@ -617,34 +631,35 @@ pub fn default_hotkeys() -> Vec<Hotkey> {
         Hotkey { key: "Ctrl+Print".into(), function: "exec:opusdm-shot".into(), global: true },
         Hotkey { key: "Ctrl+Shift+space".into(), function: "exec:opusdm-run".into(), global: true },
         Hotkey { key: LOCK_KEY.into(), function: LOCK_ID.into(), global: true },
+        Hotkey { key: DROP_DOWN_KEY.into(), function: DROP_DOWN_ID.into(), global: true },
     ]
 }
 
-/// One-time upgrade for a `hotkeys.json` written before the screen lock: add
-/// the `builtin-lock` function and the `Ctrl+Shift+L` hotkey. Does nothing
-/// (returns `false`) when `builtin-lock` already exists in `functions` (added
-/// before, or removed from the hotkeys on purpose) or when `Ctrl+Shift+L` is
-/// bound to something else. Returns whether it changed anything.
-pub fn migrate_lock_hotkey(hotkeys: &mut Vec<Hotkey>, functions: &mut Vec<crate::function::Function>) -> bool {
-    if functions.iter().any(|f| f.id == LOCK_ID) {
+/// One-time upgrade for a `hotkeys.json` written before a default hotkey
+/// existed: add the default function `id` and its global hotkey `key`. Does
+/// nothing (returns `false`) when `id` already exists in `functions` (added
+/// before, or removed from the hotkeys on purpose) or when `key` is bound to
+/// something else. Returns whether it changed anything.
+fn _migrate_hotkey(hotkeys: &mut Vec<Hotkey>, functions: &mut Vec<crate::function::Function>, id: &str, key: &str) -> bool {
+    if functions.iter().any(|f| f.id == id) {
         return false;
     }
-    let Ok(lock_key) = parse_key(LOCK_KEY) else { return false };
-    if hotkeys.iter().any(|h| parse_key(&h.key).is_ok_and(|k| k.identity() == lock_key.identity())) {
+    let Ok(combo) = parse_key(key) else { return false };
+    if hotkeys.iter().any(|h| parse_key(&h.key).is_ok_and(|k| k.identity() == combo.identity())) {
         return false;
     }
-    let Some(function) = default_desktop_functions().into_iter().find(|f| f.id == LOCK_ID) else { return false };
+    let Some(function) = default_desktop_functions().into_iter().find(|f| f.id == id) else { return false };
     functions.push(function);
-    hotkeys.push(Hotkey { key: LOCK_KEY.into(), function: LOCK_ID.into(), global: true });
+    hotkeys.push(Hotkey { key: key.into(), function: id.into(), global: true });
     true
 }
 
-/// Apply [`migrate_lock_hotkey`] to the saved files. Does nothing when
+/// Apply [`_migrate_hotkey`] to the saved files. Does nothing when
 /// `hotkeys.json` does not exist (the first-run seed writes the defaults) or
 /// cannot be read as a list (also when `functions.json` is malformed: the
 /// problem is logged and neither file is touched). A write failure is logged, never fatal. Returns
 /// whether the files were changed.
-pub fn migrate_lock_hotkey_in(dir: &Path, functions_file: &Path) -> bool {
+fn _migrate_hotkey_in(dir: &Path, functions_file: &Path, id: &str, key: &str) -> bool {
     let hotkeys_file = dir.join("hotkeys.json");
     if !hotkeys_file.exists() {
         return false;
@@ -659,19 +674,41 @@ pub fn migrate_lock_hotkey_in(dir: &Path, functions_file: &Path) -> bool {
     } else {
         Vec::new()
     };
-    if !migrate_lock_hotkey(&mut hotkeys, &mut functions) {
+    if !_migrate_hotkey(&mut hotkeys, &mut functions, id, key) {
         return false;
     }
     let written = save_json(functions_file, &functions).and_then(|()| save_json(&hotkeys_file, &hotkeys));
     if let Err(e) = &written {
-        crate::err_log!("opusdm", "cannot add the lock hotkey to {}: {e}", hotkeys_file.display());
+        crate::err_log!("opusdm", "cannot add the {key} hotkey to {}: {e}", hotkeys_file.display());
     }
     written.is_ok()
+}
+
+/// One-time upgrade for a `hotkeys.json` written before the screen lock: add
+/// the `builtin-lock` function and the `Ctrl+Shift+L` hotkey. Does nothing
+/// (returns `false`) when `builtin-lock` already exists in `functions` (added
+/// before, or removed from the hotkeys on purpose) or when `Ctrl+Shift+L` is
+/// bound to something else. Returns whether it changed anything.
+pub fn migrate_lock_hotkey(hotkeys: &mut Vec<Hotkey>, functions: &mut Vec<crate::function::Function>) -> bool {
+    _migrate_hotkey(hotkeys, functions, LOCK_ID, LOCK_KEY)
+}
+
+/// Apply [`migrate_lock_hotkey`] to the saved files, with the rules of
+/// [`_migrate_hotkey_in`]. Returns whether the files were changed.
+pub fn migrate_lock_hotkey_in(dir: &Path, functions_file: &Path) -> bool {
+    _migrate_hotkey_in(dir, functions_file, LOCK_ID, LOCK_KEY)
 }
 
 /// [`migrate_lock_hotkey_in`] on the standard config directory.
 pub fn migrate_lock_hotkey_saved() -> bool {
     migrate_lock_hotkey_in(&config_dir(), &crate::function::functions_path())
+}
+
+/// One-time upgrade that adds the drop-down terminal function and its
+/// `Ctrl+1` hotkey to the saved files of the standard config directory, with
+/// the rules of [`_migrate_hotkey_in`]. Returns whether the files were changed.
+pub fn migrate_drop_down_hotkey_saved() -> bool {
+    _migrate_hotkey_in(&config_dir(), &crate::function::functions_path(), DROP_DOWN_ID, DROP_DOWN_KEY)
 }
 
 /// First run: write [`default_hotkeys`] to `hotkeys.json` and add the saved
@@ -726,6 +763,67 @@ mod tests {
     }
 
     #[test]
+    fn default_hotkeys_bind_ctrl_1_to_the_drop_down_terminal() {
+        use crate::function::{keys, FnStep, InternalCmd};
+        let found: Vec<_> = default_hotkeys().into_iter().filter(|h| h.key == "Ctrl+1").collect();
+        assert_eq!(found, vec![hk("Ctrl+1", "builtin-drop-down-terminal", true)]);
+        let function = default_desktop_functions().into_iter().find(|f| f.id == DROP_DOWN_ID).unwrap();
+        assert_eq!(function.name, "Drop-down terminal");
+        let [FnStep::Internal { cmd, args }] = &function.steps[..] else { panic!("one internal step") };
+        assert_eq!((*cmd, args.get(keys::COMMAND)), (InternalCmd::Run, Some("opusdm-terminal --drop-down")));
+        assert!(!args.flag(keys::WAIT) && !args.flag(keys::WINDOW));
+    }
+
+    #[test]
+    fn drop_down_migration_adds_the_hotkey_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let functions_file = dir.path().join("functions.json");
+        let hotkeys_file = dir.path().join("hotkeys.json");
+        assert!(!_migrate_hotkey_in(dir.path(), &functions_file, DROP_DOWN_ID, DROP_DOWN_KEY));
+        assert!(!hotkeys_file.exists());
+        save_json(&hotkeys_file, &[hk("Alt+1", DESKTOP_PREV_ID, true)]).unwrap();
+        assert!(_migrate_hotkey_in(dir.path(), &functions_file, DROP_DOWN_ID, DROP_DOWN_KEY));
+        let hotkeys: Vec<Hotkey> = load_json(&hotkeys_file, "opusdm", "hotkeys");
+        assert_eq!(hotkeys, vec![hk("Alt+1", DESKTOP_PREV_ID, true), hk("Ctrl+1", DROP_DOWN_ID, true)]);
+        let functions: Vec<crate::function::Function> = load_json(&functions_file, "opusdm", "functions");
+        assert_eq!(functions.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![DROP_DOWN_ID]);
+        assert!(!_migrate_hotkey_in(dir.path(), &functions_file, DROP_DOWN_ID, DROP_DOWN_KEY));
+    }
+
+    #[test]
+    fn drop_down_migration_skips_a_taken_key() {
+        let mut hotkeys = vec![hk("Ctrl+1", "exec:something", true)];
+        let mut functions = Vec::new();
+        assert!(!_migrate_hotkey(&mut hotkeys, &mut functions, DROP_DOWN_ID, DROP_DOWN_KEY));
+        assert_eq!(hotkeys, vec![hk("Ctrl+1", "exec:something", true)]);
+        assert!(functions.is_empty());
+    }
+
+    #[test]
+    fn drop_down_migration_stays_off_after_the_hotkey_is_deleted() {
+        let mut hotkeys = Vec::new();
+        let mut functions = default_desktop_functions();
+        assert!(!_migrate_hotkey(&mut hotkeys, &mut functions, DROP_DOWN_ID, DROP_DOWN_KEY));
+        assert!(hotkeys.is_empty());
+        assert_eq!(functions, default_desktop_functions());
+    }
+
+    #[test]
+    fn both_migrations_run_on_one_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let functions_file = dir.path().join("functions.json");
+        let hotkeys_file = dir.path().join("hotkeys.json");
+        save_json(&hotkeys_file, &[hk("Alt+1", DESKTOP_PREV_ID, true)]).unwrap();
+        assert!(migrate_lock_hotkey_in(dir.path(), &functions_file));
+        assert!(_migrate_hotkey_in(dir.path(), &functions_file, DROP_DOWN_ID, DROP_DOWN_KEY));
+        let hotkeys: Vec<Hotkey> = load_json(&hotkeys_file, "opusdm", "hotkeys");
+        let keys: Vec<&str> = hotkeys.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys, vec!["Alt+1", LOCK_KEY, DROP_DOWN_KEY]);
+        let functions: Vec<crate::function::Function> = load_json(&functions_file, "opusdm", "functions");
+        assert_eq!(functions.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec![LOCK_ID, DROP_DOWN_ID]);
+    }
+
+    #[test]
     fn seed_default_hotkeys_writes_valid_defaults_once_and_keeps_existing_functions() {
         let dir = tempfile::tempdir().unwrap();
         let functions_file = dir.path().join("functions.json");
@@ -735,7 +833,7 @@ mod tests {
         let hotkeys: Vec<Hotkey> = load_json(&dir.path().join("hotkeys.json"), "opusdm", "hotkeys");
         assert_eq!(hotkeys, default_hotkeys());
         let functions: Vec<crate::function::Function> = load_json(&functions_file, "opusdm", "functions");
-        assert_eq!(functions.len(), 4);
+        assert_eq!(functions.len(), 5);
         assert!(functions.contains(&mine));
         let ids: HashSet<FunctionId> = functions.iter().map(|f| f.id.clone()).collect();
         // The exec: programs may not be installed where the tests run.

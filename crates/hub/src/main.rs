@@ -50,6 +50,10 @@ fn main() {
     if opusdm_ipc::bindings::migrate_lock_hotkey_saved() {
         opusdm_ipc::err_log!("opusdm-hub", "added the Ctrl+Shift+L lock hotkey and the builtin-lock function to the saved files");
     }
+    // Upgrade: the same for Ctrl+1 and the drop-down terminal.
+    if opusdm_ipc::bindings::migrate_drop_down_hotkey_saved() {
+        opusdm_ipc::err_log!("opusdm-hub", "added the Ctrl+1 drop-down terminal hotkey and the builtin-drop-down-terminal function to the saved files");
+    }
 
     // Read once, here: the server, the desktop and the startup code below
     // all start from the same copy.

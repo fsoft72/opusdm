@@ -1,6 +1,7 @@
 # Changes
 
 ## 2026-12-26
+- ipc, hub: drop-down terminal, step 1. New default global hotkey `Ctrl+1` running the new saved function `builtin-drop-down-terminal` ("Drop-down terminal": `Run` `opusdm-terminal --drop-down`, no wait, no window). Existing configurations get both once at hub startup (`migrate_drop_down_hotkey_saved`, after the lock one), not when `Ctrl+1` is bound to something else or the function already exists; the lock migration now shares the same private code (its write-failure log names the key instead of "lock"). `opusdm-terminal --drop-down` does not exist yet, so nothing must be deployed before the later steps. Checked: `cargo test -p opusdm-ipc -p opusdm-hub` (new: default hotkey and function, added once, taken key, deleted hotkey stays off, both upgrades on one old file). NOT verified: the hub was not run (the startup call and its log line), `Ctrl+1` was not pressed, the live session, the Lister and the other global hotkeys.
 - Docs: design of the drop-down terminal (`docs/superpowers/specs/2026-12-26-drop-down-terminal-design.md`), approved, and its implementation plan (`docs/superpowers/plans/2026-12-26-drop-down-terminal.md`). No code changed.
 
 ## 2026-12-24
