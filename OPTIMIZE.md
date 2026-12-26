@@ -29,6 +29,7 @@ and why it was kept.
 ## Drop-down terminal
 
 - `crates/terminal/src/dropdown/place.rs`, X11: with a GTK scale above 1 the drop-down may open on the wrong monitor. Not done (2026-12-26, final review): found by reading, not reproduced, no such display to try it on.
+- `crates/terminal`: a closed terminal (tab, pane or `exit`) keeps about 0.4 to 0.6 MiB until its process ends, plus 2 open descriptors of deleted files with a full scrollback; after Ctrl+Shift+W its shell stays alive too. Not done (2026-12-26, measured in the X11 sandbox, cause not looked for): normal terminals share the closing code, so it is a lifetime change of its own. It counts more for the drop-down, which stays resident for the whole session.
 
 ## Terminal AI agent
 
