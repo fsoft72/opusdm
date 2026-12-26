@@ -142,6 +142,17 @@ fn _xid(window: &gtk::ApplicationWindow) -> Option<u32> {
     xid
 }
 
+/// The layer of the window. While it has the focus or asks for it (`focus`) it
+/// is over everything: a fullscreen window covers the Top layer, and the user
+/// would type into a shell nobody sees. Without the focus it goes to Top, not
+/// to cover what has the keyboard now (a modal dialog on the Overlay layer).
+/// While something of ours is open (`own_open`) it is under the normal
+/// windows, because a dialog is one of them.
+pub fn layer_for(own_open: bool, focus: bool) -> Layer {
+    if own_open { return Layer::Bottom; }
+    if focus { Layer::Overlay } else { Layer::Top }
+}
+
 /// The window as a layer surface: from the left to the right edge at the top
 /// of the monitor the compositor picks (the one under the pointer), clear of a
 /// top panel. The height is the one of the window (see [`fit_layer`]).
@@ -154,7 +165,7 @@ pub fn layer_spec(keyboard: KeyboardMode, layer: Layer) -> LayerSpec {
 /// height. A compositor without the layer shell gets a normal window (logged).
 pub fn init_layer(window: &gtk::ApplicationWindow) {
     if !opusdm_ipc::session::is_wayland() { return; }
-    if !layer::init(window, &layer_spec(KeyboardMode::Exclusive, Layer::Top)) {
+    if !layer::init(window, &layer_spec(KeyboardMode::Exclusive, layer_for(false, true))) {
         opusdm_ipc::err_log!(TAG, "drop-down: no layer shell, it is a normal window placed by the compositor");
         return;
     }
@@ -222,6 +233,14 @@ mod tests {
         assert_eq!(spec.anchors, Anchors { top: true, right: true, bottom: false, left: true });
         assert_eq!((spec.exclusive, spec.margins), (Exclusive::None, Margins::default()), "clear of the panel, reserving nothing");
         assert_eq!(spec.monitor, None, "the compositor uses the one under the pointer");
+    }
+
+    #[test]
+    fn the_layer_is_over_everything_only_for_the_focus() {
+        assert_eq!(layer_for(false, true), Layer::Overlay, "over a fullscreen window");
+        assert_eq!(layer_for(false, false), Layer::Top, "whatever has the keyboard now must not be covered");
+        assert_eq!(layer_for(true, false), Layer::Bottom, "an own dialog is a normal window and must not be covered");
+        assert_eq!(layer_for(true, true), Layer::Bottom);
     }
 
     #[test]

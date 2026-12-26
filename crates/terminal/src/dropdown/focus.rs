@@ -6,7 +6,7 @@ use super::{_now_ms, place, DropDown, TAG};
 use gtk4 as gtk;
 use gtk::glib;
 use gtk::prelude::*;
-use opusdm_ui::layer::{KeyboardMode, Layer};
+use opusdm_ui::layer::KeyboardMode;
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -119,11 +119,15 @@ impl DropDown {
         self.focus.toplevels_handler.set(Some(handler));
     }
 
-    /// The window got or lost the focus: a loss counts only when it lasts.
+    /// The window got or lost the focus: a loss counts only when it lasts, but
+    /// the layer follows at once. The keyboard mode is on demand after both: a
+    /// window that loses the focus had it, and that ended the exclusive mode.
     pub(super) fn _focus_changed(self: &Rc<Self>) {
-        if !self.content.window.is_active() { return self._start_focus_timer(); }
+        let window = &self.content.window;
+        // A hidden window gets its mode and layer when it is shown.
+        if window.is_visible() { self._set_keyboard(KeyboardMode::OnDemand); }
+        if !window.is_active() { return self._start_focus_timer(); }
         self._cancel_focus_timer();
-        self._set_keyboard(KeyboardMode::OnDemand);
     }
 
     /// Show the window if needed and ask for the focus. A layer surface gets
@@ -135,12 +139,12 @@ impl DropDown {
         window.present();
     }
 
-    /// Set the keyboard mode of a layer surface, and its layer: under the
-    /// normal windows while something of ours is open, because a dialog is one
-    /// of them. Nothing on X11.
+    /// Set the keyboard mode of a layer surface, and its layer (see
+    /// [`place::layer_for`]). Nothing on X11.
     fn _set_keyboard(&self, keyboard: KeyboardMode) {
-        let layer = if self.focus.own_open.get() { Layer::Bottom } else { Layer::Top };
-        place::update_layer(&self.content.window, keyboard, layer);
+        let window = &self.content.window;
+        let focus = keyboard == KeyboardMode::Exclusive || window.is_active();
+        place::update_layer(window, keyboard, place::layer_for(self.focus.own_open.get(), focus));
     }
 
     /// Check in [`FOCUS_LOSS_DELAY_MS`] whether the window must hide.
