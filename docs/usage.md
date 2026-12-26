@@ -1162,7 +1162,7 @@ split panes in the style of Terminator.
     `[opusdm-terminal:PID] ...` lines on its standard error, wherever that goes for the way the
     terminal was started. Errors also appear in the sidebar. A command normally shows up in the
     log only as its length and first 40 characters, and prompts are normally not logged (the
-  drop-down terminal started by its hotkey writes to its own file, see below). On a few
+    drop-down terminal started by its hotkey writes to its own file, see below). On a few
     rare error paths (the session already gone when an event or a sidebar action arrives, nobody
     reading the sidebar output) the whole text of that event or action, which can hold a prompt,
     a command or agent text, is written to standard error; with `OPUSDM_DEBUG=1` an event of a
@@ -1205,10 +1205,14 @@ programs in them go on, and they are there the next time.
   the virtual desktop you are on. **New Window** (`Ctrl+Shift+I`) opens a normal terminal window,
   which stays when the drop-down hides.
 - **Closing:** `exit` in the last shell hides the window, and the next press opens a new shell in
-  your home folder. `Alt+F4` only hides it, and the shells go on.
+  your home folder. `Alt+F4` only hides it, and the shells go on. Closing a pane or a tab with
+  `Ctrl+Shift+W` does not end its shell, nor a program running in it: they go on, out of sight,
+  until the drop-down process ends. Use `exit` to end a shell.
 - **Focus:** it hides when it loses the focus. Its own dialogs (Preferences, Export,
   confirmations) do not hide it. To keep it open, untick **Hide the drop-down terminal when it
-  loses the focus** in **Preferences > General** (ticked by default).
+  loses the focus** in **Preferences > General** (ticked by default). Do it in the Preferences of
+  the drop-down itself: another terminal is another program, and a change saved there counts for
+  the drop-down only from its next start.
 - **The hotkey:** it is the function `builtin-drop-down-terminal` ("Drop-down terminal"), changed
   in **Edit Hotkeys...** like any other (see 3.13). To remove it, delete only the hotkey and keep
   the function: if you delete both, both come back at the next hub start (while `Ctrl+1` is
@@ -1221,11 +1225,15 @@ programs in them go on, and they are there the next time.
 - **In the native session:** it is shown over a fullscreen window while it has the focus; with
   the focus option off, a fullscreen window that you click covers it (press once to hide it, once
   more to show it). While one of its dialogs is open, the other windows cover the drop-down. A
-  notification already on screen is covered when it opens. On a desktop switch it stays open. A
-  click on the panel counts as losing the focus.
+  notification already on screen is covered when it opens. A switch to a virtual desktop with a
+  window on it gives the focus to that window, so the drop-down hides (with the focus option off
+  it stays open); on an empty desktop it stays open and keeps the keyboard. A click on the panel
+  counts as losing the focus. A Wayland compositor without the layer shell shows it as a normal
+  window.
 - **It stays running:** the first press after login starts it, and it stays in memory. After an
   update of OpusDM it keeps running the old version until your next login, or until you end it
-  (for example `pkill -f 'opusdm-terminal --drop-down'`), which ends its shells too. A terminal
+  (for example `pkill -f 'opusdm-terminal --drop-down'`), which ends its shells too and
+  closes the windows opened from it with **New Window**, with their shells. A terminal
   that has been open since before the update does not know the focus option: when it saves
   `terminal.json` the option is lost and is on again.
 - **Log:** problems of the drop-down started by the hotkey are written to

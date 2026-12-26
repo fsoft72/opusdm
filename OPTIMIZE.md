@@ -24,6 +24,11 @@ and why it was kept.
 - `crates/compositor/src/wm/mod.rs` `notify_watchers`: it runs after every state change and calls `workspaces_update` and `foreign_list_sync` even when no foreign-toplevel client and no IPC watcher is listening (only the window views and the diffs are skipped). Kept (2026-11-29, stage 5 final review): cheap per call, and the order is what keeps the foreign list and the views in step; a "nobody listens" early exit before `foreign_list_sync` would stop handles being created for later watchers.
 - `crates/compositor/src/protocols/image_capture.rs` (`_output_signature`, `_window_signature`): the content signature is rebuilt every 16 ms tick while a capture frame waits for a change (Debug-string hashing of `decor_views` / the themes). Kept (2026-11-29, stage 5 final review): it is only paid during a share, and a cheaper signature (a generation counter bumped where decor or theme change) must find every place that changes them, or a share would freeze on a stale picture.
 - `crates/compositor/src/xwayland.rs` / `outputs.rs` (limit, no code): override-redirect X11 windows (menus, tooltips, popups of X clients) are not moved when their output is removed; they stay at their old coordinates until the client moves or closes them.
+- `crates/compositor/src/input.rs`: two leftovers of the still pointer fix, not done (2026-12-26, final review of the drop-down terminal). A button held without a grab after a dismissed menu can have its release sent to a surface that appeared under the pointer meanwhile. The ended popup grab of a menu that its client closed by itself keeps the old pointer focus until the next motion. Both found by reading, not reproduced; the code handles the input of every client.
+
+## Drop-down terminal
+
+- `crates/terminal/src/dropdown/place.rs`, X11: with a GTK scale above 1 the drop-down may open on the wrong monitor. Not done (2026-12-26, final review): found by reading, not reproduced, no such display to try it on.
 
 ## Terminal AI agent
 
