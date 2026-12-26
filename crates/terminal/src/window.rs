@@ -2,6 +2,7 @@
 //! the hotkeys and the actions that work on the focused terminal.
 
 use crate::actions::Action;
+use crate::dropdown::slide::SlideBin;
 use crate::layout::{self, Direction, TAB_ROOT_CLASS};
 use crate::pane;
 use crate::shared::Shared;
@@ -31,9 +32,38 @@ const DEFAULT_SIZE: (i32, i32) = (900, 560);
 /// with an ellipsis.
 const TAB_LABEL_CHARS: (i32, i32) = (12, 28);
 
+/// A terminal window as built by [`build_window`], still without child and
+/// tabs.
+pub struct Content {
+    pub window: gtk::ApplicationWindow,
+    /// The future window child (notebook and agent slot): the caller sets it,
+    /// as it is or inside a `SlideBin`.
+    pub root: gtk::Box,
+    pub notebook: gtk::Notebook,
+}
+
 /// Open a new window with one tab running `command` (the shell when `None`)
 /// in `cwd`.
 pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[String]>) {
+    let Content { window, root, notebook } = build_window(shared, |w| w.close());
+    window.set_child(Some(&root));
+    if notebook_of(window.upcast_ref()).is_none() || agent_slot(window.upcast_ref()).is_none() {
+        opusdm_ipc::err_log!("opusdm-terminal", "window layout self-check failed: notebook or agent slot not found right after build");
+    }
+    debug_assert!(notebook_of(window.upcast_ref()).is_some() && agent_slot(window.upcast_ref()).is_some());
+    new_tab(shared, &notebook, cwd, command);
+    window.present();
+}
+
+/// Build a terminal window with its notebook, agent slot and hotkeys. The
+/// caller sets `Content::root` as the window child (directly or inside a
+/// `SlideBin`), adds the first tab and presents the window. `on_empty` runs
+/// with the window when the last tab is removed.
+///
+/// The application owns the window until it is destroyed; the notebook's
+/// handlers own the window, `shared` and `on_empty` for as long as the
+/// notebook lives.
+pub fn build_window(shared: &Rc<Shared>, on_empty: impl Fn(&gtk::ApplicationWindow) + 'static) -> Content {
     let window = gtk::ApplicationWindow::builder()
         .application(&shared.app)
         .title(DEFAULT_TITLE)
@@ -51,7 +81,7 @@ pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[St
         let window = window.clone();
         notebook.connect_page_removed(move |nb, _, _| {
             nb.set_show_tabs(nb.n_pages() > 1);
-            if nb.n_pages() == 0 { window.close(); }
+            if nb.n_pages() == 0 { on_empty(&window); }
         });
     }
     {
@@ -63,14 +93,9 @@ pub fn open_window(shared: &Rc<Shared>, cwd: Option<&Path>, command: Option<&[St
             glib::idle_add_local_once(move || focus_tab(&shared, &page));
         });
     }
-    window.set_child(Some(&build_root(&notebook)));
-    if notebook_of(window.upcast_ref()).is_none() || agent_slot(window.upcast_ref()).is_none() {
-        opusdm_ipc::err_log!("opusdm-terminal", "window layout self-check failed: notebook or agent slot not found right after build");
-    }
-    debug_assert!(notebook_of(window.upcast_ref()).is_some() && agent_slot(window.upcast_ref()).is_some());
+    let root = build_root(&notebook);
     attach_hotkeys(&window, shared);
-    new_tab(shared, &notebook, cwd, command);
-    window.present();
+    Content { window, root, notebook }
 }
 
 /// Build the window child: a horizontal box with the notebook and a closed,
@@ -90,10 +115,21 @@ fn build_root(notebook: &gtk::Notebook) -> gtk::Box {
     root
 }
 
+/// The root box of `window` (see [`build_root`]): its child, or the child of
+/// the `SlideBin` that is its child.
+fn _root_box(window: &gtk::Window) -> Option<gtk::Box> {
+    let child = window.child()?;
+    let child = match child.downcast::<SlideBin>() {
+        Ok(bin) => bin.child()?,
+        Err(child) => child,
+    };
+    child.downcast::<gtk::Box>().ok()
+}
+
 /// The notebook of `window`: the first child of the root box that is a
 /// `gtk::Notebook`, wherever the layout puts it among the other children.
 pub fn notebook_of(window: &gtk::Window) -> Option<gtk::Notebook> {
-    let root = window.child().and_downcast::<gtk::Box>()?;
+    let root = _root_box(window)?;
     let mut child = root.first_child();
     while let Some(w) = child {
         if let Ok(notebook) = w.clone().downcast::<gtk::Notebook>() { return Some(notebook); }
@@ -105,7 +141,7 @@ pub fn notebook_of(window: &gtk::Window) -> Option<gtk::Notebook> {
 /// The revealer that holds the agent sidebar (closed and empty until the
 /// sidebar is opened).
 pub fn agent_slot(window: &gtk::Window) -> Option<gtk::Revealer> {
-    let root = window.child().and_downcast::<gtk::Box>()?;
+    let root = _root_box(window)?;
     let mut child = root.first_child();
     while let Some(w) = child {
         if w.has_css_class(SLOT_CLASS) { return w.downcast::<gtk::Revealer>().ok(); }
@@ -342,6 +378,63 @@ fn write_contents(term: &vte4::Terminal, file: &gio::File) -> Result<(), glib::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `body` on the GTK thread with a registered application of its own
+    /// and the terminal state; say so on stderr when it is skipped. Every test
+    /// has its own application id: two applications of one process cannot
+    /// both register on the bus with the same one.
+    fn _gtk(name: &str, body: impl FnOnce(gtk::Application, Rc<Shared>) + Send + 'static) {
+        use std::io::Write;
+        let id = format!("org.opusdm.Terminal.test.{name}");
+        let ran = crate::gtk_test::run(move || {
+            let app = gtk::Application::builder().application_id(id).flags(gio::ApplicationFlags::NON_UNIQUE).build();
+            app.register(None::<&gio::Cancellable>).expect("the test application registers");
+            let shared = Shared::new(&app);
+            body(app, shared);
+        });
+        if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, {name} did not run"); }
+    }
+
+    #[test]
+    fn the_layout_is_found_directly_and_inside_a_slide_bin() {
+        _gtk("the_layout_is_found_directly_and_inside_a_slide_bin", |_, shared| {
+            for sliding in [false, true] {
+                let content = build_window(&shared, |_| {});
+                if sliding {
+                    content.window.set_child(Some(&SlideBin::new(&content.root)));
+                } else {
+                    content.window.set_child(Some(&content.root));
+                }
+                let window: &gtk::Window = content.window.upcast_ref();
+                assert_eq!(notebook_of(window).as_ref(), Some(&content.notebook), "sliding: {sliding}");
+                assert!(agent_slot(window).is_some(), "sliding: {sliding}");
+                content.window.destroy();
+            }
+        });
+    }
+
+    #[test]
+    fn the_last_page_runs_on_empty() {
+        _gtk("the_last_page_runs_on_empty", |app, shared| {
+            let runs = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let seen = runs.clone();
+            let content = build_window(&shared, move |w| seen.borrow_mut().push(w.clone()));
+            content.window.set_child(Some(&content.root));
+            // Only the widgets keep the window and its handlers from here on,
+            // as after `open_window` returns.
+            let window = content.window.clone();
+            drop(content);
+            let notebook = notebook_of(window.upcast_ref()).expect("the notebook is in the window");
+            notebook.append_page(&gtk::Box::new(gtk::Orientation::Vertical, 0), None::<&gtk::Widget>);
+            notebook.append_page(&gtk::Box::new(gtk::Orientation::Vertical, 0), None::<&gtk::Widget>);
+            notebook.remove_page(Some(0));
+            assert!(runs.borrow().is_empty(), "a page is left");
+            notebook.remove_page(Some(0));
+            assert_eq!(*runs.borrow(), vec![window.clone()], "ran once, with the window");
+            assert!(app.windows().iter().any(|w| w == window.upcast_ref::<gtk::Window>()), "nothing closed the window");
+            window.destroy();
+        });
+    }
 
     #[test]
     fn every_hotkey_runs_when_the_focus_is_not_in_the_sidebar() {
