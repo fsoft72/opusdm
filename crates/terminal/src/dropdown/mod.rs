@@ -53,6 +53,9 @@ pub struct DropDown {
     holds: Cell<u32>,
     /// Whether something of ours was open at the last [`DropDown::_own_changed`].
     own_open: Cell<bool>,
+    /// When an own dialog last lost the focus; `None` when none has since the
+    /// first thing of ours opened.
+    dialog_left_ms: Cell<Option<u64>>,
     /// Handler on the list of the toplevels, disconnected on drop.
     toplevels_handler: Cell<Option<glib::SignalHandlerId>>,
 }
@@ -70,7 +73,7 @@ impl Drop for Hold {
             return;
         };
         drop_down.holds.set(drop_down.holds.get() - 1);
-        drop_down._own_changed();
+        drop_down._own_changed(true);
     }
 }
 
@@ -85,7 +88,7 @@ pub fn hold(window: &gtk::Window) -> Option<Hold> {
         return None;
     };
     drop_down.holds.set(drop_down.holds.get() + 1);
-    drop_down._own_changed();
+    drop_down._own_changed(false);
     Some(Hold(weak))
 }
 
@@ -95,10 +98,20 @@ fn may_hide(option_on: bool, active: bool, holds: u32, own_dialogs: bool) -> boo
     option_on && !active && holds == 0 && !own_dialogs
 }
 
-/// True when `dialog` is visible and transient for `window`, directly or
-/// through other dialogs.
+/// Whether the focus goes back to the drop-down when the last thing of ours
+/// closed at `now_ms`: the user was in it. `dialog_left_ms` is when an own
+/// dialog last lost the focus. That is the moment it closes, or just before:
+/// the key grab of Alt+F4 takes the focus first. Longer ago the user had gone
+/// elsewhere. When no own dialog had it, a [`Hold`] that ended (`hold_ended`)
+/// means a file dialog of another process was just answered.
+fn _is_focus_due_back(dialog_left_ms: Option<u64>, now_ms: u64, hold_ended: bool) -> bool {
+    dialog_left_ms.map_or(hold_ended, |left| now_ms.saturating_sub(left) < FOCUS_LOSS_DELAY_MS)
+}
+
+/// True when `dialog` is transient for `window`, directly or through other
+/// dialogs.
 fn _is_dialog_of(dialog: &gtk::Window, window: &gtk::Window) -> bool {
-    dialog.is_visible() && std::iter::successors(dialog.transient_for(), |parent| parent.transient_for()).any(|parent| &parent == window)
+    std::iter::successors(dialog.transient_for(), |parent| parent.transient_for()).any(|parent| &parent == window)
 }
 
 impl DropDown {
@@ -121,6 +134,7 @@ impl DropDown {
                 focus_timer: Cell::new(None),
                 holds: Cell::new(0),
                 own_open: Cell::new(false),
+                dialog_left_ms: Cell::new(None),
                 toplevels_handler: Cell::new(None),
             }
         });
@@ -143,14 +157,17 @@ impl DropDown {
     }
 
     /// Call [`DropDown::_own_changed`] whenever a window of the process is
-    /// added, shown, hidden or destroyed.
+    /// added, shown, hidden or destroyed, and follow the focus of each.
     fn _watch_toplevels(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        let on_list = Self::_handler(&weak, "change of the windows", |d| d._own_changed());
+        let on_list = Self::_handler(&weak, "change of the windows", |d| d._own_changed(false));
         let handler = gtk::Window::toplevels().connect_items_changed(move |windows, position, _, added| {
             for window in (position..position + added).filter_map(|i| windows.item(i).and_downcast::<gtk::Window>()) {
-                let on_visible = Self::_handler(&weak, "window shown or hidden", |d| d._own_changed());
+                let on_visible = Self::_handler(&weak, "window shown or hidden", |d| d._own_changed(false));
                 window.connect_visible_notify(move |_| on_visible());
+                let dialog = window.downgrade();
+                let on_active = Self::_handler(&weak, "focus change of a window", move |d| d._window_focus_changed(&dialog));
+                window.connect_is_active_notify(move |_| on_active());
             }
             on_list();
         });
@@ -220,17 +237,33 @@ impl DropDown {
     /// True while a dialog of the window, or of one of its dialogs, is visible.
     fn _has_own_dialogs(&self) -> bool {
         let window = self.content.window.upcast_ref();
-        gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast().ok()).any(|other| _is_dialog_of(&other, window))
+        gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast().ok()).any(|other: gtk::Window| other.is_visible() && _is_dialog_of(&other, window))
+    }
+
+    /// Remember when an own dialog loses the focus.
+    fn _window_focus_changed(&self, window: &glib::WeakRef<gtk::Window>) {
+        let Some(window) = window.upgrade() else {
+            opusdm_ipc::err_log!(TAG, "drop-down: focus change of a window that is gone");
+            return;
+        };
+        if window.is_active() || !_is_dialog_of(&window, self.content.window.upcast_ref()) { return; }
+        self.dialog_left_ms.set(Some(_now_ms()));
     }
 
     /// Something of ours (an own dialog or a [`Hold`]) may have opened or
-    /// closed; the only place that sees it happen. After the last one the
-    /// focus may already be in another application, and nothing else would
-    /// tell.
-    fn _own_changed(self: &Rc<Self>) {
+    /// closed, with `hold_ended` a [`Hold`]; the only place that sees it
+    /// happen. After the last one the window takes the focus back if the user
+    /// was there: a window manager may not give it to a window that is not in
+    /// the task list. Without the focus the window hides, as after a loss:
+    /// nothing else would tell that it is in another application.
+    fn _own_changed(self: &Rc<Self>, hold_ended: bool) {
         let open = self.holds.get() > 0 || self._has_own_dialogs();
         if self.own_open.replace(open) == open { return; }
-        if !open && !self.content.window.is_active() { self._start_focus_timer(); }
+        if open { return self.dialog_left_ms.set(None); }
+        // Presenting a hidden window would show it.
+        if self.content.window.is_active() || !matches!(self.machine.borrow().phase(), Phase::Showing | Phase::Shown) { return; }
+        if _is_focus_due_back(self.dialog_left_ms.get(), _now_ms(), hold_ended) { self.content.window.present(); }
+        self._start_focus_timer();
     }
 
     /// Bring the mapped window to the current virtual desktop and the monitor
@@ -464,10 +497,11 @@ mod tests {
         });
     }
 
-    /// A small visible dialog for `parent`.
+    /// A small dialog for `parent`, visible and with the focus.
     fn _dialog(parent: &gtk::Window) -> gtk::Window {
         let dialog = gtk::Window::builder().transient_for(parent).build();
         dialog.present();
+        pump("the dialog to get the focus", || dialog.is_active());
         dialog
     }
 
@@ -513,6 +547,7 @@ mod tests {
             let of_other = _dialog(&other);
             assert!(!drop_down._has_own_dialogs(), "another terminal and its dialog");
 
+            // Not `_dialog`: it is looked at before it is shown.
             let hidden = gtk::Window::builder().transient_for(&drop_down.content.window).build();
             assert!(!drop_down._has_own_dialogs(), "not visible yet");
             hidden.present();
@@ -555,24 +590,65 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_keeps_the_window_until_it_is_dropped() {
-        _gtk("a_hold_keeps_the_window_until_it_is_dropped", |drop_down| {
+    fn the_focus_is_due_back_only_from_a_dialog_in_use() {
+        let limit = 1000 + FOCUS_LOSS_DELAY_MS;
+        assert!(_is_focus_due_back(Some(1000), 1000, false), "it closed with the focus");
+        assert!(_is_focus_due_back(Some(1000), limit - 1, false), "the key grab of Alt+F4 took the focus first");
+        assert!(!_is_focus_due_back(Some(1000), limit, false), "the user went away before");
+        assert!(!_is_focus_due_back(Some(1000), limit, true), "the same for a file dialog of this process");
+        assert!(!_is_focus_due_back(None, limit, false), "it never had the focus");
+        assert!(_is_focus_due_back(None, limit, true), "a file dialog of another process was answered");
+    }
+
+    #[test]
+    fn a_hold_keeps_the_window_and_gives_the_focus_back() {
+        _gtk("a_hold_keeps_the_window_and_gives_the_focus_back", |drop_down| {
             _show_focused(&drop_down, true);
             let window: gtk::Window = drop_down.content.window.clone().upcast();
             let (first, second) = (hold(&window).expect("a drop-down"), hold(&window).expect("a drop-down"));
             _take_focus(&drop_down);
             drop(first);
             run_for(PAST_FOCUS_LOSS_MS);
-            assert_eq!(_seen(&drop_down), (Phase::Shown, true), "one is left");
-            // Nothing else reports the focus that went away meanwhile.
+            assert_eq!((_seen(&drop_down), window.is_active()), ((Phase::Shown, true), false), "one is left");
             drop(second);
-            pump("the window to hide", || _seen(&drop_down) == (Phase::Hidden, false));
+            pump("the focus to come back", || window.is_active());
+            run_for(PAST_FOCUS_LOSS_MS);
+            assert_eq!(_seen(&drop_down), (Phase::Shown, true));
+
+            // The hotkey hid it meanwhile: it must not come back by itself.
+            let held = hold(&window).expect("a drop-down");
+            _press(&drop_down);
+            drop(held);
+            run_for(PAST_FOCUS_LOSS_MS);
+            assert_eq!(_seen(&drop_down), (Phase::Hidden, false));
         });
     }
 
     #[test]
-    fn closing_the_last_own_dialog_counts_as_a_focus_loss() {
-        _gtk("closing_the_last_own_dialog_counts_as_a_focus_loss", |drop_down| {
+    fn closing_a_dialog_in_use_gives_the_focus_back() {
+        _gtk("closing_a_dialog_in_use_gives_the_focus_back", |drop_down| {
+            _show_focused(&drop_down, true);
+            let window: gtk::Window = drop_down.content.window.clone().upcast();
+            for destroy in [true, false] {
+                let dialog = _dialog(&window);
+                let nested = _dialog(&dialog);
+                nested.destroy();
+                run_for(PAST_FOCUS_LOSS_MS);
+                assert!(!window.is_active(), "the focus is left to the dialog still open");
+                dialog.present();
+                pump("the dialog to get the focus", || dialog.is_active());
+                if destroy { dialog.destroy() } else { dialog.set_visible(false) }
+                pump("the focus to come back", || window.is_active());
+                run_for(PAST_FOCUS_LOSS_MS);
+                assert_eq!(_seen(&drop_down), (Phase::Shown, true), "destroy: {destroy}");
+                dialog.destroy();
+            }
+        });
+    }
+
+    #[test]
+    fn closing_a_dialog_the_user_left_hides_the_window() {
+        _gtk("closing_a_dialog_the_user_left_hides_the_window", |drop_down| {
             for destroy in [true, false] {
                 // Past the grace time of the focus loss before.
                 run_for(state::FOCUS_TOGGLE_GRACE_MS);
