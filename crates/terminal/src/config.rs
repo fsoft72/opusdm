@@ -68,6 +68,8 @@ pub struct TerminalConfig {
     pub audible_bell: bool,
     /// Whether bold text uses the bright palette colours.
     pub bold_is_bright: bool,
+    /// Whether the drop-down terminal hides when it loses the focus.
+    pub drop_down_hide_on_focus_loss: bool,
     /// Accelerator (GTK syntax, e.g. `<Ctrl><Shift>o`) per action id. A
     /// missing entry falls back to the default; an empty string disables it.
     pub hotkeys: BTreeMap<String, String>,
@@ -86,6 +88,7 @@ impl Default for TerminalConfig {
             cursor_blink: true,
             audible_bell: false,
             bold_is_bright: true,
+            drop_down_hide_on_focus_loss: true,
             hotkeys: BTreeMap::new(),
             agent: AgentConfig::default(),
         }
@@ -226,6 +229,23 @@ mod tests {
         config.hotkeys.insert("split-vertical".into(), "<Alt>v".into());
         save_to(&path, &config).unwrap();
         assert_eq!(load_from(&path), config);
+    }
+
+    #[test]
+    fn an_old_file_hides_the_drop_down_on_focus_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        std::fs::write(&path, "{}").unwrap();
+        assert!(load_from(&path).drop_down_hide_on_focus_loss);
+    }
+
+    #[test]
+    fn the_drop_down_option_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal.json");
+        let config = TerminalConfig { drop_down_hide_on_focus_loss: false, ..Default::default() };
+        save_to(&path, &config).unwrap();
+        assert!(!load_from(&path).drop_down_hide_on_focus_loss);
     }
 
     #[test]

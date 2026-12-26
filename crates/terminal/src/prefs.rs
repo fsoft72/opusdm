@@ -106,6 +106,7 @@ struct Form {
     cursor_blink: gtk::CheckButton,
     audible_bell: gtk::CheckButton,
     bold_is_bright: gtk::CheckButton,
+    drop_down_hide_on_focus_loss: gtk::CheckButton,
     hotkeys: Vec<(Action, gtk::Entry)>,
     agent: AgentWidgets,
 }
@@ -409,10 +410,13 @@ fn build_form(shared: &Shared, config: &TerminalConfig, content: &gtk::Box) -> F
     cursor_blink.set_active(config.cursor_blink);
     let bold_is_bright = gtk::CheckButton::with_label("Show bold text in bright colours");
     bold_is_bright.set_active(config.bold_is_bright);
+    let drop_down_hide_on_focus_loss = gtk::CheckButton::with_label("Hide the drop-down terminal when it loses the focus");
+    drop_down_hide_on_focus_loss.set_active(config.drop_down_hide_on_focus_loss);
     let audible_bell = gtk::CheckButton::with_label("Audible bell");
     audible_bell.set_active(config.audible_bell);
     general.append(&cursor_blink);
     general.append(&bold_is_bright);
+    general.append(&drop_down_hide_on_focus_loss);
     general.append(&audible_bell);
 
     general.append(&heading("Scrolling"));
@@ -482,7 +486,8 @@ fn build_form(shared: &Shared, config: &TerminalConfig, content: &gtk::Box) -> F
     content.append(&notebook);
 
     Form {
-        theme, reset_theme, export_theme, font, scrollback, scrollbar_width, cursor_shape, cursor_blink, audible_bell, bold_is_bright, hotkeys,
+        theme, reset_theme, export_theme, font, scrollback, scrollbar_width, cursor_shape, cursor_blink, audible_bell, bold_is_bright,
+        drop_down_hide_on_focus_loss, hotkeys,
         agent,
     }
 }
@@ -630,6 +635,7 @@ fn read_general(form: &Form, mut config: TerminalConfig) -> TerminalConfig {
     config.cursor_blink = form.cursor_blink.is_active();
     config.audible_bell = form.audible_bell.is_active();
     config.bold_is_bright = form.bold_is_bright.is_active();
+    config.drop_down_hide_on_focus_loss = form.drop_down_hide_on_focus_loss.is_active();
     config
 }
 
@@ -890,6 +896,26 @@ mod tests {
             assert_eq!(editor.config().selected, "Still wired", "the handlers outlive the AgentWidgets value");
         });
         if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, the_agent_page_edits_adds_and_removes_profiles did not run"); }
+    }
+
+    /// The focus loss option of the General page through the real form: the
+    /// check button shows the config value and is read back. Skipped, and
+    /// said so on stderr, without a display.
+    #[test]
+    fn the_general_page_round_trips_the_drop_down_option() {
+        use std::io::Write;
+        let ran = crate::gtk_test::run(|| {
+            let app = gtk::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
+            let shared = Shared::new(&app);
+            for value in [false, true] {
+                let config = TerminalConfig { drop_down_hide_on_focus_loss: value, ..Default::default() };
+                let form = build_form(&shared, &config, &gtk::Box::new(gtk::Orientation::Vertical, 0));
+                assert_eq!(form.drop_down_hide_on_focus_loss.label().as_deref(), Some("Hide the drop-down terminal when it loses the focus"));
+                let start = TerminalConfig { drop_down_hide_on_focus_loss: !value, ..Default::default() };
+                assert_eq!(read_general(&form, start).drop_down_hide_on_focus_loss, value);
+            }
+        });
+        if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, the_general_page_round_trips_the_drop_down_option did not run"); }
     }
 
     #[test]

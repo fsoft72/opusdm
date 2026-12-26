@@ -4,9 +4,11 @@ use std::path::PathBuf;
 
 /// Usage text printed by `--help` and after a bad argument.
 pub const USAGE: &str = "Usage: opusdm-terminal [-d DIR] [-e COMMAND | -x PROGRAM [ARGS...]]
+       opusdm-terminal --drop-down
   -d, --working-directory DIR   start the shell in DIR
   -e, --command COMMAND         run COMMAND through the shell instead of a shell
   -x, --execute PROGRAM ARGS    run PROGRAM with the remaining arguments
+  --drop-down                   show or hide the drop-down terminal
   -h, --help                    show this help";
 
 /// What the terminal was asked to start.
@@ -18,6 +20,9 @@ pub struct LaunchOptions {
     pub command: Option<Vec<String>>,
     /// Whether only the help was asked for.
     pub help: bool,
+    /// Whether to show or hide the drop-down terminal; never set together
+    /// with a working directory or a command.
+    pub drop_down: bool,
     /// Hidden helper form `--agent-done ID SOCKET CODE`, typed by the agent
     /// after its command: tell the terminal listening on SOCKET that command
     /// ID ended with exit code CODE, then exit without opening a window.
@@ -39,6 +44,7 @@ pub fn parse_args(args: &[String]) -> Result<LaunchOptions, String> {
         };
         match arg {
             "-h" | "--help" => options.help = true,
+            "--drop-down" => options.drop_down = true,
             "-d" | "--working-directory" => options.working_directory = Some(PathBuf::from(value(arg)?)),
             "-e" | "--command" => {
                 let shell = crate::pane::detect_user_shell();
@@ -66,6 +72,9 @@ pub fn parse_args(args: &[String]) -> Result<LaunchOptions, String> {
         }
         i += 1;
     }
+    // Checked after the loop, so the order of the arguments does not matter.
+    let has_launch_options = options.working_directory.is_some() || options.command.is_some();
+    if options.drop_down && has_launch_options { return Err("--drop-down cannot be used with -d, -e or -x".to_string()); }
     Ok(options)
 }
 
@@ -129,6 +138,30 @@ mod tests {
     #[test]
     fn agent_mcp_without_a_value_is_an_error() {
         assert!(parse_args(&args(&["--agent-mcp"])).is_err());
+    }
+
+    #[test]
+    fn drop_down_is_parsed_and_refuses_the_other_launch_options() {
+        assert!(parse_args(&args(&["--drop-down"])).unwrap().drop_down);
+        assert!(!parse_args(&[]).unwrap().drop_down);
+        let refused = Err("--drop-down cannot be used with -d, -e or -x".to_string());
+        for other in [&["-d", "/tmp"][..], &["--working-directory=/tmp"], &["-e", "ls"], &["-x", "htop"]] {
+            let mut list = vec!["--drop-down"];
+            list.extend(other);
+            assert_eq!(parse_args(&args(&list)), refused, "{list:?}");
+        }
+        for other in [&["-d", "/tmp"][..], &["--working-directory=/tmp"], &["-e", "ls"]] {
+            let mut list = other.to_vec();
+            list.push("--drop-down");
+            assert_eq!(parse_args(&args(&list)), refused, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn drop_down_after_execute_belongs_to_the_program() {
+        let options = parse_args(&args(&["-x", "prog", "--drop-down"])).unwrap();
+        assert!(!options.drop_down);
+        assert_eq!(options.command, Some(args(&["prog", "--drop-down"])));
     }
 
     #[test]

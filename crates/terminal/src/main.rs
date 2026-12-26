@@ -94,6 +94,13 @@ fn main() -> gtk::glib::ExitCode {
         };
     }
 
+    // Parsed already, but the drop-down window does not exist yet: refuse
+    // rather than open a normal window in its place.
+    if options.drop_down {
+        opusdm_ipc::err_log!("opusdm-terminal", "--drop-down: the drop-down window is not available yet");
+        return gtk::glib::ExitCode::FAILURE;
+    }
+
     // Every launch is its own process with its own window, like the other
     // terminals started by `exec:` hotkeys.
     let app = gtk::Application::builder()
