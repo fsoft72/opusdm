@@ -4,8 +4,6 @@
 
 /// Time the window must stay without focus before the loss counts. The
 /// controller waits this long, then calls [`Machine::focus_lost`].
-// Used once the window hides on focus loss (next step of the plan).
-#[allow(dead_code)]
 pub const FOCUS_LOSS_DELAY_MS: u64 = 150;
 
 /// A toggle closer than this to a focus loss hide does nothing. On X11 the
@@ -109,8 +107,6 @@ impl Machine {
 
     /// A focus loss already debounced and allowed by the caller: like
     /// [`Machine::hide`], and starts the grace time of [`Machine::toggle`].
-    // Used once the window hides on focus loss (next step of the plan).
-    #[allow(dead_code)]
     pub fn focus_lost(&mut self, now_ms: u64) -> Effect {
         if matches!(self.phase, Phase::Hidden | Phase::Hiding) { return Effect::None; }
         self.focus_hide_ms = Some(now_ms);

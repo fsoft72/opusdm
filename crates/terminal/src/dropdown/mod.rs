@@ -14,9 +14,10 @@ use gtk::glib;
 use gtk::prelude::*;
 use opusdm_ui::MonitorRect;
 use slide::SlideBin;
-use state::{Effect, Machine, Phase};
+use state::{Effect, Machine, Phase, FOCUS_LOSS_DELAY_MS};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 /// Application id of the resident process: a second launch finds the first
 /// one through it.
@@ -32,6 +33,10 @@ window.opusdm-drop-down { background: transparent; }
 /// Tag of the log lines.
 const TAG: &str = "opusdm-terminal";
 
+/// Key of the object data of the window holding the `Weak<DropDown>` that
+/// [`hold`] looks up.
+const WINDOW_KEY: &str = "opusdm-drop-down";
+
 /// The drop-down window and its state. The activate closure of the
 /// application owns the only `Rc` for the whole run; every handler, slide and
 /// timer holds a `Weak` and logs when it is gone.
@@ -42,6 +47,58 @@ pub struct DropDown {
     machine: RefCell<Machine>,
     /// Where the window was last placed; `None` outside X11.
     geometry: Cell<Option<MonitorRect>>,
+    /// Runs [`DropDown::_focus_loss_due`]; `None` when no loss is pending.
+    focus_timer: Cell<Option<glib::SourceId>>,
+    /// How many [`Hold`]s exist.
+    holds: Cell<u32>,
+    /// Whether something of ours was open at the last [`DropDown::_own_changed`].
+    own_open: Cell<bool>,
+    /// Handler on the list of the toplevels, disconnected on drop.
+    toplevels_handler: Cell<Option<glib::SignalHandlerId>>,
+}
+
+/// Keeps the drop-down from hiding on a focus loss while it lives: for a
+/// dialog that is not a window of this process (a file dialog of the portal).
+/// It does not own the drop-down.
+pub struct Hold(Weak<DropDown>);
+
+impl Drop for Hold {
+    /// Give the drop-down its focus rule back.
+    fn drop(&mut self) {
+        let Some(drop_down) = self.0.upgrade() else {
+            opusdm_ipc::err_log!(TAG, "drop-down: a hold ended after the drop-down was gone");
+            return;
+        };
+        drop_down.holds.set(drop_down.holds.get() - 1);
+        drop_down._own_changed();
+    }
+}
+
+/// A new [`Hold`] on the drop-down of `window`; `None` for a normal window.
+pub fn hold(window: &gtk::Window) -> Option<Hold> {
+    // SAFETY: WINDOW_KEY only ever holds a `Weak<DropDown>` (set in
+    // `DropDown::new`), and the pointer is used at once on the GTK thread,
+    // while `window` keeps the data alive.
+    let weak = unsafe { window.data::<Weak<DropDown>>(WINDOW_KEY).map(|p| p.as_ref().clone()) }?;
+    let Some(drop_down) = weak.upgrade() else {
+        opusdm_ipc::err_log!(TAG, "drop-down: no hold taken, the drop-down is gone");
+        return None;
+    };
+    drop_down.holds.set(drop_down.holds.get() + 1);
+    drop_down._own_changed();
+    Some(Hold(weak))
+}
+
+/// Whether a focus loss hides the window: the option is on, the focus did not
+/// come back, and nothing of ours is open.
+fn may_hide(option_on: bool, active: bool, holds: u32, own_dialogs: bool) -> bool {
+    option_on && !active && holds == 0 && !own_dialogs
+}
+
+/// True when `dialog` is visible and transient for `window`, directly or
+/// through other dialogs.
+fn _is_dialog_of(dialog: &gtk::Window, window: &gtk::Window) -> bool {
+    dialog.is_visible() && std::iter::successors(dialog.transient_for(), |parent| parent.transient_for()).any(|parent| &parent == window)
 }
 
 impl DropDown {
@@ -61,6 +118,10 @@ impl DropDown {
                 slide,
                 machine: RefCell::new(Machine::new()),
                 geometry: Cell::new(None),
+                focus_timer: Cell::new(None),
+                holds: Cell::new(0),
+                own_open: Cell::new(false),
+                toplevels_handler: Cell::new(None),
             }
         });
         let weak = Rc::downgrade(&drop_down);
@@ -73,7 +134,27 @@ impl DropDown {
         });
         let on_unmap = Self::_handler(&weak, "unmap", |d| d._unmapped());
         drop_down.content.window.connect_unmap(move |_| on_unmap());
+        let on_active = Self::_handler(&weak, "focus change", |d| d._focus_changed());
+        drop_down.content.window.connect_is_active_notify(move |_| on_active());
+        // SAFETY: WINDOW_KEY is private to this module and only holds this type.
+        unsafe { drop_down.content.window.set_data(WINDOW_KEY, weak.clone()) };
+        drop_down._watch_toplevels();
         drop_down
+    }
+
+    /// Call [`DropDown::_own_changed`] whenever a window of the process is
+    /// added, shown, hidden or destroyed.
+    fn _watch_toplevels(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let on_list = Self::_handler(&weak, "change of the windows", |d| d._own_changed());
+        let handler = gtk::Window::toplevels().connect_items_changed(move |windows, position, _, added| {
+            for window in (position..position + added).filter_map(|i| windows.item(i).and_downcast::<gtk::Window>()) {
+                let on_visible = Self::_handler(&weak, "window shown or hidden", |d| d._own_changed());
+                window.connect_visible_notify(move |_| on_visible());
+            }
+            on_list();
+        });
+        self.toplevels_handler.set(Some(handler));
     }
 
     /// Show the window when it is hidden, going up or on another virtual
@@ -86,7 +167,7 @@ impl DropDown {
 
     /// A callback running `run` on the drop-down behind `weak`; when it is
     /// gone, `what` is logged as ignored.
-    fn _handler(weak: &std::rc::Weak<Self>, what: &'static str, run: impl Fn(&Rc<Self>) + 'static) -> impl Fn() + 'static {
+    fn _handler(weak: &Weak<Self>, what: &'static str, run: impl Fn(&Rc<Self>) + 'static) -> impl Fn() + 'static {
         let weak = weak.clone();
         move || match weak.upgrade() {
             Some(drop_down) => run(&drop_down),
@@ -95,9 +176,11 @@ impl DropDown {
     }
 
     /// Ask the machine with `decide` and carry out the answer. The borrow ends
-    /// first, because GTK calls back into the machine.
+    /// first, because GTK calls back into the machine. A show or a hide makes
+    /// a focus loss still pending void; an ignored press does not.
     fn _request(self: &Rc<Self>, decide: impl FnOnce(&mut Machine) -> Effect) {
         let effect = decide(&mut self.machine.borrow_mut());
+        if matches!(effect, Effect::SlideDown | Effect::BringHere | Effect::SlideUp) { self._cancel_focus_timer(); }
         match effect {
             Effect::None => {}
             Effect::SlideDown => self._slide_down(),
@@ -105,6 +188,49 @@ impl DropDown {
             Effect::SlideUp => self._slide_to(0.0),
             Effect::Unmap => self.content.window.set_visible(false),
         }
+    }
+
+    /// The window got or lost the focus: a loss counts only when it lasts.
+    fn _focus_changed(self: &Rc<Self>) {
+        if self.content.window.is_active() { self._cancel_focus_timer() } else { self._start_focus_timer() }
+    }
+
+    /// Check in [`FOCUS_LOSS_DELAY_MS`] whether the window must hide.
+    fn _start_focus_timer(self: &Rc<Self>) {
+        self._cancel_focus_timer();
+        let due = Self::_handler(&Rc::downgrade(self), "focus loss", |d| d._focus_loss_due());
+        self.focus_timer.set(Some(glib::timeout_add_local_once(Duration::from_millis(FOCUS_LOSS_DELAY_MS), due)));
+    }
+
+    /// Forget a pending focus loss.
+    fn _cancel_focus_timer(&self) {
+        if let Some(timer) = self.focus_timer.take() { timer.remove(); }
+    }
+
+    /// The focus has been away long enough: hide, unless something forbids it
+    /// now.
+    fn _focus_loss_due(self: &Rc<Self>) {
+        // It is running: GLib removes it by itself.
+        self.focus_timer.take();
+        let option_on = self.shared.config().drop_down_hide_on_focus_loss;
+        if !may_hide(option_on, self.content.window.is_active(), self.holds.get(), self._has_own_dialogs()) { return; }
+        self._request(|machine| machine.focus_lost(_now_ms()));
+    }
+
+    /// True while a dialog of the window, or of one of its dialogs, is visible.
+    fn _has_own_dialogs(&self) -> bool {
+        let window = self.content.window.upcast_ref();
+        gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast().ok()).any(|other| _is_dialog_of(&other, window))
+    }
+
+    /// Something of ours (an own dialog or a [`Hold`]) may have opened or
+    /// closed; the only place that sees it happen. After the last one the
+    /// focus may already be in another application, and nothing else would
+    /// tell.
+    fn _own_changed(self: &Rc<Self>) {
+        let open = self.holds.get() > 0 || self._has_own_dialogs();
+        if self.own_open.replace(open) == open { return; }
+        if !open && !self.content.window.is_active() { self._start_focus_timer(); }
     }
 
     /// Bring the mapped window to the current virtual desktop and the monitor
@@ -174,6 +300,13 @@ impl DropDown {
         machine.slide_ended();
         drop(machine);
         self.slide.set_position(0.0);
+    }
+}
+
+impl Drop for DropDown {
+    /// Leave the list of the toplevels, which outlives every window.
+    fn drop(&mut self) {
+        if let Some(handler) = self.toplevels_handler.take() { gtk::Window::toplevels().disconnect(handler); }
     }
 }
 
@@ -328,6 +461,150 @@ mod tests {
             drop_down.content.window.destroy();
             assert_eq!(drop_down.machine.borrow().phase(), Phase::Hidden);
             assert_eq!(Rc::strong_count(&drop_down), 1);
+        });
+    }
+
+    /// A small visible dialog for `parent`.
+    fn _dialog(parent: &gtk::Window) -> gtk::Window {
+        let dialog = gtk::Window::builder().transient_for(parent).build();
+        dialog.present();
+        dialog
+    }
+
+    /// Longer than the time after which a focus loss counts.
+    const PAST_FOCUS_LOSS_MS: u64 = FOCUS_LOSS_DELAY_MS + 100;
+
+    /// Show `drop_down`, with the focus and the option to hide on focus loss
+    /// set to `hide`. The test display has no window manager: GTK takes the
+    /// focus by itself, and the pointer goes to a corner because a window
+    /// under it counts as focused when no other one is.
+    fn _show_focused(drop_down: &Rc<DropDown>, hide: bool) {
+        opusdm_ui::with_x11(|x11| Ok(x11.conn().warp_pointer(x11rb::NONE, x11.root(), 0, 0, 0, 0, i16::MAX, i16::MAX)?.check()?)).unwrap();
+        let config = crate::config::TerminalConfig { drop_down_hide_on_focus_loss: hide, ..Default::default() };
+        drop_down.shared.set_config(config);
+        _press(drop_down);
+        assert_eq!(_seen(drop_down), (Phase::Shown, true));
+        pump("the window to get the focus", || drop_down.content.window.is_active());
+    }
+
+    /// Take the focus away from every window and wait until `drop_down` knows.
+    fn _take_focus(drop_down: &DropDown) {
+        use x11rb::protocol::xproto::InputFocus;
+        opusdm_ui::with_x11(|x11| Ok(x11.conn().set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)?.check()?)).unwrap();
+        pump("the window to lose the focus", || !drop_down.content.window.is_active());
+    }
+
+    #[test]
+    fn may_hide_needs_every_condition() {
+        assert!(may_hide(true, false, 0, false));
+        assert!(!may_hide(false, false, 0, false), "the option is off");
+        assert!(!may_hide(true, true, 0, false), "the focus came back");
+        assert!(!may_hide(true, false, 1, false), "a file dialog is open");
+        assert!(!may_hide(true, false, 0, true), "a dialog is open");
+    }
+
+    #[test]
+    fn a_dialog_over_the_drop_down_counts_as_its_own() {
+        _gtk("a_dialog_over_the_drop_down_counts_as_its_own", |drop_down| {
+            drop_down.toggle();
+            assert!(!drop_down._has_own_dialogs());
+            window::open_window(&drop_down.shared, None, Some(&["sleep".to_string(), "30".to_string()]));
+            let other = drop_down.shared.app.windows().into_iter().find(|w| w != &drop_down.content.window).expect("a normal window");
+            let of_other = _dialog(&other);
+            assert!(!drop_down._has_own_dialogs(), "another terminal and its dialog");
+
+            let hidden = gtk::Window::builder().transient_for(&drop_down.content.window).build();
+            assert!(!drop_down._has_own_dialogs(), "not visible yet");
+            hidden.present();
+            assert!(drop_down._has_own_dialogs());
+            let nested = _dialog(&hidden);
+            hidden.set_visible(false);
+            assert!(drop_down._has_own_dialogs(), "the dialog of the dialog");
+            nested.destroy();
+            assert!(!drop_down._has_own_dialogs());
+            for window in [hidden, of_other, other] { window.destroy(); }
+        });
+    }
+
+    #[test]
+    fn a_focus_loss_hides_after_the_delay_unless_the_option_is_off() {
+        _gtk("a_focus_loss_hides_after_the_delay_unless_the_option_is_off", |drop_down| {
+            for hide in [false, true] {
+                _show_focused(&drop_down, hide);
+                _take_focus(&drop_down);
+                assert_eq!(_seen(&drop_down), (Phase::Shown, true), "not at once");
+                run_for(PAST_FOCUS_LOSS_MS);
+                assert_eq!(_seen(&drop_down).1, !hide, "option: {hide}");
+                if !hide { _press(&drop_down); }
+            }
+        });
+    }
+
+    #[test]
+    fn a_toggle_cancels_the_pending_focus_loss() {
+        _gtk("a_toggle_cancels_the_pending_focus_loss", |drop_down| {
+            _show_focused(&drop_down, true);
+            run_for(state::TOGGLE_REPEAT_MS + 10);
+            _take_focus(&drop_down);
+            drop_down.toggle();
+            assert_eq!(_seen(&drop_down), (Phase::Hidden, false));
+            _press(&drop_down);
+            run_for(PAST_FOCUS_LOSS_MS);
+            assert_eq!(_seen(&drop_down), (Phase::Shown, true), "the old loss does not hide the new show");
+        });
+    }
+
+    #[test]
+    fn a_hold_keeps_the_window_until_it_is_dropped() {
+        _gtk("a_hold_keeps_the_window_until_it_is_dropped", |drop_down| {
+            _show_focused(&drop_down, true);
+            let window: gtk::Window = drop_down.content.window.clone().upcast();
+            let (first, second) = (hold(&window).expect("a drop-down"), hold(&window).expect("a drop-down"));
+            _take_focus(&drop_down);
+            drop(first);
+            run_for(PAST_FOCUS_LOSS_MS);
+            assert_eq!(_seen(&drop_down), (Phase::Shown, true), "one is left");
+            // Nothing else reports the focus that went away meanwhile.
+            drop(second);
+            pump("the window to hide", || _seen(&drop_down) == (Phase::Hidden, false));
+        });
+    }
+
+    #[test]
+    fn closing_the_last_own_dialog_counts_as_a_focus_loss() {
+        _gtk("closing_the_last_own_dialog_counts_as_a_focus_loss", |drop_down| {
+            for destroy in [true, false] {
+                // Past the grace time of the focus loss before.
+                run_for(state::FOCUS_TOGGLE_GRACE_MS);
+                _show_focused(&drop_down, true);
+                let dialog = _dialog(drop_down.content.window.upcast_ref());
+                let nested = _dialog(&dialog);
+                _take_focus(&drop_down);
+                nested.destroy();
+                run_for(PAST_FOCUS_LOSS_MS);
+                assert_eq!(_seen(&drop_down), (Phase::Shown, true), "a dialog is left");
+                if destroy { dialog.destroy() } else { dialog.set_visible(false) }
+                pump("the window to hide", || _seen(&drop_down) == (Phase::Hidden, false));
+                dialog.destroy();
+            }
+        });
+    }
+
+    #[test]
+    fn a_hold_is_only_for_the_drop_down_and_may_outlive_it() {
+        _gtk("a_hold_is_only_for_the_drop_down_and_may_outlive_it", |drop_down| {
+            let normal = gtk::Window::new();
+            assert!(hold(&normal).is_none());
+            normal.destroy();
+            let window: gtk::Window = drop_down.content.window.clone().upcast();
+            let held = hold(&window).expect("a drop-down");
+            assert_eq!(Rc::strong_count(&drop_down), 1, "a hold does not own the drop-down");
+            drop_down._start_focus_timer();
+            drop(drop_down);
+            drop(held);
+            assert!(hold(&window).is_none(), "the drop-down is gone");
+            // The timer finds nothing to hide.
+            run_for(PAST_FOCUS_LOSS_MS);
         });
     }
 

@@ -2,7 +2,7 @@
 //! the hotkeys and the actions that work on the focused terminal.
 
 use crate::actions::Action;
-use crate::dropdown::slide::SlideBin;
+use crate::dropdown::{self, slide::SlideBin};
 use crate::layout::{self, Direction, TAB_ROOT_CLASS};
 use crate::pane;
 use crate::shared::Shared;
@@ -366,7 +366,10 @@ fn export_contents(term: &vte4::Terminal) {
     }
     let term = term.clone();
     let parent = window.clone();
+    let hold = dropdown::hold(&window);
     dialog.save(Some(&window), None::<&gio::Cancellable>, move |result| {
+        // Until the end of the answer, cancelled or not.
+        let _hold = hold;
         let Ok(file) = result else { return };
         if let Err(e) = write_contents(&term, &file) {
             let name = file.parse_name();

@@ -71,6 +71,12 @@ impl Shared {
         self.config.borrow().clone()
     }
 
+    /// Store `config` without saving it: a test never writes the user's file.
+    #[cfg(test)]
+    pub fn set_config(&self, config: TerminalConfig) {
+        *self.config.borrow_mut() = config;
+    }
+
     /// Every theme available, presets first.
     pub fn themes(&self) -> Vec<TerminalTheme> {
         self.themes.borrow().clone()
