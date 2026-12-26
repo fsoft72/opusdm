@@ -263,7 +263,9 @@ impl State {
     /// decorated window goes to `_frame_press` (Openbox mousebinds: title
     /// bar buttons, move, double click, window menu, lower, border resize).
     /// Any other press with no active grab focuses what is
-    /// under the pointer (`_click_focus`); with Alt held on a window, the left
+    /// under the pointer (`_click_focus`), which also gets the press if the
+    /// pointer has not moved (`_update_stale_pointer_focus`); with Alt held
+    /// on a window, the left
     /// button starts a `MoveGrab` and the right button a `ResizeGrab` on the
     /// edges of the quadrant the pointer is in: the grab consumes the press
     /// and its release, the client never sees them. A dead drag is
@@ -301,6 +303,7 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         if pressed && !pointer.is_grabbed() {
+            self._update_stale_pointer_focus();
             let location = pointer.current_location();
             match self.under(location) {
                 Some(Under::Frame(window, zone)) => {
@@ -487,8 +490,9 @@ impl State {
         self.windows.get(&wl).map(|info| info.id)
     }
 
-    /// A scroll frame: sent to the surface with the pointer focus; while
-    /// the window menu is open it is dropped (no client scrolls under it).
+    /// A scroll frame: sent to the surface with the pointer focus, brought up
+    /// to date first (`_update_stale_pointer_focus`); while the window menu
+    /// is open it is dropped (no client scrolls under it).
     pub fn pointer_axis(&mut self, frame: AxisFrame) {
         // User activity before anything can consume the event (`idle.rs`).
         self.idle_activity();
@@ -500,8 +504,26 @@ impl State {
             opusdm_ipc::err_log!(LOG_TAG, "pointer axis: the seat has no pointer");
             return;
         };
+        self._update_stale_pointer_focus();
         pointer.axis(self, frame);
         pointer.frame(self);
+    }
+
+    /// Before a press or a scroll: moves the pointer focus to the surface
+    /// under the pointer when something mapped, moved or went away there since
+    /// the last motion. The event would go to what was there before, maybe a
+    /// window nobody sees now. Nothing with a grab (a held button, a menu, a
+    /// drag, a window move), which decides by itself, and nothing when the
+    /// surface is the same, also at another place: no extra motion.
+    fn _update_stale_pointer_focus(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            opusdm_ipc::err_log!(LOG_TAG, "pointer focus: the seat has no pointer");
+            return;
+        };
+        if pointer.is_grabbed() { return; }
+        let under = self.surface_under(pointer.current_location()).map(|hit| hit.surface);
+        if under == pointer.current_focus() { return; }
+        self.refresh_pointer_focus();
     }
 
     /// A key changed. A press of a safety binding (Ctrl+Alt+F1..F12,

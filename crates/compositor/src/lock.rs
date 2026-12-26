@@ -359,10 +359,11 @@ impl State {
 
     /// Sends a pointer motion at the current position (no idle activity:
     /// not user input), so the pointer focus follows what the hit test
-    /// finds now (the locker while locked, the desktop after).
+    /// finds now (the locker while locked, the desktop after; also before a
+    /// press or a scroll, `input.rs`).
     pub fn refresh_pointer_focus(&mut self) {
         let Some(pointer) = self.seat.get_pointer() else {
-            opusdm_ipc::err_log!(LOG_TAG, "lock: the seat has no pointer, pointer focus not refreshed");
+            opusdm_ipc::err_log!(LOG_TAG, "the seat has no pointer, pointer focus not refreshed");
             return;
         };
         let location = pointer.current_location();

@@ -691,6 +691,12 @@ struct ClientApp {
     /// Every `wl_pointer.button` press: the surface with the pointer and the
     /// surface-local position at that moment.
     presses: Vec<(WlSurface, f64, f64)>,
+    /// Surface with the pointer at every `wl_pointer.button` release.
+    releases: Vec<WlSurface>,
+    /// Surface with the pointer at every `wl_pointer.axis`.
+    scrolls: Vec<WlSurface>,
+    /// Number of `wl_pointer` enter, leave and motion events.
+    pointer_moves: usize,
     /// Toplevels that got `xdg_toplevel.close`, by `wl_surface` id.
     close_requests: Vec<ObjectId>,
     /// Foreign-toplevel handles not closed yet, in the order they came.
@@ -828,6 +834,9 @@ impl TestClient {
             mods_depressed: 0,
             pointer: None,
             presses: Vec::new(),
+            releases: Vec::new(),
+            scrolls: Vec::new(),
+            pointer_moves: 0,
             close_requests: Vec::new(),
             foreign: Vec::new(),
             workspaces: Vec::new(),
@@ -1331,6 +1340,21 @@ impl TestClient {
     /// the pointer and the surface-local position at that moment.
     pub fn pointer_presses(&self) -> Vec<(WlSurface, f64, f64)> {
         self.app.presses.clone()
+    }
+
+    /// The surface with the pointer at every button release this client got.
+    pub fn pointer_releases(&self) -> Vec<WlSurface> {
+        self.app.releases.clone()
+    }
+
+    /// The surface with the pointer at every scroll event this client got.
+    pub fn pointer_scrolls(&self) -> Vec<WlSurface> {
+        self.app.scrolls.clone()
+    }
+
+    /// How many pointer enter, leave and motion events this client got.
+    pub fn pointer_moves(&self) -> usize {
+        self.app.pointer_moves
     }
 
     /// Position (relative to the parent's window geometry) and size of the
@@ -2095,7 +2119,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientApp {
     /// Tracks the surface with the pointer and the surface-local position
     /// (enter / motion / leave) and records every button press with them.
     fn event(app: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if matches!(event, wl_pointer::Event::Enter { .. } | wl_pointer::Event::Leave { .. } | wl_pointer::Event::Motion { .. }) {
+            app.pointer_moves += 1;
+        }
         match event {
+            wl_pointer::Event::Axis { .. } => app.scrolls.extend(app.pointer.as_ref().map(|p| p.0.clone())),
             wl_pointer::Event::Enter { surface, surface_x, surface_y, .. } => app.pointer = Some((surface, surface_x, surface_y)),
             wl_pointer::Event::Leave { surface, .. } if app.pointer.as_ref().map(|p| &p.0) == Some(&surface) => app.pointer = None,
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
@@ -2106,6 +2134,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientApp {
             }
             wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => {
                 app.held_buttons.remove(&button);
+                app.releases.extend(app.pointer.as_ref().map(|p| p.0.clone()));
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
                 app.held_buttons.insert(button);

@@ -6,7 +6,9 @@ use std::sync::atomic::Ordering;
 
 use serde::{Serialize, Serializer};
 use serde_json::{json, Map, Value};
+use smithay::backend::input::{Axis, AxisSource};
 use smithay::input::keyboard::{xkb, Keycode, Keysym};
+use smithay::input::pointer::AxisFrame;
 
 use crate::geometry::Rect;
 use crate::state::{State, LOG_TAG};
@@ -219,6 +221,7 @@ fn _run(state: &mut State, req: &Request, from_hub: bool) -> Result<Value, Strin
         "debug/click" => _debug_click(state, _u32(data, "x")?, _u32(data, "y")?).map(|_| json!({})),
         "debug/pointer" => _debug_pointer(state, _f64(data, "x")?, _f64(data, "y")?).map(|_| json!({})),
         "debug/button" => _debug_button(state, _button(data)?, _pressed(data)?).map(|_| json!({})),
+        "debug/wheel" => _debug_wheel(state, _f64(data, "amount")?).map(|_| json!({})),
         "debug/foreign-toplevels" => _debug_foreign_toplevels(state),
         "debug/workspaces" => _debug_workspaces(state),
         "debug/screencopy" => _debug_screencopy(state, data),
@@ -528,6 +531,17 @@ fn _debug_button(state: &mut State, button: u32, pressed: bool) -> Result<(), St
     Ok(())
 }
 
+/// `debug/wheel`: scrolls vertically by `amount` through
+/// `State::pointer_axis`, with no pointer motion, as for real input. Refused
+/// unless the compositor runs with test input (`--headless`).
+fn _debug_wheel(state: &mut State, amount: f64) -> Result<(), String> {
+    if !state.test_input { return Err("debug/wheel is only available with --headless".to_string()); }
+    let time = u32::try_from(state.start_time.elapsed().as_millis()).unwrap_or(u32::MAX);
+    state.pointer_axis(AxisFrame::new(time).source(AxisSource::Wheel).value(Axis::Vertical, amount));
+    opusdm_ipc::debug_log!(LOG_TAG, "debug/wheel by {amount} sent");
+    Ok(())
+}
+
 /// `debug/foreign-toplevels`: how many foreign-toplevel managers and handles
 /// the compositor keeps (the tests check that a dead client leaves none).
 /// Refused unless the compositor runs with test input (`--headless`).
@@ -760,12 +774,14 @@ mod tests {
     }
 
     #[test]
-    fn debug_pointer_and_debug_button_need_test_input() {
+    fn debug_pointer_button_and_wheel_need_test_input() {
         let (_d, mut s) = state(4);
         s.seat.add_pointer();
         assert!(call(&mut s, "debug/pointer", json!({"x": 10, "y": 10}))["error"].is_string());
         assert!(call(&mut s, "debug/button", json!({"button": "left", "state": "press"}))["error"].is_string());
+        assert!(call(&mut s, "debug/wheel", json!({"amount": 15}))["error"].is_string());
         s.test_input = true;
+        assert_eq!(call(&mut s, "debug/wheel", json!({"amount": 15})), json!({"ok": true}));
         assert_eq!(call(&mut s, "debug/pointer", json!({"x": 10.5, "y": -3})), json!({"ok": true}));
         assert_eq!(call(&mut s, "debug/button", json!({"button": "middle", "state": "press"})), json!({"ok": true}));
         assert_eq!(call(&mut s, "debug/button", json!({"button": "middle", "state": "release"})), json!({"ok": true}));

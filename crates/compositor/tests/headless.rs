@@ -7592,3 +7592,172 @@ fn a_new_hub_drops_the_external_count_of_the_old_one() {
     assert_eq!(next_idle(&mut new, IDLE_EVENT_WAIT).as_deref(), Some("dim"));
     drop(old);
 }
+
+/// Scrolls by `amount` through `debug/wheel`, the pointer not moved.
+fn wheel(comp: &Compositor, amount: i64) {
+    let reply = ipc_request(comp, "debug/wheel", json!({"amount": amount}));
+    assert_eq!(reply["ok"], true, "debug/wheel refused: {reply}");
+}
+
+/// Maps an OVERLAY layer 600x400 at the top left corner that takes no
+/// keyboard: it comes under a pointer that does not move.
+fn map_under_the_pointer(c: &mut TestClient) -> common::TestLayer {
+    c.map_layer(Layer::Overlay, Anchor::TOP | Anchor::LEFT, (600, 400), 0, KeyboardInteractivity::None)
+}
+
+#[test]
+fn unmoved_pointer_a_press_goes_to_the_layer_mapped_under_it_and_to_the_window_after_it() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    pointer_to(&comp, 100, 50);
+    let layer = map_under_the_pointer(&mut c);
+    button(&comp, "right", "press");
+    button(&comp, "right", "release");
+    c.roundtrip();
+    assert_eq!(c.pointer_presses(), vec![(layer.wl_surface().clone(), 100.0, 50.0)], "the layer gets the press, the window nothing");
+    assert_eq!(c.pointer_releases(), vec![layer.wl_surface().clone()]);
+    c.hide_layer(&layer);
+    button(&comp, "middle", "press");
+    button(&comp, "middle", "release");
+    c.roundtrip();
+    assert_eq!(c.pointer_presses().len(), 2);
+    assert_eq!(&c.pointer_presses()[1].0, w.wl_surface(), "the layer is gone: the window gets it");
+}
+
+#[test]
+fn unmoved_pointer_the_wheel_goes_to_the_layer_mapped_under_it() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    pointer_to(&comp, 100, 50);
+    let layer = map_under_the_pointer(&mut c);
+    wheel(&comp, 15);
+    c.roundtrip();
+    assert_eq!(c.pointer_scrolls(), vec![layer.wl_surface().clone()], "the layer scrolls, the window does not");
+}
+
+#[test]
+fn unmoved_pointer_with_the_right_focus_gets_no_extra_motion() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    place_400x300(&comp, 1, 0, 0);
+    pointer_to(&comp, 100, 50);
+    // The same surface with another origin is still the right focus.
+    place_400x300(&comp, 1, 20, 10);
+    c.roundtrip();
+    let moves = c.pointer_moves();
+    button(&comp, "left", "press");
+    button(&comp, "left", "release");
+    wheel(&comp, 15);
+    c.roundtrip();
+    assert_eq!((c.pointer_presses().len(), c.pointer_scrolls()), (1, vec![w.wl_surface().clone()]));
+    assert_eq!(c.pointer_moves(), moves, "no enter, leave or motion");
+}
+
+#[test]
+fn unmoved_pointer_a_button_held_on_a_window_keeps_everything_there_until_its_release() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    pointer_to(&comp, 100, 50);
+    button(&comp, "left", "press");
+    let layer = map_under_the_pointer(&mut c);
+    button(&comp, "right", "press");
+    wheel(&comp, 15);
+    button(&comp, "right", "release");
+    button(&comp, "left", "release");
+    c.roundtrip();
+    let window = w.wl_surface().clone();
+    assert!(c.pointer_presses().iter().all(|p| p.0 == window), "{:?}", c.pointer_presses());
+    assert_eq!(c.pointer_presses().len(), 2);
+    assert_eq!(c.pointer_releases(), vec![window.clone(), window.clone()], "a release goes where its press went");
+    assert_eq!(c.pointer_scrolls(), vec![window]);
+    drop(layer);
+}
+
+#[test]
+fn unmoved_pointer_an_open_menu_keeps_its_grab() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let panel = map_panel(&mut c);
+    let _w = c.map_toplevel((400, 300));
+    click(&comp, 960, 20);
+    c.roundtrip();
+    let menu = c.map_popup_grabbed(&panel, Rect { x: 50, y: 10, w: 1, h: 1 }, (200, 200));
+    pointer_to(&comp, 100, 100);
+    c.roundtrip();
+    assert_eq!(c.pointer_focus(), Some(menu.wl_surface().clone()));
+    let before = c.pointer_presses().len();
+    let _layer = map_under_the_pointer(&mut c);
+    button(&comp, "left", "press");
+    button(&comp, "left", "release");
+    wheel(&comp, 15);
+    c.roundtrip();
+    assert!(!c.popup_dismissed(&menu), "the menu stays open");
+    assert_eq!(c.pointer_presses().len(), before + 1);
+    assert_eq!(&c.pointer_presses()[before].0, menu.wl_surface(), "the menu gets the press");
+    assert_eq!(c.pointer_scrolls(), vec![menu.wl_surface().clone()], "and the wheel");
+}
+
+#[test]
+fn unmoved_pointer_a_drag_and_drop_drops_on_the_target_it_entered() {
+    let comp = Compositor::start();
+    let (mut a, wa, mut b, _wb) = drag_setup(&comp);
+    let _icon = a.start_drag(&wa, TEXT_MIME, TEXT);
+    pointer_to(&comp, 1000, 150);
+    assert!(b.wait_dnd_event("enter", SELECTION_TIMEOUT), "{:?}", b.dnd_events());
+    b.dnd_accept(TEXT_MIME);
+    let mut other = TestClient::new(&comp);
+    let _layer = other.map_layer(Layer::Overlay, Anchor::TOP | Anchor::LEFT, (1200, 400), 0, KeyboardInteractivity::None);
+    wheel(&comp, 15);
+    button(&comp, "right", "press");
+    button(&comp, "right", "release");
+    b.roundtrip();
+    assert!(!b.dnd_events().contains(&"leave"), "the drag goes on: {:?}", b.dnd_events());
+    button(&comp, "left", "release");
+    assert!(b.wait_dnd_event("drop", SELECTION_TIMEOUT), "{:?}", b.dnd_events());
+    other.roundtrip();
+    assert!(other.dnd_events().is_empty() && other.pointer_presses().is_empty() && other.pointer_scrolls().is_empty());
+}
+
+#[test]
+fn unmoved_pointer_an_alt_drag_goes_on_over_a_new_layer() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    place_400x300(&comp, 1, 0, 0);
+    pointer_to(&comp, 200, 150);
+    key_state(&comp, "Alt_L", "press");
+    button(&comp, "left", "press");
+    let _layer = map_under_the_pointer(&mut c);
+    wheel(&comp, 15);
+    button(&comp, "right", "press");
+    button(&comp, "right", "release");
+    pointer_to(&comp, 300, 250);
+    pointer_to(&comp, 900, 500);
+    button(&comp, "left", "release");
+    key_state(&comp, "Alt_L", "release");
+    c.roundtrip();
+    assert_eq!(window_rect(&comp, 1).0, (700, 350, 400, 300), "the window followed the pointer to the end");
+    assert!(c.pointer_presses().is_empty(), "no client saw a press of the drag: {:?}", c.pointer_presses());
+}
+
+#[test]
+fn unmoved_pointer_while_locked_a_press_goes_to_the_locker_only() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let mut locker = LockHelper::start(&comp);
+    let window = windows_of_pid(&comp, locker.pid()).first().cloned().expect("the locker window");
+    let mut hub = lock_hub(&comp);
+    lock_enter(&mut hub, locker.pid());
+    pointer_to(&comp, window["geometry"]["x"].as_i64().expect("x") + 10, window["geometry"]["y"].as_i64().expect("y") + 10);
+    let _layer = c.map_layer(Layer::Overlay, Anchor::all(), (0, 0), 0, KeyboardInteractivity::None);
+    button(&comp, "left", "press");
+    button(&comp, "left", "release");
+    wheel(&comp, 15);
+    assert!(locker.wait_state("presses=1"), "the locker gets the press");
+    c.roundtrip();
+    assert_eq!((c.pointer_moves(), c.pointer_presses().len(), c.pointer_scrolls().len()), (0, 0, 0), "the layer gets nothing");
+}
