@@ -421,6 +421,41 @@ fn a_layer_no_longer_exclusive_gives_way_to_a_new_window_and_to_alt_tab() {
     assert_ne!(c.keyboard_focus(), Some(layer.wl_surface().clone()), "Alt+Tab gives the keyboard to a window");
 }
 
+/// Opens a menu of `layer` and closes it, with no input after that (a key held
+/// down for a while): only the housekeeping of the compositor sees it.
+fn open_and_close_menu(c: &mut TestClient, layer: &common::TestLayer, frames: &common::TestWindow) {
+    let menu = c.map_popup_grabbed(layer, Rect { x: 10, y: 10, w: 1, h: 1 }, (200, 150));
+    c.destroy_popup(menu);
+    assert!(c.wait_frame(frames, Duration::from_secs(2)), "no housekeeping tick after the menu went");
+    c.roundtrip();
+}
+
+#[test]
+fn a_closed_menu_of_a_layer_no_longer_exclusive_gives_it_the_keyboard_back() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    // The menu needs the serial of an input event.
+    click(&comp, 300, 40);
+    c.roundtrip();
+    open_and_close_menu(&mut c, &layer, &w);
+    assert_eq!(c.keyboard_focus(), Some(layer.wl_surface().clone()));
+}
+
+#[test]
+fn a_closed_menu_of_an_on_demand_panel_gives_the_keyboard_to_the_window() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let panel = map_panel(&mut c);
+    let w = c.map_toplevel((400, 300));
+    click(&comp, 960, 20);
+    c.roundtrip();
+    assert_eq!(c.keyboard_focus(), Some(panel.wl_surface().clone()));
+    open_and_close_menu(&mut c, &panel, &w);
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()));
+}
+
 #[test]
 fn a_hidden_layer_no_longer_exclusive_gives_the_keyboard_back_and_takes_it_again() {
     let comp = Compositor::start();

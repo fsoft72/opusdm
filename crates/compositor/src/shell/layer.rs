@@ -44,6 +44,10 @@ use crate::state::{State, LOG_TAG};
 /// buffer, until it is hidden by a null buffer.
 struct LayerShown(Cell<bool>);
 
+/// Mark in the user data of a layer surface: true while it is on demand after
+/// having been exclusive, so it kept the keyboard ([`_end_exclusive_keyboard`]).
+struct KeyboardKept(Cell<bool>);
+
 /// A layer surface hidden by a null buffer (its role kept) and the name of
 /// the output whose layer map it left (it maps there again).
 #[derive(Debug, Clone)]
@@ -201,6 +205,32 @@ fn _end_exclusive_keyboard(state: &mut State, layer: &LayerSurface) {
     }
     opusdm_ipc::debug_log!(LOG_TAG, "layer {} is on demand now: not exclusive any more, it keeps the keyboard", surface.id());
     state.exclusive_layer = None;
+    _set_keyboard_kept(layer, true);
+}
+
+/// Records whether `layer` is on demand after having been exclusive.
+fn _set_keyboard_kept(layer: &LayerSurface, kept: bool) {
+    layer.user_data().insert_if_missing(|| KeyboardKept(Cell::new(false)));
+    match layer.user_data().get::<KeyboardKept>() {
+        Some(mark) => mark.0.set(kept),
+        None => opusdm_ipc::err_log!(LOG_TAG, "layer {}: keyboard mark not stored", layer.wl_surface().id()),
+    }
+}
+
+/// The owner of the menu that held the keyboard and is gone, when it is a
+/// mapped layer on demand after having been exclusive: the keyboard goes back
+/// to it and not to the topmost window, as after a menu of a window or of an
+/// exclusive layer. `None` for any other owner (the panel), for no menu and
+/// while an exclusive layer holds the keyboard.
+pub fn menu_owner_with_keyboard(state: &State) -> Option<WlSurface> {
+    if state.exclusive_layer.is_some() { return None; }
+    let root = state.seat.get_keyboard()?.grab_start_data()?.focus?;
+    let output = state.layer_output(&root)?;
+    let map = layer_map_for_output(&output);
+    let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+    let kept = layer.user_data().get::<KeyboardKept>().is_some_and(|mark| mark.0.get());
+    let on_demand = layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand;
+    (kept && on_demand).then_some(root)
 }
 
 /// True once the initial configure of the layer surface `surface` was sent;
@@ -347,6 +377,7 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
         _end_popup_grabs_for(state, surface);
         state.close_window_menu("an exclusive keyboard layer mapped");
         state.exclusive_layer = Some(surface.clone());
+        _set_keyboard_kept(&layer, false);
         state.focus_layer(surface);
     } else if !exclusive && holds {
         _end_exclusive_keyboard(state, &layer);

@@ -948,9 +948,10 @@ impl State {
     /// input serials of disconnected clients (`prune_last_input`), drops
     /// the switcher entries of the windows that are gone (closing it under an
     /// exclusive keyboard layer) and moves a dead keyboard focus to the top
-    /// window. Shown X11 windows moved in the space are configured in X
-    /// (`x11_sync_geometry`). The idle timers and the inhibit state are
-    /// checked (`idle_tick`), and the lock mode (`lock_tick`).
+    /// window, or to the layer whose menu it was
+    /// (`menu_owner_with_keyboard`). Shown X11 windows moved in the space are
+    /// configured in X (`x11_sync_geometry`). The idle timers and the inhibit
+    /// state are checked (`idle_tick`), and the lock mode (`lock_tick`).
     pub fn refresh(&mut self) {
         self.space.refresh();
         self.x11_sync_geometry();
@@ -995,7 +996,10 @@ impl State {
         };
         if keyboard.current_focus().is_some_and(|f| !f.alive()) {
             opusdm_ipc::debug_log!(LOG_TAG, "keyboard focus on a dead surface, refocusing");
-            self.focus_topmost();
+            match crate::shell::layer::menu_owner_with_keyboard(self) {
+                Some(layer) => self.focus_layer(&layer),
+                None => self.focus_topmost(),
+            }
         }
     }
 }
