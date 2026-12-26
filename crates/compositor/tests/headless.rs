@@ -393,6 +393,44 @@ fn an_exclusive_layer_that_becomes_on_demand_keeps_the_keyboard() {
 }
 
 #[test]
+fn an_exclusive_layer_that_becomes_on_demand_under_the_windows_gives_the_keyboard_back() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let layer = c.map_layer(Layer::Overlay, Anchor::empty(), (600, 80), 0, KeyboardInteractivity::Exclusive);
+    assert!(c.wait_keyboard_focus(&layer, Duration::from_secs(2)));
+    c.set_layer_and_keyboard(&layer, Layer::Bottom, KeyboardInteractivity::OnDemand);
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()), "the windows may cover the layer now");
+}
+
+#[test]
+fn an_exclusive_layer_that_becomes_on_demand_from_overlay_to_top_keeps_the_keyboard() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _w = c.map_toplevel((400, 300));
+    let layer = c.map_layer(Layer::Overlay, Anchor::empty(), (600, 80), 0, KeyboardInteractivity::Exclusive);
+    assert!(c.wait_keyboard_focus(&layer, Duration::from_secs(2)));
+    c.set_layer_and_keyboard(&layer, Layer::Top, KeyboardInteractivity::OnDemand);
+    assert_eq!(c.keyboard_focus(), Some(layer.wl_surface().clone()));
+}
+
+#[test]
+fn a_layer_no_longer_exclusive_whose_client_dies_gives_the_keyboard_to_the_topmost_window() {
+    let comp = Compositor::start();
+    let mut app = TestClient::new(&comp);
+    let _a = app.map_toplevel((400, 300));
+    let b = app.map_toplevel((400, 300));
+    let mut terminal = TestClient::new(&comp);
+    let layer = map_drop_down(&mut terminal);
+    assert_eq!(terminal.keyboard_focus(), Some(layer.wl_surface().clone()));
+    app.roundtrip();
+    assert_eq!(app.keyboard_focus(), None);
+    drop(layer);
+    drop(terminal); // killed with the keyboard on its layer
+    assert!(app.wait_keyboard_focus(&b, Duration::from_secs(2)), "the topmost window gets the keyboard");
+}
+
+#[test]
 fn an_exclusive_layer_that_becomes_none_gives_the_keyboard_back() {
     let comp = Compositor::start();
     let mut c = TestClient::new(&comp);
@@ -1911,6 +1949,39 @@ fn alt_f4_closes_the_layer_no_longer_exclusive_and_not_the_window_below() {
     assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
     key(&comp, "Alt+F4");
     assert!(c.wait_close_request(&w, Duration::from_secs(2)));
+}
+
+#[test]
+fn alt_f4_with_the_menu_of_a_layer_no_longer_exclusive_open_does_not_close_the_window_below() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    // The menu needs the serial of an input event.
+    click(&comp, 300, 40);
+    c.roundtrip();
+    let menu = c.map_popup_grabbed(&layer, Rect { x: 10, y: 10, w: 1, h: 1 }, (200, 150));
+    assert_eq!(c.keyboard_focus(), Some(menu.wl_surface().clone()), "the menu has the keyboard");
+    key(&comp, "Alt+F4");
+    assert!(!c.wait_close_request(&w, Duration::from_millis(300)), "the window below is not closed");
+    assert!(c.layer_closed(&layer), "the owner of the menu is asked to close");
+}
+
+#[test]
+fn a_layer_mapped_again_as_on_demand_does_not_count_as_having_been_exclusive() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    c.hide_layer(&layer);
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)));
+    assert!(c.show_layer_again(&layer));
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()), "on demand, it takes no keyboard at the map");
+    click(&comp, 300, 40);
+    assert!(c.wait_keyboard_focus(&layer, Duration::from_secs(2)));
+    key(&comp, "Alt+F4");
+    assert!(c.wait_close_request(&w, Duration::from_secs(2)), "as with a panel, the active window is closed");
+    assert!(!c.layer_closed(&layer));
 }
 
 #[test]

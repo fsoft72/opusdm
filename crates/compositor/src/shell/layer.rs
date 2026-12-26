@@ -185,21 +185,28 @@ fn _clear_roleless_anchor(surface: &WlSurface, layer: Layer) {
     });
 }
 
+/// True when `layer` is over the windows (TOP and OVERLAY).
+fn _is_over_windows(layer: &LayerSurface) -> bool {
+    matches!(layer.layer(), Layer::Top | Layer::Overlay)
+}
+
 /// True when `layer` asks for the keyboard exclusively on a layer where that
-/// is honoured (TOP and OVERLAY).
+/// is honoured (over the windows).
 fn _wants_exclusive_keyboard(layer: &LayerSurface) -> bool {
     let exclusive = layer.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive;
-    exclusive && matches!(layer.layer(), Layer::Top | Layer::Overlay)
+    exclusive && _is_over_windows(layer)
 }
 
 /// Ends the exclusive keyboard of the mapped layer `layer`, which holds it but
-/// may not have it any more. A layer that became OnDemand keeps the keyboard
-/// until something else takes it, as if it had been clicked (the drop-down
-/// terminal: OnDemand alone gives it no keyboard when it maps). In every other
-/// case the keyboard goes back to the topmost window.
+/// may not have it any more. A layer that became OnDemand and is still over the
+/// windows keeps the keyboard until something else takes it, as if it had been
+/// clicked (the drop-down terminal: OnDemand alone gives it no keyboard when it
+/// maps). In every other case the keyboard goes back to the topmost window: a
+/// layer under the windows may not be seen.
 fn _end_exclusive_keyboard(state: &mut State, layer: &LayerSurface) {
     let surface = layer.wl_surface();
-    if layer.cached_state().keyboard_interactivity != KeyboardInteractivity::OnDemand {
+    let on_demand = layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand;
+    if !on_demand || !_is_over_windows(layer) {
         _release_keyboard(state, surface);
         return;
     }
@@ -331,8 +338,9 @@ fn _map_hidden_again(state: &mut State, surface: &WlSurface) {
 /// role kept, as an xdg toplevel is unmapped: out of the layer map (its
 /// exclusive zone goes), parked in `hidden_layers`, its initial configure
 /// marked as not sent (the protocol asks the client for a new initial
-/// commit, answered with a configure), its keyboard given back. `output`
-/// is its output, `before` the usable areas before the commit.
+/// commit, answered with a configure), its keyboard given back and no longer
+/// counted as kept. `output` is its output, `before` the usable areas before
+/// the commit.
 fn _hide_layer(state: &mut State, layer: &LayerSurface, output: &Output, before: &[(String, Rect)]) {
     let surface = layer.wl_surface().clone();
     layer_map_for_output(output).unmap_layer(layer);
@@ -346,6 +354,7 @@ fn _hide_layer(state: &mut State, layer: &LayerSurface, output: &Output, before:
         opusdm_ipc::err_log!(LOG_TAG, "hidden layer {}: no layer surface data, initial configure not reset", surface.id());
     }
     _set_shown(layer, false);
+    _set_keyboard_kept(layer, false);
     state.hidden_layers.push(HiddenLayer { layer: layer.clone(), output: output.name() });
     opusdm_ipc::debug_log!(LOG_TAG, "layer {} hidden by a null buffer, out of the layer map", surface.id());
     state.usable_area_changed(before);

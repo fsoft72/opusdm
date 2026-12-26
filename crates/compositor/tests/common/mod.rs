@@ -1196,6 +1196,12 @@ impl TestClient {
         self.queue.roundtrip(&mut self.app).map(|_| ()).map_err(|e| e.to_string())
     }
 
+    /// Changes the layer and the keyboard mode of the mapped `l` in one commit.
+    pub fn set_layer_and_keyboard(&mut self, l: &TestLayer, to: Layer, keyboard: KeyboardInteractivity) {
+        l.layer.set_layer(to);
+        self.set_layer_keyboard(l, keyboard);
+    }
+
     /// Changes the keyboard interactivity of the mapped layer surface `l`,
     /// commits and waits until the compositor has handled it.
     pub fn set_layer_keyboard(&mut self, l: &TestLayer, keyboard: KeyboardInteractivity) {
