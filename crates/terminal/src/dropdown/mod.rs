@@ -263,7 +263,9 @@ impl DropDown {
         if open { return self.dialog_left_ms.set(None); }
         // Presenting a hidden window would show it.
         if self.content.window.is_active() || !matches!(self.machine.borrow().phase(), Phase::Showing | Phase::Shown) { return; }
-        if _is_focus_due_back(self.dialog_left_ms.get(), _now_ms(), hold_ended) { self.content.window.present(); }
+        let due_back = _is_focus_due_back(self.dialog_left_ms.get(), _now_ms(), hold_ended);
+        // From another virtual desktop it would pull the user, or itself, over.
+        if due_back && !place::on_another_desktop(&self.content.window) { self.content.window.present(); }
         self._start_focus_timer_later();
     }
 
@@ -732,6 +734,29 @@ mod tests {
             let after_second = _seen(&drop_down);
             set(None, "_NET_CURRENT_DESKTOP", None);
             assert_eq!((after_first, after_second), ((Phase::Shown, true), (Phase::Hidden, false)));
+        });
+    }
+
+    #[test]
+    fn a_dialog_closed_on_another_desktop_does_not_present_the_window() {
+        _gtk("a_dialog_closed_on_another_desktop_does_not_present_the_window", |drop_down| {
+            // The option off: with it on the window hides, and nothing is left to see.
+            _show_focused(&drop_down, false);
+            let window: gtk::Window = drop_down.content.window.clone().upcast();
+            let xid = opusdm_ui::x11_window_id(&window).expect("an X11 window");
+            let set_current = |value| opusdm_ui::with_x11(|x11| x11.set_cardinal(x11.root(), "_NET_CURRENT_DESKTOP", value)).unwrap();
+            opusdm_ui::with_x11(|x11| x11.set_cardinal(xid, "_NET_WM_DESKTOP", Some(0))).unwrap();
+            for (current, active) in [(1, false), (0, true)] {
+                set_current(Some(current));
+                let held = hold(&window).expect("a drop-down");
+                _take_focus(&drop_down);
+                drop(held);
+                run_for(PAST_FOCUS_LOSS_MS);
+                let seen = (_seen(&drop_down), window.is_active());
+                if seen != ((Phase::Shown, true), active) { set_current(None); }
+                assert_eq!(seen, ((Phase::Shown, true), active), "current desktop: {current}");
+            }
+            set_current(None);
         });
     }
 }
