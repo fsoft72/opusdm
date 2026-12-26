@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 /// Name of the log file, in the OpusDM state directory.
@@ -17,6 +17,9 @@ const OLD_FILE: &str = "drop-down.log.1";
 /// Size over which the log file starts again.
 const MAX_BYTES: u64 = 1024 * 1024;
 
+/// Permissions of the log file and of its copy: the owner only.
+const PRIVATE: u32 = 0o600;
+
 /// Send stderr to the log file when it is discarded; a terminal, a pipe or a
 /// file is left alone. A failure is logged and the program goes on.
 pub fn keep_stderr() {
@@ -25,14 +28,17 @@ pub fn keep_stderr() {
     }
 }
 
-/// Point stderr at the log file in `dir` when it is `/dev/null`. The file only
-/// starts again after that, so a failure to do it is in the log.
+/// Point stderr at the log file in `dir` when it is `/dev/null`. The file is
+/// made private and starts again only after that, so a failure is in the log.
 fn _redirect(dir: &Path) -> io::Result<()> {
     let stderr = io::stderr();
     if !_is_dev_null(stderr.as_fd())? { return Ok(()); }
     let file = _open(dir)?;
     // SAFETY: both descriptors are open; dup2 only replaces the second one.
     if unsafe { libc::dup2(file.as_raw_fd(), stderr.as_raw_fd()) } < 0 { return Err(io::Error::last_os_error()); }
+    if let Err(e) = _keep_private(dir) {
+        opusdm_ipc::err_log!("opusdm-terminal", "drop-down: other users may read {FILE} or {OLD_FILE}, cannot change the permissions: {e}");
+    }
     if let Err(e) = _start_again(&file, dir) {
         opusdm_ipc::err_log!("opusdm-terminal", "drop-down: cannot copy {FILE} to {OLD_FILE}, it goes on growing: {e}");
     }
@@ -48,11 +54,24 @@ fn _is_dev_null(fd: BorrowedFd) -> io::Result<bool> {
 /// Open the log file in `dir` for appending; both are created when missing.
 fn _open(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir)?;
-    File::options().create(true).append(true).open(dir.join(FILE))
+    File::options().create(true).append(true).mode(PRIVATE).open(dir.join(FILE))
+}
+
+/// Make the log file of `dir` and its copy readable by the owner only, also
+/// when they were created with wider permissions; a missing one is skipped.
+fn _keep_private(dir: &Path) -> io::Result<()> {
+    for name in [FILE, OLD_FILE] {
+        match fs::set_permissions(dir.join(name), fs::Permissions::from_mode(PRIVATE)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Copy the log `file` of `dir` to [`OLD_FILE`] and empty it when it is over
-/// [`MAX_BYTES`]; it is left as it is when the copy fails. It is not renamed:
+/// [`MAX_BYTES`]; it is left as it is when the copy fails. The copy gets the
+/// permissions of the log. It is not renamed:
 /// the resident process has it open and must go on writing to it when a later
 /// launch does this.
 fn _start_again(file: &File, dir: &Path) -> io::Result<()> {
@@ -96,6 +115,37 @@ mod tests {
         second.write_all(b"second\n").unwrap();
         resident.write_all(b"resident\n").unwrap();
         assert_eq!(fs::read_to_string(&log).unwrap(), "second\nresident\n", "both still write to the new file");
+    }
+
+    /// The permission bits of `path`.
+    fn _mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn a_new_log_and_its_copy_are_for_the_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, old) = (dir.path().join(FILE), dir.path().join(OLD_FILE));
+        let mut file = _open(dir.path()).unwrap();
+        assert_eq!(_mode(&log), 0o600);
+        _keep_private(dir.path()).unwrap();
+        assert!(!old.exists(), "a missing copy is not an error and is not created");
+        file.write_all(&vec![b'a'; MAX_BYTES as usize + 1]).unwrap();
+        _start_again(&file, dir.path()).unwrap();
+        assert_eq!((_mode(&log), _mode(&old)), (0o600, 0o600));
+    }
+
+    #[test]
+    fn files_with_wider_permissions_become_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, old) = (dir.path().join(FILE), dir.path().join(OLD_FILE));
+        for path in [&log, &old] {
+            fs::write(path, "older").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        _keep_private(dir.path()).unwrap();
+        assert_eq!((_mode(&log), _mode(&old)), (0o600, 0o600));
+        assert_eq!(fs::read_to_string(&log).unwrap(), "older");
     }
 
     #[test]
