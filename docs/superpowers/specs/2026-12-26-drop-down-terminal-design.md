@@ -1,6 +1,6 @@
 # Drop-down terminal - design
 
-Status: waiting for the owner's approval.
+Status: approved by the owner on 2026-12-26.
 
 ## Intent
 
@@ -52,9 +52,8 @@ The rest was proposed in the conversation, or is a call made here (marked *).
 
 - **Placement:** top of the monitor, full width, half height, above the other
   windows, on the current desktop, not in the task list*. It stays clear of a
-  top panel*. X11: the monitor under the pointer. Native: the monitor the
-  compositor picks (the focused one)*, because a client cannot ask where the
-  pointer is.
+  top panel*. X11: the monitor under the pointer. Native: no monitor is asked
+  for, and the compositor uses the one under the pointer too.
 - **Toggle:** visible -> hide; hidden -> show and focus the last used terminal.
 - **Animation:** about 150 ms* in both directions. The window itself does not
   move: it is transparent, already at its final place and size, and the content

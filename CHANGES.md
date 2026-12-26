@@ -1,7 +1,7 @@
 # Changes
 
 ## 2026-12-26
-- Docs: design of the drop-down terminal (`docs/superpowers/specs/2026-12-26-drop-down-terminal-design.md`), waiting for the owner's approval. No code changed.
+- Docs: design of the drop-down terminal (`docs/superpowers/specs/2026-12-26-drop-down-terminal-design.md`), approved, and its implementation plan (`docs/superpowers/plans/2026-12-26-drop-down-terminal.md`). No code changed.
 
 ## 2026-12-24
 - Panel, CPU monitor: a yellow line with the GPU temperature (meter and details graph, same scale and 20 degree offset as the red one). New `panel/src/gpu_temp.rs`: NVIDIA through NVML loaded at run time (`libloading`), AMD through the `amdgpu` hwmon sensor, on the `/proc` worker thread. To spare the battery a GPU is read only while powered and either unable to sleep (display connected to it, or runtime power management off) or with the CPU details open; a suspended GPU is never woken, and the NVML session is closed when no GPU is to be read. So on a laptop with nothing connected to the GPU the line shows only while the details are open. The NVML session lives in a process-wide static. Checked: 208 panel tests (new: which GPUs may be read), clippy (nothing on the panel), release build, and in Xephyr on an RTX 4090 laptop with a monitor on HDMI: red and yellow lines and numbers on the meter, `CPU / GPU` in the popup. The GPU number is at the bottom left of the meter (yellow). NOT verified: a laptop with no display on the GPU (tests only; whether it then sleeps), a suspended GPU, AMD hardware, a machine without NVML, the live session (`live-update.sh`, needs sudo).
