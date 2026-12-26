@@ -644,11 +644,17 @@ fn _migrate_hotkey(hotkeys: &mut Vec<Hotkey>, functions: &mut Vec<crate::functio
     if functions.iter().any(|f| f.id == id) {
         return false;
     }
-    let Ok(combo) = parse_key(key) else { return false };
+    let Ok(combo) = parse_key(key) else {
+        crate::err_log!("opusdm", "cannot add the default hotkey {key} for {id}: the key is not valid");
+        return false;
+    };
     if hotkeys.iter().any(|h| parse_key(&h.key).is_ok_and(|k| k.identity() == combo.identity())) {
         return false;
     }
-    let Some(function) = default_desktop_functions().into_iter().find(|f| f.id == id) else { return false };
+    let Some(function) = default_desktop_functions().into_iter().find(|f| f.id == id) else {
+        crate::err_log!("opusdm", "cannot add the default hotkey {key}: there is no default function {id}");
+        return false;
+    };
     functions.push(function);
     hotkeys.push(Hotkey { key: key.into(), function: id.into(), global: true });
     true
@@ -677,6 +683,7 @@ fn _migrate_hotkey_in(dir: &Path, functions_file: &Path, id: &str, key: &str) ->
     if !_migrate_hotkey(&mut hotkeys, &mut functions, id, key) {
         return false;
     }
+    // If only the second save fails, the function exists and the next start does not add the hotkey.
     let written = save_json(functions_file, &functions).and_then(|()| save_json(&hotkeys_file, &hotkeys));
     if let Err(e) = &written {
         crate::err_log!("opusdm", "cannot add the {key} hotkey to {}: {e}", hotkeys_file.display());
