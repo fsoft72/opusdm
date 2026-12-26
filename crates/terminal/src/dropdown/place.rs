@@ -1,10 +1,11 @@
-//! Where the drop-down window goes and what the X11 window manager is told
-//! about it. On another window system it is not placed yet.
+//! Where the drop-down window goes: what the X11 window manager is told about
+//! it, and its layer surface on Wayland.
 
 use gtk4 as gtk;
 use gtk::gdk;
 use gtk::prelude::*;
 use opusdm_ipc::{PanelPosition, PANEL_HEIGHT};
+use opusdm_ui::layer::{self, Anchors, KeyboardMode, Layer, LayerSpec};
 use opusdm_ui::MonitorRect;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
 
@@ -14,6 +15,9 @@ const TAG: &str = "opusdm-terminal";
 /// Property marking the drop-down window, so `picom.conf` can leave out its
 /// shadow and fade: they would show around the area still see-through.
 const MARK: &str = "_OPUSDM_DROP_DOWN";
+
+/// Name of the layer surface for the compositor.
+const NAMESPACE: &str = "opusdm-drop-down";
 
 /// EWMH states of the window: above the others, not in the task list or pager.
 const STATES: [&str; 3] = ["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER"];
@@ -28,12 +32,10 @@ pub fn geometry(monitor: MonitorRect, panel: PanelPosition) -> (i32, i32, i32, i
 
 /// The [`geometry`] for the monitor under the pointer and the panel of the
 /// current settings. The first monitor when the pointer is on none (logged);
-/// `None` with no monitor at all (logged) or outside X11.
+/// `None` with no monitor at all (logged) or outside X11, where the
+/// compositor places the window.
 pub fn current_geometry(window: &gtk::ApplicationWindow) -> Option<MonitorRect> {
-    if !opusdm_ipc::session::is_x11() {
-        opusdm_ipc::debug_log!(TAG, "drop-down: not an X11 session, the window is not placed");
-        return None;
-    }
+    if !opusdm_ipc::session::is_x11() { return None; }
     let monitors = opusdm_ui::list_monitors(&gtk::prelude::WidgetExt::display(window));
     let monitor = _pointer().and_then(|point| _monitor_at(point, &monitors)).or_else(|| {
         opusdm_ipc::err_log!(TAG, "drop-down: no monitor under the pointer, using the first one");
@@ -140,6 +142,55 @@ fn _xid(window: &gtk::ApplicationWindow) -> Option<u32> {
     xid
 }
 
+/// The window as a layer surface: from the left to the right edge at the top
+/// of the monitor the compositor picks (the one under the pointer), clear of a
+/// top panel. The height is the one of the window (see [`fit_layer`]).
+pub fn layer_spec(keyboard: KeyboardMode, layer: Layer) -> LayerSpec {
+    let anchors = Anchors { top: true, left: true, right: true, ..Anchors::default() };
+    LayerSpec::new(layer, NAMESPACE).anchors(anchors).keyboard(keyboard)
+}
+
+/// On Wayland, make the not yet realized `window` a layer surface with a first
+/// height. A compositor without the layer shell gets a normal window (logged).
+pub fn init_layer(window: &gtk::ApplicationWindow) {
+    if !opusdm_ipc::session::is_wayland() { return; }
+    if !layer::init(window, &layer_spec(KeyboardMode::Exclusive, Layer::Top)) {
+        opusdm_ipc::err_log!(TAG, "drop-down: no layer shell, it is a normal window placed by the compositor");
+        return;
+    }
+    let monitors = gtk::prelude::WidgetExt::display(window).monitors();
+    match monitors.item(0).and_downcast::<gdk::Monitor>() {
+        Some(monitor) => fit_layer(window, &monitor),
+        None => opusdm_ipc::err_log!(TAG, "drop-down: no monitor found, the window has its default height"),
+    }
+    // The compositor tells the monitor only once the surface is on it.
+    let weak = window.downgrade();
+    window.connect_realize(move |window| {
+        let Some(surface) = window.surface() else {
+            opusdm_ipc::err_log!(TAG, "drop-down: no surface, the height does not follow the monitor");
+            return;
+        };
+        let weak = weak.clone();
+        surface.connect_enter_monitor(move |_, monitor| match weak.upgrade() {
+            Some(window) => fit_layer(&window, monitor),
+            None => opusdm_ipc::err_log!(TAG, "drop-down: monitor change ignored, the window is gone"),
+        });
+    });
+}
+
+/// Make the layer `window` half as high as `monitor`; the width comes from the
+/// compositor.
+fn fit_layer(window: &gtk::ApplicationWindow, monitor: &gdk::Monitor) {
+    let area = monitor.geometry();
+    window.set_default_size(area.width(), area.height() / 2);
+}
+
+/// Change the keyboard mode and the layer of `window`; nothing when it is not
+/// a layer surface.
+pub fn update_layer(window: &gtk::ApplicationWindow, keyboard: KeyboardMode, layer: Layer) {
+    layer::update(window, &layer_spec(keyboard, layer));
+}
+
 /// True when the window can be see-through, which the slide needs: a
 /// compositor runs and windows have an alpha channel. A failed check is
 /// logged and counts as no compositor.
@@ -155,12 +206,22 @@ pub fn see_through(window: &gtk::ApplicationWindow) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opusdm_ui::layer::{Exclusive, Margins};
     use std::io::Write;
 
     #[test]
     fn the_window_is_half_the_monitor_under_a_top_panel() {
         assert_eq!(geometry((1920, 0, 1280, 1024), PanelPosition::Top), (1920, 40, 1280, 512));
         assert_eq!(geometry((0, 0, 1920, 1080), PanelPosition::Bottom), (0, 0, 1920, 540));
+    }
+
+    #[test]
+    fn the_layer_spec_spans_the_top_edge() {
+        let spec = layer_spec(KeyboardMode::Exclusive, Layer::Bottom);
+        assert_eq!((spec.keyboard, spec.layer, spec.namespace), (KeyboardMode::Exclusive, Layer::Bottom, "opusdm-drop-down"));
+        assert_eq!(spec.anchors, Anchors { top: true, right: true, bottom: false, left: true });
+        assert_eq!((spec.exclusive, spec.margins), (Exclusive::None, Margins::default()), "clear of the panel, reserving nothing");
+        assert_eq!(spec.monitor, None, "the compositor uses the one under the pointer");
     }
 
     #[test]

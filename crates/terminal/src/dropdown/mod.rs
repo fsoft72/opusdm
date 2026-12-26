@@ -59,6 +59,7 @@ impl DropDown {
             let on_empty = Self::_handler(weak, "last tab closed", |d| d._request(Machine::hide));
             let content = window::build_window(shared, move |_| on_empty());
             content.window.set_decorated(false);
+            place::init_layer(&content.window);
             content.window.add_css_class("opusdm-drop-down");
             content.root.add_css_class("opusdm-drop-down-content");
             let slide = SlideBin::new(&content.root);
@@ -146,7 +147,7 @@ impl DropDown {
         }
         // Also when mapped: it asks for the focus with the startup id of the
         // launch that toggled.
-        window.present();
+        self._ask_focus();
         if map { self._keep_placed(); }
         self._slide_to(1.0);
         window::focus_current_tab(&self.shared, notebook);

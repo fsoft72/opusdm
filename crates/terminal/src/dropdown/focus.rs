@@ -6,6 +6,7 @@ use super::{_now_ms, place, DropDown, TAG};
 use gtk4 as gtk;
 use gtk::glib;
 use gtk::prelude::*;
+use opusdm_ui::layer::{KeyboardMode, Layer};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -120,7 +121,26 @@ impl DropDown {
 
     /// The window got or lost the focus: a loss counts only when it lasts.
     pub(super) fn _focus_changed(self: &Rc<Self>) {
-        if self.content.window.is_active() { self._cancel_focus_timer() } else { self._start_focus_timer() }
+        if !self.content.window.is_active() { return self._start_focus_timer(); }
+        self._cancel_focus_timer();
+        self._set_keyboard(KeyboardMode::OnDemand);
+    }
+
+    /// Show the window if needed and ask for the focus. A layer surface gets
+    /// it only by being exclusive, until [`DropDown::_focus_changed`] sees it;
+    /// with the focus already there nothing would end that.
+    pub(super) fn _ask_focus(&self) {
+        let window = &self.content.window;
+        if !window.is_visible() || !window.is_active() { self._set_keyboard(KeyboardMode::Exclusive); }
+        window.present();
+    }
+
+    /// Set the keyboard mode of a layer surface, and its layer: under the
+    /// normal windows while something of ours is open, because a dialog is one
+    /// of them. Nothing on X11.
+    fn _set_keyboard(&self, keyboard: KeyboardMode) {
+        let layer = if self.focus.own_open.get() { Layer::Bottom } else { Layer::Top };
+        place::update_layer(&self.content.window, keyboard, layer);
     }
 
     /// Check in [`FOCUS_LOSS_DELAY_MS`] whether the window must hide.
@@ -170,12 +190,13 @@ impl DropDown {
     fn _own_changed(self: &Rc<Self>, hold_ended: bool) {
         let open = self.focus.holds.get() > 0 || self._has_own_dialogs();
         if self.focus.own_open.replace(open) == open { return; }
+        self._set_keyboard(KeyboardMode::OnDemand);
         if open { return self.focus.dialog_left_ms.set(None); }
         // Presenting a hidden window would show it.
         if self.content.window.is_active() || !matches!(self.machine.borrow().phase(), Phase::Showing | Phase::Shown) { return; }
         let due_back = _is_focus_due_back(self.focus.dialog_left_ms.get(), _now_ms(), hold_ended);
         // From another virtual desktop it would pull the user, or itself, over.
-        if due_back && !place::on_another_desktop(&self.content.window) { self.content.window.present(); }
+        if due_back && !place::on_another_desktop(&self.content.window) { self._ask_focus(); }
         self._start_focus_timer_later();
     }
 
