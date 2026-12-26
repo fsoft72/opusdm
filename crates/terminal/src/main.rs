@@ -6,6 +6,7 @@ mod actions;
 mod agent;
 mod cli;
 mod config;
+mod dropdown;
 #[cfg(test)]
 mod gtk_test;
 mod layout;
