@@ -164,7 +164,9 @@ impl SlideBin {
     /// running slide is replaced: its `on_end` is never called. `on_end` is
     /// called once, when `target` is reached; it may slide again. With the
     /// animations off, already at `target` or with no frames to animate on
-    /// (not mapped), the move and the call happen before this returns.
+    /// (not mapped), the move and the call happen before this returns. The
+    /// container owns `on_end` while the slide runs: capture the container, its
+    /// window and whatever owns them weakly, or they keep each other alive.
     pub fn slide_to(&self, target: f64, on_end: impl Fn() + 'static) {
         self._cancel();
         let (from, to) = (self.position(), target.clamp(0.0, 1.0));
@@ -302,6 +304,15 @@ mod tests {
         (count, move || seen.set(seen.get() + 1))
     }
 
+    /// Move the running slide of `bin` to a third of its duration with made-up
+    /// frame times. The main context does not run, so no real frame can end
+    /// the slide first, however slow the machine is.
+    fn _advance(bin: &SlideBin) {
+        let start_us = 1_000_000;
+        assert_eq!(bin._tick(start_us), glib::ControlFlow::Continue);
+        assert_eq!(bin._tick(start_us + (SLIDE_MS * 1000.0 / 3.0) as i64), glib::ControlFlow::Continue);
+    }
+
     #[test]
     fn the_easing_starts_fast_and_ends_on_the_target() {
         assert_eq!(ease_out_cubic(0.0), 0.0);
@@ -350,6 +361,53 @@ mod tests {
     }
 
     #[test]
+    fn an_animated_slide_never_resizes_the_child() {
+        _gtk("an_animated_slide_never_resizes_the_child", || {
+            let _on = Animations::set(true);
+            let area = gtk::DrawingArea::new();
+            let resizes = Rc::new(Cell::new(0));
+            let seen = resizes.clone();
+            area.connect_resize(move |_, _, _| seen.set(seen.get() + 1));
+            let (window, bin) = _window(&area);
+            for target in [0.0, 1.0] {
+                let (ends, on_end) = _counter();
+                bin.slide_to(target, on_end);
+                assert_eq!(ends.get(), 0, "the slide to {target} is animated");
+                _pump("the slide to end", || ends.get() == 1);
+                assert_eq!((area.width(), area.height()), (400, 200));
+            }
+            _run_for(50);
+            assert_eq!(resizes.get(), 1, "only the first allocation");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_dropped_slide_releases_its_closure_and_the_bin() {
+        _gtk("a_dropped_slide_releases_its_closure_and_the_bin", || {
+            let _on = Animations::set(true);
+            for how in ["cancel", "unmap", "destroy"] {
+                let (window, bin) = _window(&gtk::DrawingArea::new());
+                let token = Rc::new(());
+                let held = Rc::downgrade(&token);
+                bin.slide_to(0.0, move || drop(token.clone()));
+                _advance(&bin);
+                assert!(held.upgrade().is_some(), "{how}: the running slide owns the closure");
+                match how {
+                    "cancel" => bin.set_position(1.0),
+                    "unmap" => window.set_visible(false),
+                    _ => window.destroy(),
+                }
+                assert!(held.upgrade().is_none(), "{how}: the closure is released");
+                if how != "destroy" { window.destroy(); }
+                let weak = bin.downgrade();
+                drop((window, bin));
+                _pump("the bin to be finalized", || weak.upgrade().is_none());
+            }
+        });
+    }
+
+    #[test]
     fn a_new_slide_replaces_the_running_one() {
         _gtk("a_new_slide_replaces_the_running_one", || {
             let (window, bin) = _window(&gtk::DrawingArea::new());
@@ -366,12 +424,14 @@ mod tests {
             let (first, on_first) = _counter();
             bin.slide_to(0.0, on_first);
             assert_eq!(bin.position(), 1.0, "an animated slide does not jump");
-            _pump("the first slide to move", || bin.position() < 0.9);
+            _advance(&bin);
             let from = bin.position();
-            assert!(from > 0.0, "the slide is still running");
+            assert!(from > 0.0 && from < 1.0, "the slide is still running, at {from}");
             let (second, on_second) = _counter();
             bin.slide_to(1.0, on_second);
             assert_eq!(bin.position(), from, "the second slide starts where the first was");
+            _advance(&bin);
+            assert!(bin.position() > from, "the second slide goes the other way");
             let lowest = Cell::new(from);
             _pump("the second slide to end", || {
                 lowest.set(lowest.get().min(bin.position()));
@@ -403,14 +463,14 @@ mod tests {
 
             let (ends, on_end) = _counter();
             bin.slide_to(0.0, on_end);
-            _pump("the slide to move", || bin.position() < 0.9);
+            _advance(&bin);
             bin.set_position(1.0);
             _run_for(SLIDE_MS as u64 * 2);
             assert_eq!((ends.get(), bin.position()), (0, 1.0));
 
             let (ends, on_end) = _counter();
             bin.slide_to(0.0, on_end);
-            _pump("the slide to move", || bin.position() < 0.9);
+            _advance(&bin);
             window.set_visible(false);
             let stopped = bin.position();
             window.set_visible(true);
@@ -421,7 +481,7 @@ mod tests {
             let (window, bin) = _window(&gtk::DrawingArea::new());
             let (ends, on_end) = _counter();
             bin.slide_to(0.0, on_end);
-            _pump("the slide to move", || bin.position() < 0.9);
+            _advance(&bin);
             window.destroy();
             _run_for(SLIDE_MS as u64 * 2);
             assert_eq!(ends.get(), 0);

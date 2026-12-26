@@ -194,6 +194,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hide_or_a_focus_loss_reverses_a_slide_down() {
+        let mut machine = Machine::new();
+        machine.toggle(1000);
+        assert_eq!(machine.hide(), Effect::SlideUp);
+        assert_eq!(machine.phase(), Phase::Hiding);
+        assert_eq!(machine.slide_ended(), Effect::Unmap);
+        assert_eq!(machine.toggle(1200), Effect::SlideDown, "no grace after a hide");
+
+        let mut machine = Machine::new();
+        machine.toggle(1000);
+        assert_eq!(machine.focus_lost(1200), Effect::SlideUp);
+        assert_eq!(machine.phase(), Phase::Hiding);
+        assert_eq!(machine.toggle(1599), Effect::None, "the grace of a focus loss");
+        assert_eq!(machine.slide_ended(), Effect::Unmap);
+        assert_eq!(machine.phase(), Phase::Hidden);
+    }
+
+    #[test]
     fn repeated_presses_of_a_held_key_are_ignored() {
         let mut machine = Machine::new();
         assert_eq!(machine.toggle(1000), Effect::SlideDown);

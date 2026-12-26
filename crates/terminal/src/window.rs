@@ -420,10 +420,13 @@ mod tests {
             let seen = runs.clone();
             let content = build_window(&shared, move |w| seen.borrow_mut().push(w.clone()));
             content.window.set_child(Some(&content.root));
-            // Only the widgets keep the window and its handlers from here on,
-            // as after `open_window` returns.
-            let window = content.window.clone();
+            // Nothing in the test holds the window from here on, as after
+            // `open_window` returns: the weak reference only comes back when
+            // the application and the widgets keep it.
+            let weak = content.window.downgrade();
             drop(content);
+            while glib::MainContext::default().iteration(false) {}
+            let window = weak.upgrade().expect("the application keeps the window");
             let notebook = notebook_of(window.upcast_ref()).expect("the notebook is in the window");
             notebook.append_page(&gtk::Box::new(gtk::Orientation::Vertical, 0), None::<&gtk::Widget>);
             notebook.append_page(&gtk::Box::new(gtk::Orientation::Vertical, 0), None::<&gtk::Widget>);
@@ -433,6 +436,23 @@ mod tests {
             assert_eq!(*runs.borrow(), vec![window.clone()], "ran once, with the window");
             assert!(app.windows().iter().any(|w| w == window.upcast_ref::<gtk::Window>()), "nothing closed the window");
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_normal_window_closes_with_its_last_page() {
+        _gtk("a_normal_window_closes_with_its_last_page", |app, shared| {
+            // Longer than the test: the pages go because they are removed.
+            let command = ["sleep".to_string(), "30".to_string()];
+            open_window(&shared, None, Some(&command));
+            let window = app.windows().into_iter().next().expect("the application has the new window").downgrade();
+            let notebook = window.upgrade().and_then(|w| notebook_of(&w)).expect("the notebook is in the window");
+            new_tab(&shared, &notebook, None, Some(&command));
+            assert_eq!(notebook.n_pages(), 2);
+            notebook.remove_page(Some(0));
+            assert_eq!(app.windows().len(), 1, "a page is left");
+            notebook.remove_page(Some(0));
+            assert!(app.windows().is_empty(), "the window went with its last page");
         });
     }
 
