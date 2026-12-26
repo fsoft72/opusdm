@@ -72,9 +72,20 @@ fn toggle_on_activate(app: &gtk::Application) {
     });
 }
 
+/// Leave the directory this process was started in for the home directory. The
+/// hub starts the program in the folder of a Lister: the resident process would
+/// keep a mounted disk busy until logout.
+fn leave_launch_directory() {
+    let home = gtk::glib::home_dir();
+    if let Err(e) = std::env::set_current_dir(&home) {
+        opusdm_ipc::err_log!("opusdm-terminal", "--drop-down: cannot go to {}, the launch directory stays in use: {e}", home.display());
+    }
+}
+
 /// Run `--drop-down`: the first launch stays resident and owns the window,
 /// every later one only activates it, which toggles the window, and exits.
 fn run_drop_down() -> gtk::glib::ExitCode {
+    leave_launch_directory();
     let app = gtk::Application::builder().application_id(dropdown::APP_ID).build();
     set_icons(&app);
     toggle_on_activate(&app);
@@ -165,6 +176,33 @@ fn main() -> gtk::glib::ExitCode {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Set in the test process that may change its working directory.
+    const CHILD_ENV: &str = "OPUSDM_TEST_LEAVE_DIRECTORY";
+
+    #[test]
+    fn the_drop_down_leaves_the_directory_it_was_started_in() {
+        // The working directory belongs to the whole process: only a second
+        // run of this test, alone in its own process, changes it.
+        if std::env::var_os(CHILD_ENV).is_some() {
+            leave_launch_directory();
+            assert_eq!(std::env::current_dir().unwrap(), gtk::glib::home_dir());
+            return;
+        }
+        let dirs = tempfile::tempdir().unwrap();
+        let root = dirs.path().canonicalize().unwrap();
+        let (home, disk) = (root.join("home"), root.join("disk"));
+        for dir in [&home, &disk] { std::fs::create_dir(dir).unwrap(); }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_drop_down_leaves_the_directory_it_was_started_in"])
+            .env(CHILD_ENV, "1")
+            .env("HOME", &home)
+            .current_dir(&disk)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+    }
 
     #[test]
     fn every_activation_toggles_the_same_drop_down() {
