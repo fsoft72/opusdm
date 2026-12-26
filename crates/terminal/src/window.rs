@@ -368,8 +368,9 @@ fn export_contents(term: &vte4::Terminal) {
     let parent = window.clone();
     let hold = dropdown::hold(&window);
     dialog.save(Some(&window), None::<&gio::Cancellable>, move |result| {
-        // Until the end of the answer, cancelled or not.
-        let _hold = hold;
+        // Before the write, which can take long: the drop-down takes the
+        // focus back only right after the dialog closed.
+        drop(hold);
         let Ok(file) = result else { return };
         if let Err(e) = write_contents(&term, &file) {
             let name = file.parse_name();

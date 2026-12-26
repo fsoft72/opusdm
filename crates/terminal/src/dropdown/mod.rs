@@ -47,7 +47,8 @@ pub struct DropDown {
     machine: RefCell<Machine>,
     /// Where the window was last placed; `None` outside X11.
     geometry: Cell<Option<MonitorRect>>,
-    /// Runs [`DropDown::_focus_loss_due`]; `None` when no loss is pending.
+    /// Runs [`DropDown::_focus_loss_due`], or starts the timer that does;
+    /// `None` when no loss is pending.
     focus_timer: Cell<Option<glib::SourceId>>,
     /// How many [`Hold`]s exist.
     holds: Cell<u32>,
@@ -263,7 +264,21 @@ impl DropDown {
         // Presenting a hidden window would show it.
         if self.content.window.is_active() || !matches!(self.machine.borrow().phase(), Phase::Showing | Phase::Shown) { return; }
         if _is_focus_due_back(self.dialog_left_ms.get(), _now_ms(), hold_ended) { self.content.window.present(); }
-        self._start_focus_timer();
+        self._start_focus_timer_later();
+    }
+
+    /// Start the focus timer when the main loop runs again. The caller may
+    /// still block it for longer than the delay (an export writes its file):
+    /// the timer would then be due before the answer to `present` is read.
+    fn _start_focus_timer_later(self: &Rc<Self>) {
+        self._cancel_focus_timer();
+        let start = Self::_handler(&Rc::downgrade(self), "start of the focus timer", |d| {
+            // It is running: GLib removes it by itself.
+            d.focus_timer.take();
+            d._start_focus_timer();
+        });
+        // Not an idle source: a terminal with much output could starve it.
+        self.focus_timer.set(Some(glib::timeout_add_local_once(Duration::ZERO, start)));
     }
 
     /// Bring the mapped window to the current virtual desktop and the monitor
@@ -621,6 +636,21 @@ mod tests {
             drop(held);
             run_for(PAST_FOCUS_LOSS_MS);
             assert_eq!(_seen(&drop_down), (Phase::Hidden, false));
+        });
+    }
+
+    #[test]
+    fn a_long_write_after_a_hold_does_not_hide_the_window() {
+        _gtk("a_long_write_after_a_hold_does_not_hide_the_window", |drop_down| {
+            _show_focused(&drop_down, true);
+            let window: gtk::Window = drop_down.content.window.clone().upcast();
+            let held = hold(&window).expect("a drop-down");
+            _take_focus(&drop_down);
+            drop(held);
+            // The export writes its file now, in the same callback.
+            std::thread::sleep(Duration::from_millis(PAST_FOCUS_LOSS_MS));
+            run_for(PAST_FOCUS_LOSS_MS);
+            assert_eq!((_seen(&drop_down), window.is_active()), ((Phase::Shown, true), true));
         });
     }
 
