@@ -1,0 +1,135 @@
+//! Where the drop-down window goes and what the X11 window manager is told
+//! about it. On another window system it is not placed yet.
+
+use gtk4 as gtk;
+use gtk::gdk;
+use gtk::prelude::*;
+use opusdm_ipc::{PanelPosition, PANEL_HEIGHT};
+use opusdm_ui::MonitorRect;
+use x11rb::protocol::xproto::ConnectionExt;
+
+/// Tag of the log lines.
+const TAG: &str = "opusdm-terminal";
+
+/// Property marking the drop-down window, so `picom.conf` can leave out its
+/// shadow and fade: they would show around the area still see-through.
+const MARK: &str = "_OPUSDM_DROP_DOWN";
+
+/// EWMH states of the window: above the others, not in the task list or pager.
+const STATES: [&str; 3] = ["_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER"];
+
+/// Position and size of the window on `monitor`: full width, half height, at
+/// the top or right under a top panel.
+pub fn geometry(monitor: MonitorRect, panel: PanelPosition) -> (i32, i32, i32, i32) {
+    let (x, y, width, height) = monitor;
+    let top = if panel == PanelPosition::Top { PANEL_HEIGHT } else { 0 };
+    (x, y + top, width, height / 2)
+}
+
+/// The [`geometry`] for the monitor under the pointer and the panel of the
+/// current settings. The first monitor when the pointer is on none (logged);
+/// `None` with no monitor at all (logged) or outside X11.
+pub fn current_geometry(window: &gtk::ApplicationWindow) -> Option<MonitorRect> {
+    if !opusdm_ipc::session::is_x11() {
+        opusdm_ipc::debug_log!(TAG, "drop-down: not an X11 session, the window is not placed");
+        return None;
+    }
+    let monitors = opusdm_ui::list_monitors(&gtk::prelude::WidgetExt::display(window));
+    let monitor = _pointer().and_then(|point| _monitor_at(point, &monitors)).or_else(|| {
+        opusdm_ipc::err_log!(TAG, "drop-down: no monitor under the pointer, using the first one");
+        monitors.first().copied()
+    });
+    let Some(monitor) = monitor else {
+        opusdm_ipc::err_log!(TAG, "drop-down: no monitor found, the window is not placed");
+        return None;
+    };
+    Some(geometry(monitor, opusdm_ipc::settings::load_desktop_settings(TAG).panel_position))
+}
+
+/// The monitor of `monitors` that contains `point`.
+fn _monitor_at(point: (i32, i32), monitors: &[MonitorRect]) -> Option<MonitorRect> {
+    let (px, py) = point;
+    monitors.iter().copied().find(|&(x, y, w, h)| (x..x + w).contains(&px) && (y..y + h).contains(&py))
+}
+
+/// The pointer position on the root window; `None` when the X server does not
+/// tell (logged).
+fn _pointer() -> Option<(i32, i32)> {
+    let queried = opusdm_ui::with_x11(|x11| {
+        let reply = x11.conn().query_pointer(x11.root())?.reply()?;
+        Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
+    });
+    queried.inspect_err(|e| opusdm_ipc::err_log!(TAG, "drop-down: cannot read the pointer position: {e}")).ok()
+}
+
+/// Give the unmapped `window` its geometry and properties. Needed before every
+/// map: the window manager removes them from a window that is unmapped.
+pub fn before_map(window: &gtk::ApplicationWindow, geometry: MonitorRect) {
+    let (x, y, w, h) = geometry;
+    window.set_default_size(w, h);
+    gtk::prelude::WidgetExt::realize(window);
+    let Some(xid) = _xid(window) else { return };
+    let prepared = opusdm_ui::with_x11(|x11| {
+        x11.set_type_and_states(xid, "_NET_WM_WINDOW_TYPE_NORMAL", &STATES)?;
+        // Without it the window manager uses the current desktop.
+        x11.set_cardinal(xid, "_NET_WM_DESKTOP", None)?;
+        x11.set_cardinal(xid, MARK, Some(1))?;
+        x11.set_fixed_geometry(xid, x, y, w.max(1) as u32, h.max(1) as u32)
+    });
+    if let Err(e) = prepared {
+        opusdm_ipc::err_log!(TAG, "drop-down: cannot prepare the window: {e}");
+    }
+}
+
+/// Assert the geometry and the states of the mapped `window` again, for a
+/// window manager that placed it by itself or dropped the states.
+pub fn after_map(window: &gtk::ApplicationWindow, geometry: MonitorRect) {
+    let (x, y, w, h) = geometry;
+    let Some(xid) = _xid(window) else { return };
+    let pinned = opusdm_ui::with_x11(|x11| {
+        x11.pin_geometry(xid, x, y, w.max(1) as u32, h.max(1) as u32)?;
+        x11.add_wm_states(xid, &STATES)
+    });
+    if let Err(e) = pinned {
+        opusdm_ipc::err_log!(TAG, "drop-down: cannot place the window: {e}");
+    }
+}
+
+/// The X11 id of `window`; a missing one is logged.
+fn _xid(window: &gtk::ApplicationWindow) -> Option<u32> {
+    let xid = opusdm_ui::x11_window_id(window);
+    if xid.is_none() { opusdm_ipc::err_log!(TAG, "drop-down: the window has no X11 id, it is not placed"); }
+    xid
+}
+
+/// True when the window can be see-through, which the slide needs: a
+/// compositor runs and windows have an alpha channel. A failed check is
+/// logged and counts as no compositor.
+pub fn see_through(window: &gtk::ApplicationWindow) -> bool {
+    let display: gdk::Display = gtk::prelude::WidgetExt::display(window);
+    if !display.is_rgba() { return false; }
+    if !opusdm_ipc::session::is_x11() { return display.is_composited(); }
+    opusdm_ui::with_x11(|x11| x11.compositor_running())
+        .inspect_err(|e| opusdm_ipc::err_log!(TAG, "drop-down: cannot tell whether a compositor runs: {e}"))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_is_half_the_monitor_under_a_top_panel() {
+        assert_eq!(geometry((1920, 0, 1280, 1024), PanelPosition::Top), (1920, 40, 1280, 512));
+        assert_eq!(geometry((0, 0, 1920, 1080), PanelPosition::Bottom), (0, 0, 1920, 540));
+    }
+
+    #[test]
+    fn the_monitor_is_the_one_under_the_pointer() {
+        let (left, right) = ((0, 0, 1920, 1080), (1920, 0, 1280, 1024));
+        assert_eq!(_monitor_at((1919, 1079), &[left, right]), Some(left));
+        assert_eq!(_monitor_at((1920, 0), &[left, right]), Some(right));
+        assert_eq!(_monitor_at((1920, 1050), &[left, right]), None);
+        assert_eq!(_monitor_at((0, 0), &[]), None);
+    }
+}

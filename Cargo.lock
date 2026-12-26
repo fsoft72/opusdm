@@ -4492,6 +4492,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "vte4",
+ "x11rb 0.14.0",
 ]
 
 [[package]]

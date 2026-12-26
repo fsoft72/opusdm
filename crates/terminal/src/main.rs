@@ -19,8 +19,11 @@ mod theme;
 mod theme_editor;
 mod window;
 
+use dropdown::DropDown;
 use gtk4 as gtk;
 use gtk::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Style of the panes (the focused one of a split tab gets an outline) and
 /// of the agent sidebar.
@@ -47,7 +50,42 @@ window.opusdm-terminal notebook > header tab button { min-height: 0; min-width: 
 
 /// Load the shared OpusDM look (theme mode, fonts) plus the terminal style.
 fn apply_theme() {
-    opusdm_ui::install_app_css("opusdm-terminal", TERMINAL_CSS);
+    opusdm_ui::install_app_css("opusdm-terminal", &format!("{TERMINAL_CSS}{}", dropdown::CSS));
+}
+
+/// Set the icons `app` needs, for a normal and for a drop-down launch.
+fn set_icons(app: &gtk::Application) {
+    app.connect_startup(|_| opusdm_ui::set_app_icon());
+    opusdm_ui::set_app_window_icon(app, "opusdm-terminal", include_bytes!("../../../assets/apps/icons/terminal.svg"));
+}
+
+/// Run `--drop-down`: the first launch stays resident and owns the window,
+/// every later one only activates it, which toggles the window, and exits.
+fn run_drop_down() -> gtk::glib::ExitCode {
+    let app = gtk::Application::builder().application_id(dropdown::APP_ID).build();
+    set_icons(&app);
+    // The activate closure, owned by the application, owns the drop-down for
+    // the whole run.
+    let drop_down = RefCell::new(None::<Rc<DropDown>>);
+    app.connect_activate(move |app| {
+        let current = drop_down.borrow_mut().get_or_insert_with(|| {
+            apply_theme();
+            DropDown::new(&shared::Shared::new(app))
+        }).clone();
+        current.toggle();
+    });
+    // Explicit, so that a failure is logged like every other one of ours.
+    if let Err(e) = app.register(None::<&gtk::gio::Cancellable>) {
+        opusdm_ipc::err_log!("opusdm-terminal", "--drop-down: cannot register {}: {e}", dropdown::APP_ID);
+        return gtk::glib::ExitCode::FAILURE;
+    }
+    // GLib does not fail without a session bus: every press would then open
+    // one more window.
+    if app.dbus_connection().is_none() {
+        opusdm_ipc::err_log!("opusdm-terminal", "--drop-down: no session bus, a running drop-down cannot be found");
+        return gtk::glib::ExitCode::FAILURE;
+    }
+    app.run_with_args(&["opusdm-terminal"])
 }
 
 fn main() -> gtk::glib::ExitCode {
@@ -95,12 +133,7 @@ fn main() -> gtk::glib::ExitCode {
         };
     }
 
-    // Parsed already, but the drop-down window does not exist yet: refuse
-    // rather than open a normal window in its place.
-    if options.drop_down {
-        opusdm_ipc::err_log!("opusdm-terminal", "--drop-down: the drop-down window is not available yet");
-        return gtk::glib::ExitCode::FAILURE;
-    }
+    if options.drop_down { return run_drop_down(); }
 
     // Every launch is its own process with its own window, like the other
     // terminals started by `exec:` hotkeys.
@@ -108,8 +141,7 @@ fn main() -> gtk::glib::ExitCode {
         .application_id("org.opusdm.Terminal")
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_startup(|_| opusdm_ui::set_app_icon());
-    opusdm_ui::set_app_window_icon(&app, "opusdm-terminal", include_bytes!("../../../assets/apps/icons/terminal.svg"));
+    set_icons(&app);
     app.connect_activate(move |app| {
         apply_theme();
         let shared = shared::Shared::new(app);

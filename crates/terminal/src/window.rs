@@ -192,6 +192,14 @@ fn focus_tab(shared: &Rc<Shared>, page: &gtk::Widget) {
     if let Some(term) = term { term.grab_focus(); }
 }
 
+/// Give the focus to the terminal used last in the current tab of `notebook`.
+pub fn focus_current_tab(shared: &Rc<Shared>, notebook: &gtk::Notebook) {
+    match notebook.nth_page(notebook.current_page()) {
+        Some(page) => focus_tab(shared, &page),
+        None => opusdm_ipc::err_log!("opusdm-terminal", "no tab to give the focus to"),
+    }
+}
+
 /// Update the label of the tab of `term` and, when it has the focus, the
 /// window title, from the title its shell set.
 pub fn refresh_titles(shared: &Rc<Shared>, term: &vte4::Terminal) {

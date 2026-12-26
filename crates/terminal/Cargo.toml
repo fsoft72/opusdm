@@ -21,6 +21,7 @@ serde_json.workspace = true
 agent-client-protocol = "=2.2.0"
 futures = "0.3"
 async-channel.workspace = true
+x11rb.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
