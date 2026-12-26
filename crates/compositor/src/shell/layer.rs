@@ -188,6 +188,21 @@ fn _wants_exclusive_keyboard(layer: &LayerSurface) -> bool {
     exclusive && matches!(layer.layer(), Layer::Top | Layer::Overlay)
 }
 
+/// Ends the exclusive keyboard of the mapped layer `layer`, which holds it but
+/// may not have it any more. A layer that became OnDemand keeps the keyboard
+/// until something else takes it, as if it had been clicked (the drop-down
+/// terminal: OnDemand alone gives it no keyboard when it maps). In every other
+/// case the keyboard goes back to the topmost window.
+fn _end_exclusive_keyboard(state: &mut State, layer: &LayerSurface) {
+    let surface = layer.wl_surface();
+    if layer.cached_state().keyboard_interactivity != KeyboardInteractivity::OnDemand {
+        _release_keyboard(state, surface);
+        return;
+    }
+    opusdm_ipc::debug_log!(LOG_TAG, "layer {} is on demand now: not exclusive any more, it keeps the keyboard", surface.id());
+    state.exclusive_layer = None;
+}
+
 /// True once the initial configure of the layer surface `surface` was sent;
 /// `None` (logged) when the surface has no layer surface data.
 fn _initial_configure_sent(surface: &WlSurface) -> Option<bool> {
@@ -292,8 +307,9 @@ fn _hide_layer(state: &mut State, layer: &LayerSurface, output: &Output, before:
 /// map, sends the initial configure on the first commit, hides a shown
 /// layer that commits a null buffer, follows a change of the usable area
 /// and gives the keyboard to (or takes it from) an exclusive keyboard layer
-/// when it maps (buffer attached) or unmaps (null buffer). Not a layer
-/// surface: nothing to do.
+/// when it maps (buffer attached) or unmaps (null buffer); one that becomes
+/// OnDemand keeps it ([`_end_exclusive_keyboard`]). Not a layer surface:
+/// nothing to do.
 pub fn handle_commit(state: &mut State, surface: &WlSurface) {
     let before = state.usable_areas();
     _map_hidden_again(state, surface);
@@ -333,7 +349,7 @@ pub fn handle_commit(state: &mut State, surface: &WlSurface) {
         state.exclusive_layer = Some(surface.clone());
         state.focus_layer(surface);
     } else if !exclusive && holds {
-        _release_keyboard(state, surface);
+        _end_exclusive_keyboard(state, &layer);
     }
 }
 

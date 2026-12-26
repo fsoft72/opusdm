@@ -370,6 +370,72 @@ fn an_exclusive_layer_hidden_by_a_null_buffer_gives_back_the_keyboard_and_takes_
     assert!(c.wait_keyboard_focus(&run, Duration::from_secs(2)), "the layer did not get the keyboard again");
 }
 
+/// Maps an exclusive layer 600x80 at the top left corner, which takes the
+/// keyboard, and makes it on demand: a drop-down window once it is active.
+fn map_drop_down(c: &mut TestClient) -> common::TestLayer {
+    let layer = c.map_layer(Layer::Top, Anchor::TOP | Anchor::LEFT, (600, 80), 0, KeyboardInteractivity::Exclusive);
+    assert!(c.wait_keyboard_focus(&layer, Duration::from_secs(2)), "the exclusive layer got no keyboard");
+    c.set_layer_keyboard(&layer, KeyboardInteractivity::OnDemand);
+    layer
+}
+
+#[test]
+fn an_exclusive_layer_that_becomes_on_demand_keeps_the_keyboard() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    assert_eq!(c.keyboard_focus(), Some(layer.wl_surface().clone()), "it keeps the keyboard");
+    assert_eq!(active_ids(&comp), vec![1], "the window stays the active one");
+    let (x, y) = window_geometry(&comp, 1);
+    click(&comp, x + 200, y + 200);
+    assert!(c.wait_keyboard_focus(&w, Duration::from_secs(2)), "a click on the window takes it: the layer is not exclusive any more");
+}
+
+#[test]
+fn an_exclusive_layer_that_becomes_none_gives_the_keyboard_back() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let w = c.map_toplevel((400, 300));
+    let run = c.map_layer(Layer::Overlay, Anchor::empty(), (600, 80), 0, KeyboardInteractivity::Exclusive);
+    assert!(c.wait_keyboard_focus(&run, Duration::from_secs(2)));
+    c.set_layer_keyboard(&run, KeyboardInteractivity::None);
+    assert_eq!(c.keyboard_focus(), Some(w.wl_surface().clone()));
+}
+
+#[test]
+fn a_layer_no_longer_exclusive_gives_way_to_a_new_window_and_to_alt_tab() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _a = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    let b = c.map_toplevel((400, 300));
+    assert!(c.wait_keyboard_focus(&b, Duration::from_secs(2)), "the new window takes the keyboard");
+    c.set_layer_keyboard(&layer, KeyboardInteractivity::Exclusive);
+    c.set_layer_keyboard(&layer, KeyboardInteractivity::OnDemand);
+    assert_eq!(c.keyboard_focus(), Some(layer.wl_surface().clone()));
+    key_state(&comp, "Alt_L", "press");
+    key(&comp, "Tab");
+    key_state(&comp, "Alt_L", "release");
+    c.roundtrip();
+    assert_ne!(c.keyboard_focus(), Some(layer.wl_surface().clone()), "Alt+Tab gives the keyboard to a window");
+}
+
+#[test]
+fn a_hidden_layer_no_longer_exclusive_gives_the_keyboard_back_and_takes_it_again() {
+    let comp = Compositor::start();
+    let mut c = TestClient::new(&comp);
+    let _a = c.map_toplevel((400, 300));
+    let b = c.map_toplevel((400, 300));
+    let layer = map_drop_down(&mut c);
+    assert_eq!(c.keyboard_focus(), Some(layer.wl_surface().clone()));
+    c.hide_layer(&layer);
+    assert!(c.wait_keyboard_focus(&b, Duration::from_secs(2)), "the window that had it gets it back");
+    c.set_layer_keyboard(&layer, KeyboardInteractivity::Exclusive);
+    assert!(c.show_layer_again(&layer));
+    assert!(c.wait_keyboard_focus(&layer, Duration::from_secs(2)), "exclusive again, it takes the keyboard at the next map");
+}
+
 #[test]
 fn a_hidden_exclusive_layer_whose_client_dies_leaves_nothing_behind() {
     let comp = Compositor::start();
