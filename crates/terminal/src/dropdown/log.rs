@@ -25,13 +25,17 @@ pub fn keep_stderr() {
     }
 }
 
-/// Point stderr at the log file in `dir` when it is `/dev/null`.
+/// Point stderr at the log file in `dir` when it is `/dev/null`. The file only
+/// starts again after that, so a failure to do it is in the log.
 fn _redirect(dir: &Path) -> io::Result<()> {
     let stderr = io::stderr();
     if !_is_dev_null(stderr.as_fd())? { return Ok(()); }
     let file = _open(dir)?;
     // SAFETY: both descriptors are open; dup2 only replaces the second one.
     if unsafe { libc::dup2(file.as_raw_fd(), stderr.as_raw_fd()) } < 0 { return Err(io::Error::last_os_error()); }
+    if let Err(e) = _start_again(&file, dir) {
+        opusdm_ipc::err_log!("opusdm-terminal", "drop-down: cannot copy {FILE} to {OLD_FILE}, it goes on growing: {e}");
+    }
     Ok(())
 }
 
@@ -41,19 +45,20 @@ fn _is_dev_null(fd: BorrowedFd) -> io::Result<bool> {
     Ok(open.file_type().is_char_device() && open.rdev() == null.rdev())
 }
 
-/// Open the log file in `dir` for appending; both are created when missing. A
-/// file over [`MAX_BYTES`] is copied to [`OLD_FILE`] and emptied. It is not
-/// renamed: the resident process has it open and must go on writing to it when
-/// a later launch does this.
+/// Open the log file in `dir` for appending; both are created when missing.
 fn _open(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir)?;
-    let path = dir.join(FILE);
-    let file = File::options().create(true).append(true).open(&path)?;
-    if file.metadata()?.len() > MAX_BYTES {
-        fs::copy(&path, dir.join(OLD_FILE))?;
-        file.set_len(0)?;
-    }
-    Ok(file)
+    File::options().create(true).append(true).open(dir.join(FILE))
+}
+
+/// Copy the log `file` of `dir` to [`OLD_FILE`] and empty it when it is over
+/// [`MAX_BYTES`]; it is left as it is when the copy fails. It is not renamed:
+/// the resident process has it open and must go on writing to it when a later
+/// launch does this.
+fn _start_again(file: &File, dir: &Path) -> io::Result<()> {
+    if file.metadata()?.len() <= MAX_BYTES { return Ok(()); }
+    fs::copy(dir.join(FILE), dir.join(OLD_FILE))?;
+    file.set_len(0)
 }
 
 #[cfg(test)]
@@ -80,15 +85,29 @@ mod tests {
         fs::write(&log, vec![b'a'; MAX_BYTES as usize]).unwrap();
         // The resident process writes through a file it opened long before.
         let mut resident = _open(dir.path()).unwrap();
+        _start_again(&resident, dir.path()).unwrap();
         assert!(!old.exists(), "exactly the limit is not over it");
         resident.write_all(b"b").unwrap();
         fs::write(&old, "older").unwrap();
 
         let mut second = _open(dir.path()).unwrap();
+        _start_again(&second, dir.path()).unwrap();
         assert_eq!(fs::metadata(&old).unwrap().len(), MAX_BYTES + 1, "the older copy is replaced");
         second.write_all(b"second\n").unwrap();
         resident.write_all(b"resident\n").unwrap();
         assert_eq!(fs::read_to_string(&log).unwrap(), "second\nresident\n", "both still write to the new file");
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_the_log_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(FILE);
+        fs::write(&log, vec![b'a'; MAX_BYTES as usize + 1]).unwrap();
+        fs::create_dir(dir.path().join(OLD_FILE)).unwrap();
+        let mut file = _open(dir.path()).unwrap();
+        assert!(_start_again(&file, dir.path()).is_err());
+        file.write_all(b"b").unwrap();
+        assert_eq!(fs::metadata(&log).unwrap().len(), MAX_BYTES + 2, "nothing lost, still appending");
     }
 
     #[test]
