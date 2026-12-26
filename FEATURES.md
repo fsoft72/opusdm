@@ -95,6 +95,9 @@ is focused. KeyFinder locates which function owns a key combination.
   saved function (see `docs/superpowers/specs/2026-10-05-inline-commands-design.md`).
 - Acceptance: global hotkey opens a new lister while a non-OpusDM window has
   focus.
+- OpusDM addition, not in DOpus 5: the default global hotkey `Ctrl+1` shows and
+  hides a drop-down terminal that stays running (`opusdm-terminal --drop-down`,
+  see `docs/usage.md` 3.35).
 
 ### F-04 User menus in listers
 **Original** (`UserMenu`, `User1..User4`, `Menu Editor`): user-editable

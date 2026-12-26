@@ -401,6 +401,21 @@ what it does: a function, an inline command, a built-in command, or nothing.
 
 Bindings are stored in `~/.config/opusdm/hotkeys.json`.
 
+**Default global hotkeys.** A new installation has these; change or remove them like any other
+hotkey.
+
+| Shortcut | Action |
+| :--- | :--- |
+| **`Alt+1`** / **`Alt+2`** | Previous / next virtual desktop |
+| **`Ctrl+\`** | New terminal window (see 3.35) |
+| **`Ctrl+1`** | Show or hide the drop-down terminal (see 3.35) |
+| **`Ctrl+Shift+Space`** | Run window (see 3.25) |
+| **`Ctrl+Print`** | Screenshot (see 3.26) |
+| **`Ctrl+Shift+L`** | Lock the screen (see 3.43) |
+
+While `Ctrl+1` is a global hotkey, other programs no longer receive it: for example it no longer
+opens the first tab in Chrome or the first editor group in VS Code.
+
 ### 3.14 User Menu
 
 The **Menu** drop-down in the lister button row shows your own menu. Choose
@@ -944,7 +959,8 @@ split panes in the style of Terminator.
 - **Open it:** the default global hotkey **`Ctrl+\`**, the **External** button of the Lister
   terminal drawer (opens in the Lister folder), or run `opusdm-terminal`. Options:
   `-d DIR` (start in DIR), `-e "COMMAND"` (run COMMAND through the shell), `-x PROGRAM ARGS...`
-  (run PROGRAM with the remaining arguments). Every launch opens its own window.
+  (run PROGRAM with the remaining arguments). Every launch opens its own window, except
+  `--drop-down` (see **Drop-down terminal** below).
 - **Split:** **Split Vertically** (`Ctrl+Shift+E`) puts a new terminal beside the current one,
   **Split Horizontally** (`Ctrl+Shift+O`) below it. Splits nest; drag the handle between two panes
   to resize them. The new shell starts in the directory of the pane it was split from. The focused
@@ -1145,7 +1161,8 @@ split panes in the style of Terminator.
   - **Logs:** the terminal writes problems, always, and traces when `OPUSDM_DEBUG=1`, as
     `[opusdm-terminal:PID] ...` lines on its standard error, wherever that goes for the way the
     terminal was started. Errors also appear in the sidebar. A command normally shows up in the
-    log only as its length and first 40 characters, and prompts are normally not logged. On a few
+    log only as its length and first 40 characters, and prompts are normally not logged (the
+  drop-down terminal started by its hotkey writes to its own file, see below). On a few
     rare error paths (the session already gone when an event or a sidebar action arrives, nobody
     reading the sidebar output) the whole text of that event or action, which can hold a prompt,
     a command or agent text, is written to standard error; with `OPUSDM_DEBUG=1` an event of a
@@ -1174,6 +1191,45 @@ split panes in the style of Terminator.
   `cursor`, `cursor_foreground`, `selection` and `selection_foreground` are optional; the palette
   needs exactly 16 colours (`#rgb` or `#rrggbb`). A file with an error is skipped (the reason is
   written to the log).
+
+#### Drop-down terminal
+
+One terminal that is always the same and comes down from the top of the screen. Press
+**`Ctrl+1`** to show it, press again to hide it. Hiding it stops nothing: the shells and the
+programs in them go on, and they are there the next time.
+
+- **What it is:** the terminal described above, with the same tabs, split panes, AI agent sidebar,
+  themes, keys and Preferences. It has the full width of the monitor under the pointer and half
+  its height, stays clear of a top panel, is not in the task list and slides down and up (with no
+  compositor, or with animations off, it appears and disappears at once). Under X11 it comes to
+  the virtual desktop you are on. **New Window** (`Ctrl+Shift+I`) opens a normal terminal window,
+  which stays when the drop-down hides.
+- **Closing:** `exit` in the last shell hides the window, and the next press opens a new shell in
+  your home folder. `Alt+F4` only hides it, and the shells go on.
+- **Focus:** it hides when it loses the focus. Its own dialogs (Preferences, Export,
+  confirmations) do not hide it. To keep it open, untick **Hide the drop-down terminal when it
+  loses the focus** in **Preferences > General** (ticked by default).
+- **The hotkey:** it is the function `builtin-drop-down-terminal` ("Drop-down terminal"), changed
+  in **Edit Hotkeys...** like any other (see 3.13). To remove it, delete only the hotkey and keep
+  the function: if you delete both, both come back at the next hub start (while `Ctrl+1` is
+  free). An existing configuration gets the hotkey once, only if `Ctrl+1` is free. From a script:
+  `opusdm-terminal --drop-down` (it cannot be combined with `-d`, `-e` or `-x`).
+- **Under X11:** holding the hotkey longer than the key repeat delay (about 660 ms by default)
+  counts as a second press. `Alt+drag` can move or resize the window; the next show puts it
+  back. A switch of virtual desktop hides it; with the focus option off it stays on its desktop,
+  and the next press brings it to the current one.
+- **In the native session:** it is shown over a fullscreen window while it has the focus; with
+  the focus option off, a fullscreen window that you click covers it (press once to hide it, once
+  more to show it). While one of its dialogs is open, the other windows cover the drop-down. A
+  notification already on screen is covered when it opens. On a desktop switch it stays open. A
+  click on the panel counts as losing the focus.
+- **It stays running:** the first press after login starts it, and it stays in memory. After an
+  update of OpusDM it keeps running the old version until your next login, or until you end it
+  (for example `pkill -f 'opusdm-terminal --drop-down'`), which ends its shells too. A terminal
+  that has been open since before the update does not know the focus option: when it saves
+  `terminal.json` the option is lost and is on again.
+- **Log:** problems of the drop-down started by the hotkey are written to
+  `~/.local/state/opusdm/drop-down.log`.
 
 ### 3.36 Password dialog for administrator rights (`opusdm-polkit`)
 
