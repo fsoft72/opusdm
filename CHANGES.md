@@ -4,7 +4,7 @@
 
 ### Docs: README, supported Ubuntu versions
 
-- The packages are for Ubuntu 26.04 and newer (owner statement; releases after 26.04 not tested here).
+- README and website say "native packages for Ubuntu" (amd64), with no release number (owner decision).
 
 ### Docs: README added
 
