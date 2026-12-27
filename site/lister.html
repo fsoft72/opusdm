@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opusdm-lister: The file manager at the centre - OpusDM</title>
+<meta name="description" content="Guide to the OpusDM Lister: SOURCE and DEST panels, keyboard, archives, remote folders, renaming, search and functions.">
+<link rel="icon" href="assets/img/opusdm-logo.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="index.html"><img src="assets/img/opusdm-logo.png" alt="" width="34" height="33"><span>Opus<b>DM</b></span></a>
+  <nav aria-label="Tool guides"><a href="index.html">Home</a><a href="lister.html" aria-current="page">Lister</a><a href="viewer.html">Viewer</a><a href="shot.html">Shot</a><a href="applets.html">Applets</a><a href="dock.html">Dock</a><a href="index.html#install">Install</a></nav>
+  <a class="btn btn-ghost" href="https://github.com/fsoft72/opusdm">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero hero-page">
+  <p class="eyebrow">opusdm-lister</p>
+  <h1>The file manager at the centre</h1>
+  <p class="lead">Every Lister is one file window, modelled on Directory Opus Magellan II. Open as many as you like: the focused one is the <strong>SOURCE</strong>, the previous one is the <strong>DEST</strong>.</p>
+  <figure class="shot shot-wide"><button class="zoom" type="button"><img src="assets/img/hero.webp" alt="Two Listers side by side, SOURCE and DEST, under the OpusDM panel" width="1280" height="720" loading="lazy"></button></figure>
+  <nav class="toc" aria-label="On this page"><a href="#start">Start</a><a href="#keys">Keyboard</a><a href="#everyday">Everyday</a><a href="#find">Search</a><a href="#files">Files</a><a href="#automate">Automate</a></nav>
+</section>
+<section class="doc" id="start"><div class="wrap"><p class="eyebrow">Start</p><h2>Source and destination</h2><p>The hub starts the Listers: use <strong>New Lister</strong> in the desktop menu. Copy and Move always go from SOURCE to DEST, so no dialog asks you where.</p><div class="grid three"><article class="card"><h3>SOURCE</h3><p>The focused Lister. Its selection is what a command works on.</p></article><article class="card"><h3>DEST</h3><p>The previously focused Lister. Copy, Move, links and archives land here.</p></article><article class="card"><h3>Pin and lock</h3><p>Pin a role so that focus changes do not move it, or lock several destinations and one copy feeds them all.</p></article></div><h3>Example: back up a project folder</h3><ul class="ticks"><li>Click the Lister showing the backup disk, then the one showing your projects: it becomes SOURCE, the disk DEST.</li><li>Select the folders with <kbd>Ins</kbd>, or type <kbd>+</kbd> and a pattern such as <code>*.rs</code>.</li><li>Press <kbd>F5</kbd>. The job runs in the hub and its progress shows in the panel. <kbd>F6</kbd> moves instead.</li></ul></div></section>
+<section class="doc band" id="keys"><div class="wrap"><p class="eyebrow">Keyboard</p><h2>Keyboard reference</h2><p>Bindings work while the file list has the focus. Typing a name jumps to it: there are no single letter commands.</p><div class="table"><table><thead><tr><th scope="col">Keys</th><th scope="col">Action</th></tr></thead><tbody><tr><td><kbd>Enter</kbd></td><td>Enter the folder or archive, or open the file</td></tr><tr><td><kbd>Backspace</kbd></td><td>Parent folder</td></tr><tr><td><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Alt</kbd>+<kbd>Right</kbd></td><td>Back and forward in the history</td></tr><tr><td><kbd>Tab</kbd></td><td>Jump to the Lister with the other role</td></tr><tr><td><kbd>Ins</kbd></td><td>Select the row and step down</td></tr><tr><td><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Fuzzy filter</td></tr><tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>Command palette</td></tr><tr><td><kbd>F2</kbd></td><td>Rename, or batch rename with a multi selection</td></tr><tr><td><kbd>F3</kbd> / <kbd>Shift</kbd>+<kbd>F3</kbd></td><td>Open in the viewer / toggle the Sidecar</td></tr><tr><td><kbd>F4</kbd></td><td>Terminal drawer</td></tr><tr><td><kbd>F5</kbd> / <kbd>F6</kbd></td><td>Copy / move to DEST</td></tr><tr><td><kbd>Del</kbd> / <kbd>Shift</kbd>+<kbd>Del</kbd></td><td>Trash / delete permanently</td></tr><tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>New folder / new file</td></tr><tr><td><kbd>*</kbd> <kbd>+</kbd> <kbd>-</kbd></td><td>Invert / select / deselect by pattern</td></tr><tr><td><kbd>Ctrl</kbd>+<kbd>H</kbd></td><td>Show hidden files</td></tr><tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd></td><td>Reload from disk</td></tr></tbody></table></div></div></section>
+<section class="doc" id="everyday"><div class="wrap"><p class="eyebrow">Everyday</p><h2>Views, menus and the palette</h2><div class="split"><div><ul class="ticks"><li>Details or icon view, with thumbnails of pictures.</li><li>Right click: Copy, Rename, Move, Delete, Permissions, Open with, Compress, Encrypt.</li><li>Drag and drop between Listers copies; hold <kbd>Shift</kbd> to move. It also works with other applications.</li><li>The list follows the disk on its own (inotify).</li></ul></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/lister-menu.webp" alt="The context menu of a file in the Lister" width="1280" height="720" loading="lazy"></button></figure></div><div class="grid gallery"><figure class="shot"><button class="zoom" type="button"><img src="assets/img/lister-icons.webp" alt="Icon view with picture thumbnails" width="1280" height="720" loading="lazy"></button><figcaption>Icon view</figcaption></figure><figure class="shot"><button class="zoom" type="button"><img src="assets/img/palette.webp" alt="The command palette" width="1280" height="720" loading="lazy"></button><figcaption>Command palette: every command by name</figcaption></figure><figure class="shot"><button class="zoom" type="button"><img src="assets/img/terminal.webp" alt="The terminal drawer under the file list" width="1280" height="720" loading="lazy"></button><figcaption>Terminal drawer: <code>cd</code> moves the Lister too</figcaption></figure></div></div></section>
+<section class="doc band" id="find"><div class="wrap"><p class="eyebrow">Search</p><h2>Filter, find and select</h2><div class="split"><div><p><strong>Filter</strong> (<kbd>/</kbd>) narrows the current list: <code>cfg</code> matches <code>config.rs</code>, globs such as <code>test_?.*</code> work too.</p><p><strong>Find Files</strong> and <strong>Search in Files</strong> in the palette walk the whole tree. Results appear while the search runs; open one in the viewer on the first match, or jump to its folder.</p><p><strong>Advanced Select</strong> picks entries by name, size, date and type, for example files over <code>1M</code> modified in the last <code>7d</code>.</p></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/lister-search.webp" alt="Search in Files results with file names and matching lines" width="1280" height="720" loading="lazy"></button></figure></div></div></section>
+<section class="doc" id="files"><div class="wrap"><p class="eyebrow">Files</p><h2>Archives, servers and batch work</h2><div class="split"><div><ul class="ticks"><li>Step into zip, tar, 7z, rar, iso and cpio archives like folders, and copy out only what you need.</li><li>Type <code>sftp://user@host/path</code>, <code>ftp://</code> or <code>ftps://</code> in the path bar.</li><li>Compress and encrypt from the menu (XChaCha20-Poly1305, Argon2id). There is no password recovery.</li><li>Checksums (SHA-256, MD5), folder sizes, permissions, timestamps, links, join and split.</li></ul></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/archive.webp" alt="Browsing inside an archive" width="1006" height="660" loading="lazy"></button></figure></div><h3>Examples for the command line</h3><p>Open <strong>Command Line...</strong> in the palette. <code>!</code> runs a shell command in the SOURCE folder, the rest are internal commands.</p><div class="code"><button type="button" class="copy" data-copy="#c-line">Copy</button><pre><code id="c-line">!ls -l {f}
+MakeDir backup
+cd ~/Documents
+CopyAs new_name=*.bak
+Copy newer</code></pre></div><div class="split"><figure class="shot"><button class="zoom" type="button"><img src="assets/img/rename.webp" alt="The batch rename window with a preview table" width="1280" height="720" loading="lazy"></button></figure><div><h3>Batch rename</h3><p>Select several files and press <kbd>F2</kbd>: search and replace with regular expressions, prefix, suffix, numbering and case, with a live preview that marks conflicts.</p></div></div></div></section>
+<section class="doc band" id="automate"><div class="wrap"><p class="eyebrow">Automate</p><h2>Make it yours</h2><div class="grid three"><article class="card"><h3>Functions</h3><p>Chain copy, move, run, confirm and JavaScript steps, then put them on a hotkey, a button bank or the palette.</p></article><article class="card"><h3>File types</h3><p>Match files by name or content and choose what a double click does and what <em>Open With</em> offers.</p></article><article class="card"><h3>Formats and bookmarks</h3><p>Columns, sorting and hide patterns saved per folder. Bookmarks name your folders, like Amiga assigns.</p></article></div><p class="note">The editors also open on their own:</p><div class="code"><button type="button" class="copy" data-copy="#c-editors">Copy</button><pre><code id="c-editors">opusdm-lister --manage-functions
+opusdm-lister --edit-filetypes
+opusdm-lister --edit-hotkeys
+opusdm-lister --scripts</code></pre></div></div></section>
+
+<section class="wrap more">
+  <h2>More guides</h2>
+  <p class="cta"><a class="btn btn-ghost" href="viewer.html">Viewer</a><a class="btn btn-ghost" href="shot.html">Shot</a><a class="btn btn-ghost" href="applets.html">Applets</a><a class="btn btn-ghost" href="dock.html">Dock</a><a class="btn btn-sun" href="index.html#install">Install OpusDM</a></p>
+</section>
+</main>
+
+<footer>
+  <p><img src="assets/img/opusdm-logo.png" alt="" width="28" height="27" loading="lazy"> OpusDM - written with respect and dedication by Fabio Rotondo. MIT licence.</p>
+  <p><a href="https://github.com/fsoft72/opusdm">Source code</a> · <a href="https://github.com/fsoft72/opusdm/issues">Report a problem</a></p>
+  <p class="small">Directory Opus is a trademark of its owners. OpusDM is an independent tribute and is not affiliated with them.</p>
+</footer>
+
+<dialog id="lightbox" aria-label="Screenshot">
+  <button type="button" class="close" aria-label="Close">×</button>
+  <img alt="">
+</dialog>
+
+<script src="assets/main.js"></script>
+</body>
+</html>

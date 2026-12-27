@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opusdm-shot: Capture, mark, hide, save - OpusDM</title>
+<meta name="description" content="Guide to opusdm-shot: freeze the screen, select an area, annotate, pixelate or blur, then copy or save as PNG, JPG or WebP.">
+<link rel="icon" href="assets/img/opusdm-logo.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="index.html"><img src="assets/img/opusdm-logo.png" alt="" width="34" height="33"><span>Opus<b>DM</b></span></a>
+  <nav aria-label="Tool guides"><a href="index.html">Home</a><a href="lister.html">Lister</a><a href="viewer.html">Viewer</a><a href="shot.html" aria-current="page">Shot</a><a href="applets.html">Applets</a><a href="dock.html">Dock</a><a href="index.html#install">Install</a></nav>
+  <a class="btn btn-ghost" href="https://github.com/fsoft72/opusdm">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero hero-page">
+  <p class="eyebrow">opusdm-shot</p>
+  <h1>Capture, mark, hide, save</h1>
+  <p class="lead">The screen freezes, you drag the area you want, then draw arrows, add text or hide private data before it leaves your machine.</p>
+  <figure class="shot shot-wide"><button class="zoom" type="button"><img src="assets/img/shot-editor.webp" alt="The screenshot editor with an arrow, a text note, a red block and a pixelated area" width="1280" height="720" loading="lazy"></button></figure>
+  <nav class="toc" aria-label="On this page"><a href="#start">Usage</a><a href="#tools">Editor</a><a href="#save">Output</a><a href="#settings">Settings</a></nav>
+</section>
+<section class="doc" id="start"><div class="wrap"><p class="eyebrow">Usage</p><h2>Start a screenshot</h2><p>Press <kbd>Ctrl</kbd>+<kbd>Print</kbd>, the default global hotkey, or run the program. Bind any other key in <strong>Edit Hotkeys</strong> with an <em>Exec</em> action and <em>Global</em> ticked.</p><div class="code"><button type="button" class="copy" data-copy="#c-shot">Copy</button><pre><code id="c-shot">opusdm-shot</code></pre></div><div class="split"><div><ul class="ticks"><li>Drag a rectangle; drag its sides or corners to adjust it, or outside it to start over.</li><li><kbd>Enter</kbd> keeps the area.</li><li><kbd>Ctrl</kbd>+<kbd>Enter</kbd> or a right click keeps the whole screen.</li><li><kbd>Esc</kbd> cancels. Only the primary monitor is captured.</li></ul></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/shot-select.webp" alt="Selecting an area on the frozen, dimmed screen" width="1280" height="720" loading="lazy"></button></figure></div></div></section>
+<section class="doc band" id="tools"><div class="wrap"><p class="eyebrow">Editor</p><h2>Tools</h2><div class="table"><table><thead><tr><th scope="col">Tool</th><th scope="col">What it does</th></tr></thead><tbody><tr><td>Select and move</td><td>Pick an annotation, drag it, <kbd>Delete</kbd> removes it</td></tr><tr><td>Line, Arrow</td><td>Drag; hold <kbd>Shift</kbd> to lock the angle to 15 degrees</td></tr><tr><td>Text</td><td>Click and type; <kbd>Enter</kbd> adds a line, <kbd>Esc</kbd> finishes</td></tr><tr><td>Filled rectangle</td><td>Covers an area with the colour</td></tr><tr><td>Pixelate, Blur</td><td>Hide an area; the size picks the strength</td></tr><tr><td>Crop</td><td>Keep only part of the image</td></tr></tbody></table></div><p class="note">Six colours and three sizes. <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redoes. To hide secrets prefer the filled rectangle: a blur or mosaic can sometimes be partly reconstructed.</p></div></section>
+<section class="doc" id="save"><div class="wrap"><p class="eyebrow">Output</p><h2>Copy, Quick Save or Save</h2><div class="grid three"><article class="card"><h3>Copy</h3><p>Puts the image on the clipboard. The window stays open so that the image does not vanish with it.</p></article><article class="card"><h3>Quick Save</h3><p>Writes at once into your folder, with the name and format of the Settings.</p></article><article class="card"><h3>Save</h3><p>Choose name, format, quality and size (up to 400 %), then the place in the system file dialog.</p></article></div><div class="split"><div><p>Formats are <strong>PNG</strong>, <strong>JPG</strong> and <strong>WebP</strong>, lossy or lossless. Width and height are linked, so the aspect ratio is kept.</p></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/shot-save.webp" alt="The save dialog with file name, format and size" width="1280" height="720" loading="lazy"></button></figure></div></div></section>
+<section class="doc band" id="settings"><div class="wrap"><p class="eyebrow">Settings</p><h2>Folder, name, delay</h2><div class="split"><div><p>Open them with <kbd>Ctrl</kbd>+<kbd>,</kbd>. <code>YYYYMMDD</code> becomes the date and <code>HHMMSS</code> the time. A delay of up to 60 seconds lets you open a menu before the capture.</p><p>They are stored in <code>~/.config/opusdm/shot.json</code>:</p><div class="code"><button type="button" class="copy" data-copy="#c-shotjson">Copy</button><pre><code id="c-shotjson">{
+  &quot;delay_secs&quot;: 3,
+  &quot;dir&quot;: &quot;/home/you/Pictures/Screenshots&quot;,
+  &quot;name&quot;: &quot;shot_YYYYMMDD_HHMMSS&quot;,
+  &quot;format&quot;: &quot;png&quot;,
+  &quot;quality&quot;: 80,
+  &quot;auto_copy&quot;: true
+}</code></pre></div></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/shot-settings.webp" alt="The screenshot settings window" width="1280" height="720" loading="lazy"></button></figure></div></div></section>
+
+<section class="wrap more">
+  <h2>More guides</h2>
+  <p class="cta"><a class="btn btn-ghost" href="lister.html">Lister</a><a class="btn btn-ghost" href="viewer.html">Viewer</a><a class="btn btn-ghost" href="applets.html">Applets</a><a class="btn btn-ghost" href="dock.html">Dock</a><a class="btn btn-sun" href="index.html#install">Install OpusDM</a></p>
+</section>
+</main>
+
+<footer>
+  <p><img src="assets/img/opusdm-logo.png" alt="" width="28" height="27" loading="lazy"> OpusDM - written with respect and dedication by Fabio Rotondo. MIT licence.</p>
+  <p><a href="https://github.com/fsoft72/opusdm">Source code</a> · <a href="https://github.com/fsoft72/opusdm/issues">Report a problem</a></p>
+  <p class="small">Directory Opus is a trademark of its owners. OpusDM is an independent tribute and is not affiliated with them.</p>
+</footer>
+
+<dialog id="lightbox" aria-label="Screenshot">
+  <button type="button" class="close" aria-label="Close">×</button>
+  <img alt="">
+</dialog>
+
+<script src="assets/main.js"></script>
+</body>
+</html>
