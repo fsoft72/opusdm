@@ -2,6 +2,10 @@
 
 ## 2026-12-27
 
+### Docs: README, supported Ubuntu versions
+
+- The packages are for Ubuntu 26.04 and newer (owner statement; releases after 26.04 not tested here).
+
 ### Docs: README added
 
 - New root `README.md` (pitch, screenshot, features, install, status, build from source). GitHub repository description, homepage and topics set. No code changed, nothing built; the install and build commands were copied from the website and the release workflow and not run.

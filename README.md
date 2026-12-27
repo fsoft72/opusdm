@@ -32,7 +32,7 @@ the focused one is the **SOURCE**, the previous one is the **DEST**.
 
 ## Install
 
-Signed apt repository for **amd64**, built for **Ubuntu 26.04**:
+Signed apt repository for **amd64**, for **Ubuntu 26.04 and newer**:
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
