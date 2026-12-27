@@ -2,6 +2,10 @@
 
 ## 2026-12-27
 
+### CI: packages for Ubuntu 26.04 and 26.10
+
+- `release-deb.yml` builds in a matrix on 26.04 and 26.10, with the version suffix `~ubuntuNN.NN`; the apt job takes the packages of both. Install instructions on the website and in the README still use the `stable` suite (26.04 build): change them after the first tag that publishes `resolute` and `stonking`. Verified only by a manual workflow run (see the next commit or the run page); publishing is NOT exercised until a tag.
+
 ### Docs: README, supported Ubuntu versions
 
 - README and website say "native packages for Ubuntu" (amd64), with no release number (owner decision).

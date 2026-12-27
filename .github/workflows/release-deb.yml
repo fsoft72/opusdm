@@ -1,8 +1,10 @@
 name: release-deb
 
-# Builds the opusdm .deb on Ubuntu 26.04 when a version tag is pushed and
-# attaches it to the GitHub Release of that tag. "workflow_dispatch" builds the
-# package without publishing it (the .deb is kept as a run artifact).
+# Builds the opusdm .deb files on Ubuntu 26.04 and 26.10 when a version tag is
+# pushed and attaches them to the GitHub Release of that tag. The version suffix
+# "~ubuntuNN.NN" keeps them apart and selects their apt suite (see
+# scripts/build-apt-repo.sh). "workflow_dispatch" builds the packages without
+# publishing them (they are kept as run artifacts).
 on:
   push:
     tags: ["v*"]
@@ -14,7 +16,12 @@ permissions:
 jobs:
   deb:
     runs-on: ubuntu-latest
-    container: ubuntu:26.04
+    strategy:
+      # A failure on one release must not hide the result of the other
+      fail-fast: false
+      matrix:
+        release: ["26.04", "26.10"]
+    container: ubuntu:${{ matrix.release }}
     steps:
       # The second block is for opusdm-compositor (libseat-sys / libudev-sys probe with
       # pkg-config, input-sys / gbm-sys / xkbcommon link -linput -lgbm -lxkbcommon)
@@ -41,11 +48,13 @@ jobs:
           [ "v$VERSION" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION" >&2; exit 1; }
 
       - name: Build the .deb
+        env:
+          DEB_VERSION_SUFFIX: "~ubuntu${{ matrix.release }}"
         run: scripts/build-deb.sh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opusdm-deb
+          name: opusdm-deb-${{ matrix.release }}
           path: target/deb/*.deb
 
       - name: Attach the .deb to the release
@@ -70,7 +79,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: opusdm-deb
+          pattern: opusdm-deb-*
+          merge-multiple: true
           path: deb
 
       - name: Get the current repository content
