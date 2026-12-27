@@ -1,6 +1,7 @@
 # Changes
 
 ## 2026-12-27
+- Version bump to **0.33.0** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 
 ### CI: packages for Ubuntu 26.04 and 26.10
 
