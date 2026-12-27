@@ -13,8 +13,12 @@ use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
 const TAG: &str = "opusdm-terminal";
 
 /// Property marking the drop-down window, so `picom.conf` can leave out its
-/// shadow and fade: they would show around the area still see-through.
+/// shadow and fade: they would show around the area still see-through. It goes
+/// on the window manager's frame too (see [`after_map`]).
 const MARK: &str = "_OPUSDM_DROP_DOWN";
+
+/// Property with the opacity of a window, read by the compositor.
+const OPACITY: &str = "_NET_WM_WINDOW_OPACITY";
 
 /// Name of the layer surface for the compositor.
 const NAMESPACE: &str = "opusdm-drop-down";
@@ -84,16 +88,38 @@ pub fn before_map(window: &gtk::ApplicationWindow, geometry: MonitorRect) {
 }
 
 /// Assert the geometry and the states of the mapped `window` again, for a
-/// window manager that placed it by itself or dropped the states.
+/// window manager that placed it by itself or dropped the states, and mark its
+/// frame. On a hide openbox takes the window out of the frame before the
+/// compositor is done with it: with the mark only on the window, picom would
+/// fade out the empty frame, a dark flash as big as the window.
 pub fn after_map(window: &gtk::ApplicationWindow, geometry: MonitorRect) {
     let (x, y, w, h) = geometry;
     let Some(xid) = _xid(window) else { return };
     let pinned = opusdm_ui::with_x11(|x11| {
+        if let Some(frame) = x11.frame_of(xid)? { x11.set_cardinal(frame, MARK, Some(1))?; }
         x11.pin_geometry(xid, x, y, w.max(1) as u32, h.max(1) as u32)?;
         x11.add_wm_states(xid, &STATES)
     });
     if let Err(e) = pinned {
         opusdm_ipc::err_log!(TAG, "drop-down: cannot place the window: {e}");
+    }
+}
+
+/// Make the frame of `window` see-through, just before the window is hidden.
+/// The window manager hides its frame a moment after GTK hides the window: a
+/// compositor that draws in between shows the empty frame, a dark flash. Only
+/// the frame is changed: every map gets a new one.
+pub fn before_unmap(window: &gtk::ApplicationWindow) {
+    if !opusdm_ipc::session::is_x11() { return; }
+    let Some(xid) = _xid(window) else { return };
+    // Waits for the server: GTK hides the window over another connection.
+    let hidden = opusdm_ui::with_x11(|x11| {
+        let Some(frame) = x11.frame_of(xid)? else { return Ok(()) };
+        x11.set_cardinal(frame, OPACITY, Some(0))?;
+        Ok(opusdm_ui::x11_sync(x11.conn())?)
+    });
+    if let Err(e) = hidden {
+        opusdm_ipc::err_log!(TAG, "drop-down: cannot make the frame see-through, the hide may flash: {e}");
     }
 }
 
@@ -219,6 +245,8 @@ mod tests {
     use super::*;
     use opusdm_ui::layer::{Exclusive, Margins};
     use std::io::Write;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
 
     #[test]
     fn the_window_is_half_the_monitor_under_a_top_panel() {
@@ -284,5 +312,44 @@ mod tests {
             window.destroy();
         });
         if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, the X11 properties were not read"); }
+    }
+
+    /// The first value of the cardinal property `name` of `target`.
+    fn _cardinal(target: u32, name: &'static str) -> Option<u32> {
+        opusdm_ui::with_x11(|x11| {
+            let reply = x11.conn().get_property(false, target, x11.atom(name)?, AtomEnum::CARDINAL, 0, 1)?.reply()?;
+            Ok(reply.value32().and_then(|mut values| values.next()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_frame_is_marked_once_mapped_and_see_through_before_the_unmap() {
+        let ran = crate::gtk_test::run(|| {
+            let window = gtk::ApplicationWindow::builder().build();
+            gtk::prelude::WidgetExt::realize(&window);
+            let xid = opusdm_ui::x11_window_id(&window).expect("an X11 window");
+            // What a window manager does when it adopts the window.
+            let frame = opusdm_ui::with_x11(|x11| {
+                let frame = x11.conn().generate_id()?;
+                let aux = CreateWindowAux::new().override_redirect(1);
+                x11.conn().create_window(x11rb::COPY_DEPTH_FROM_PARENT, frame, x11.root(), 0, 0, 640, 200, 0, WindowClass::INPUT_OUTPUT, 0, &aux)?.check()?;
+                x11.conn().reparent_window(xid, frame, 0, 0)?.check()?;
+                Ok(frame)
+            })
+            .unwrap();
+            after_map(&window, (0, 40, 640, 200));
+            assert_eq!((_cardinal(frame, MARK), _cardinal(frame, OPACITY)), (Some(1), None));
+            before_unmap(&window);
+            assert_eq!(_cardinal(frame, OPACITY), Some(0));
+            assert_eq!(_cardinal(xid, OPACITY), None, "the window stays visible at its next map");
+            opusdm_ui::with_x11(|x11| {
+                x11.conn().reparent_window(xid, x11.root(), 0, 0)?.check()?;
+                Ok(x11.conn().destroy_window(frame)?.check()?)
+            })
+            .unwrap();
+            window.destroy();
+        });
+        if !ran { let _ = writeln!(std::io::stderr(), "SKIPPED: no display, the frame was not read"); }
     }
 }

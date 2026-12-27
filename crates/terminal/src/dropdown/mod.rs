@@ -118,7 +118,10 @@ impl DropDown {
             Effect::SlideDown => self._slide_down(),
             Effect::BringHere => self._bring_here(),
             Effect::SlideUp => self._slide_to(0.0),
-            Effect::Unmap => self.content.window.set_visible(false),
+            Effect::Unmap => {
+                place::before_unmap(&self.content.window);
+                self.content.window.set_visible(false);
+            }
         }
     }
 
