@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpusDM - the Linux desktop built around the file manager</title>
+<meta name="description" content="OpusDM is a native Rust + GTK4 desktop for Linux power users, with file panels modelled on Directory Opus Magellan II for Amiga and its own viewer, terminal, panel and tools.">
+<meta property="og:title" content="OpusDM - the Linux desktop built around the file manager">
+<meta property="og:description" content="One coherent Rust desktop instead of a pile of separate apps.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://fsoft72.github.io/opusdm/assets/img/hero.webp">
+<link rel="icon" href="assets/img/opusdm-logo.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="#top"><img src="assets/img/opusdm-logo.png" alt="" width="34" height="33"><span>Opus<b>DM</b></span></a>
+  <nav aria-label="Sections">
+    <a href="#replaces">Replaces</a>
+    <a href="#lister">Lister</a>
+    <a href="#viewer">Viewer</a>
+    <a href="#sidecar">Sidecar</a>
+    <a href="#terminal">Terminal</a>
+    <a href="#panel">Panel</a>
+    <a href="#settings">Settings</a>
+    <a href="#install">Install</a>
+  </nav>
+  <a class="btn btn-ghost" href="https://github.com/fsoft72/opusdm">GitHub</a>
+</header>
+
+<main id="main">
+
+<section class="hero" id="top">
+  <img class="hero-logo" src="assets/img/opusdm-full.png" alt="OpusDM" width="640" height="210">
+  <h1>The desktop that works<br><span class="grad">like a file manager.</span></h1>
+  <p class="lead">A native Linux desktop for people who live in their files. Panels modelled on <strong>Directory Opus Magellan II</strong> for Amiga, plus its own viewer, terminal, panel, dock and tools, all written in Rust.</p>
+  <p class="cta">
+    <a class="btn btn-sun" href="#install">Install OpusDM</a>
+    <a class="btn btn-ghost" href="#replaces">See what it replaces</a>
+  </p>
+  <ul class="chips">
+    <li>Rust + GTK4</li><li>No Electron</li><li>X11 and its own Wayland session</li><li>MIT licence</li>
+  </ul>
+  <figure class="shot shot-hero">
+    <button class="zoom" type="button"><img src="assets/img/hero.webp" alt="Two OpusDM file windows side by side, one marked SOURCE with three files selected and one marked DEST, under the OpusDM panel" width="1280" height="720" fetchpriority="high"></button>
+    <figcaption><span class="tag tag-source">SOURCE</span> where files come from <span class="tag tag-dest">DEST</span> where they go</figcaption>
+  </figure>
+</section>
+
+<section class="band heritage">
+  <div class="split">
+    <div class="reveal">
+      <p class="eyebrow">Heritage</p>
+      <h2>Born on the Amiga. Rebuilt for Linux.</h2>
+      <p>Directory Opus Magellan II showed that a file manager could be the whole desktop: any number of windows, a clear source and destination, and every button yours to redefine. The OpusDM file panels are based directly on it.</p>
+      <p>Open as many <strong>Listers</strong> as you like. The focused one is the <em>SOURCE</em>, the previous one is the <em>DEST</em>. Press <kbd>F5</kbd> to copy, <kbd>F6</kbd> to move. Pin a role to keep it, or lock several destinations and one copy feeds them all.</p>
+      <blockquote>"Amiga will never die" - from the OpusDM About box</blockquote>
+    </div>
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/about.webp" alt="The About OpusDM window: a humble Linux tribute to Amiga Directory Opus" width="684" height="500" loading="lazy"></button>
+    </figure>
+  </div>
+</section>
+
+<section class="wrap" id="replaces">
+  <p class="eyebrow">One desktop, not a pile of apps</p>
+  <h2>Tools you would normally install one by one</h2>
+  <p class="sub">Each of these is part of OpusDM and made to work with the rest of the desktop.</p>
+  <div class="grid cards">
+    <article class="card reveal"><h3>PDF reader, image viewer, comic and e-book reader</h3><p><code>opusdm-viewer</code> opens PDF, SVG, pictures, video, EPUB, CBZ/CBR, Markdown and source code. No browser tab for a PDF.</p></article>
+    <article class="card reveal"><h3>Preview pane or quick look add-on</h3><p>The <strong>Sidecar</strong> follows your cursor through any local folder, at full viewer quality.</p></article>
+    <article class="card reveal"><h3>Tiling terminal emulator</h3><p><code>opusdm-terminal</code>: tabs, nested splits, drop-down mode and an AI agent sidebar, on the VTE engine.</p></article>
+    <article class="card reveal"><h3>System monitor</h3><p>CPU per core, memory, network, CPU and GPU (NVIDIA, AMD) temperature and the busiest processes, in the panel.</p></article>
+    <article class="card reveal"><h3>Bulk renamer</h3><p>Regex, numbering and case rules with a live preview, on <kbd>F2</kbd>.</p></article>
+    <article class="card reveal"><h3>Archive manager</h3><p>ZIP, TAR, 7Z, RAR, ISO and more open like folders. Copy out what you need.</p></article>
+    <article class="card reveal"><h3>FTP client</h3><p>FTP, FTPS and SFTP: type the address in the path bar and the server is a folder.</p></article>
+    <article class="card reveal"><h3>Encryption tool</h3><p>XChaCha20-Poly1305 with Argon2id, from the right-click menu.</p></article>
+    <article class="card reveal"><h3>Screenshot and media player</h3><p>Capture, annotate and save with <code>opusdm-shot</code>; play audio and video with <code>opusdm-player</code>.</p></article>
+    <article class="card reveal"><h3>Launcher and clipboard manager</h3><p>A run window with ranked suggestions, and a clipboard history in the panel.</p></article>
+    <article class="card reveal"><h3>Notification daemon and screen lock</h3><p>Popups with history and Do not disturb; a lock screen with dimming and suspend support.</p></article>
+    <article class="card reveal"><h3>Settings centre</h3><p>Network and VPN, Bluetooth, printers, firewall, monitors, input devices and the application menu.</p></article>
+  </div>
+</section>
+
+<section class="wrap" id="lister">
+  <p class="eyebrow">The Lister</p>
+  <h2>A file manager for people with opinions</h2>
+  <div class="split">
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/rename.webp" alt="Batch Rename dialog with a prefix and sequence numbers, showing a live preview of the new names" width="1280" height="720" loading="lazy"></button>
+      <figcaption>Batch rename: see every new name before you commit</figcaption>
+    </figure>
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/palette.webp" alt="The command palette listing commands and their shortcuts" width="1280" height="720" loading="lazy"></button>
+      <figcaption>Command palette: every command, <kbd>Ctrl</kbd>+<kbd>P</kbd></figcaption>
+    </figure>
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/archive.webp" alt="A ZIP archive open as a folder in a Lister" width="1006" height="660" loading="lazy"></button>
+      <figcaption>A ZIP is just another folder</figcaption>
+    </figure>
+    <ul class="ticks reveal">
+      <li><strong>Find and Search in Files</strong>, results streamed while it runs</li>
+      <li><strong>Directory compare</strong>: only here, newer, different, then select what to copy</li>
+      <li><strong>SHA-256 and MD5</strong> checksums, recursive folder sizes</li>
+      <li><strong>Type-to-find</strong> and fuzzy filtering with <kbd>/</kbd></li>
+      <li><strong>Trash</strong> with restore, permissions, links, join and split</li>
+      <li><strong>File types</strong> matched by name, content, size and date</li>
+      <li><strong>Live refresh</strong> with inotify, instant back and forward</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band" id="viewer">
+  <div class="wrap">
+    <p class="eyebrow">opusdm-viewer</p>
+    <h2>One viewer. Native code. No browser.</h2>
+    <p class="sub">Written in Rust and compiled to machine code. PDF pages are drawn by <strong>hayro</strong> and SVG by <strong>resvg</strong>, both Rust renderers; video plays through GStreamer. Zoom, rotate, search in documents and text, thumbnails and slideshow are built in.</p>
+    <div class="tabs" data-tabs>
+      <div role="tablist" aria-label="File formats">
+        <button role="tab" type="button" aria-selected="true" aria-controls="v-pdf" id="t-pdf">PDF</button>
+        <button role="tab" type="button" aria-selected="false" aria-controls="v-comic" id="t-comic">CBZ / CBR</button>
+        <button role="tab" type="button" aria-selected="false" aria-controls="v-epub" id="t-epub">EPUB</button>
+        <button role="tab" type="button" aria-selected="false" aria-controls="v-md" id="t-md">Markdown</button>
+        <button role="tab" type="button" aria-selected="false" aria-controls="v-src" id="t-src">Source</button>
+        <button role="tab" type="button" aria-selected="false" aria-controls="v-svg" id="t-svg">SVG</button>
+        <button role="tab" type="button" aria-selected="false" aria-controls="v-video" id="t-video">Video</button>
+      </div>
+      <figure class="shot" role="tabpanel" id="v-pdf" aria-labelledby="t-pdf"><button class="zoom" type="button"><img src="assets/img/view-pdf.webp" alt="A PDF report in the viewer with page navigation and search" width="1006" height="636" loading="lazy"></button></figure>
+      <figure class="shot" role="tabpanel" id="v-comic" aria-labelledby="t-comic" hidden><button class="zoom" type="button"><img src="assets/img/view-comic.webp" alt="A comic book page in the viewer" width="1006" height="636" loading="lazy"></button></figure>
+      <figure class="shot" role="tabpanel" id="v-epub" aria-labelledby="t-epub" hidden><button class="zoom" type="button"><img src="assets/img/view-epub.webp" alt="An EPUB book in the viewer" width="1006" height="636" loading="lazy"></button></figure>
+      <figure class="shot" role="tabpanel" id="v-md" aria-labelledby="t-md" hidden><button class="zoom" type="button"><img src="assets/img/view-markdown.webp" alt="Rendered Markdown with a table, task list and code" width="1006" height="636" loading="lazy"></button></figure>
+      <figure class="shot" role="tabpanel" id="v-src" aria-labelledby="t-src" hidden><button class="zoom" type="button"><img src="assets/img/view-source.webp" alt="Rust source with syntax colours and line numbers" width="1006" height="636" loading="lazy"></button></figure>
+      <figure class="shot" role="tabpanel" id="v-svg" aria-labelledby="t-svg" hidden><button class="zoom" type="button"><img src="assets/img/view-svg.webp" alt="An SVG drawing in the viewer" width="1006" height="636" loading="lazy"></button></figure>
+      <figure class="shot" role="tabpanel" id="v-video" aria-labelledby="t-video" hidden><button class="zoom" type="button"><img src="assets/img/view-video.webp" alt="A video playing in the viewer" width="1006" height="636" loading="lazy"></button></figure>
+    </div>
+  </div>
+</section>
+
+<section class="wrap" id="sidecar">
+  <p class="eyebrow">Signature feature</p>
+  <h2>The Sidecar <span class="keys"><kbd>Shift</kbd>+<kbd>F3</kbd></span></h2>
+  <p class="sub">A viewer window tied to your file list. Walk the folder with the arrow keys and each file appears next to it, while the keyboard stays in the Lister. Select several files and you get a gallery; press <kbd>Del</kbd> and the file you are looking at goes to the trash (after a confirmation), then the next one shows up. Sorting a photo dump has never been this quick.</p>
+  <figure class="shot shot-wide reveal">
+    <button class="zoom" type="button"><img src="assets/img/sidecar.webp" alt="A Lister with a picture selected and the Sidecar viewer showing it beside the list" width="1280" height="720" loading="lazy"></button>
+  </figure>
+</section>
+
+<section class="band" id="terminal">
+  <div class="wrap">
+    <p class="eyebrow">opusdm-terminal</p>
+    <h2>Tabs, splits, speed</h2>
+    <p class="sub">Built on <strong>VTE</strong>, the native terminal engine of GNOME, driven from Rust. No web view between you and your shell.</p>
+    <figure class="shot shot-wide reveal">
+      <button class="zoom" type="button"><img src="assets/img/terminal.webp" alt="The OpusDM terminal with two tabs and three split panes running ls, grep and top" width="1280" height="720" loading="lazy"></button>
+    </figure>
+    <div class="grid three">
+      <article class="card reveal"><h3>Nested splits and tabs</h3><p><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> or <kbd>O</kbd> to split, <kbd>Alt</kbd>+arrows to move, drag to reorder tabs, themes with 16-colour palettes.</p></article>
+      <article class="card reveal"><h3>Drop-down mode</h3><p><kbd>Ctrl</kbd>+<kbd>1</kbd> slides it from the top of the screen. Hide it and your programs keep running.</p></article>
+      <article class="card reveal"><h3>AI agent sidebar</h3><p>Chat with Claude Code, pi or any ACP agent beside your shell. Off until you open it.</p></article>
+    </div>
+  </div>
+</section>
+
+<section class="wrap" id="panel">
+  <p class="eyebrow">opusdm-hub</p>
+  <h2>Everything worth knowing, always in sight</h2>
+  <p class="sub">The hub runs your file jobs and draws the desktop, panel and dock. The panel keeps CPU, memory, network traffic and temperatures on screen; one click opens the details.</p>
+  <div class="split">
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/monitor.webp" alt="CPU details popup with per core load, CPU and GPU temperature and busiest processes" width="1280" height="720" loading="lazy"></button>
+      <figcaption>Per core load, CPU and GPU (NVIDIA, AMD) temperature, busiest processes</figcaption>
+    </figure>
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/appmenu.webp" alt="The OpusDM application menu with a filter field" width="1280" height="720" loading="lazy"></button>
+      <figcaption>Application menu, virtual desktops, tray, window list</figcaption>
+    </figure>
+    <figure class="shot reveal">
+      <button class="zoom" type="button"><img src="assets/img/calendar.webp" alt="The calendar opened from the panel clock" width="1280" height="720" loading="lazy"></button>
+      <figcaption>Calendar with appointments and reminders</figcaption>
+    </figure>
+    <ul class="ticks reveal">
+      <li>Audio, network, VPN, Bluetooth, battery and printer icons</li>
+      <li>USB devices: mount, open, eject</li>
+      <li>Notification history and Do not disturb</li>
+      <li>Dock on any free edge, with drag and drop</li>
+      <li>Edge snapping, rotating picture and video wallpapers</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band" id="automation">
+  <div class="wrap">
+    <p class="eyebrow">For power users</p>
+    <h2>Everything is a Function</h2>
+    <p class="sub">A Function is an ordered list of steps: internal commands, programs, questions, scripts. The same engine sits behind buttons, hotkeys, menus, file types and events.</p>
+    <div class="grid three">
+      <article class="card reveal"><h3>Global hotkeys</h3><p>Bind a Function, a shell command, a program or a script to your own key combinations.</p></article>
+      <article class="card reveal"><h3>JavaScript scripts and applets</h3><p>A built-in editor with a reference panel, and desktop widgets (X11 session) written in a few lines.</p></article>
+      <article class="card reveal"><h3>Button banks</h3><p>Floating toolbars of your own, with a different action on left, middle and right click.</p></article>
+    </div>
+  </div>
+</section>
+
+<section class="wrap" id="settings">
+  <p class="eyebrow">opusdm-settings</p>
+  <h2>Every setting in one place</h2>
+  <p class="sub">Click any picture to enlarge it. OpusDM's own settings are plain JSON in <code>~/.config/opusdm/</code>, so you can version and share it.</p>
+  <div class="gallery">
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-desktop.webp" alt="Settings: desktop, theme, panel and icon grid" width="1280" height="680" loading="lazy"></button><figcaption>Desktop</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-windows.webp" alt="Settings: window transparency and snapping" width="1280" height="680" loading="lazy"></button><figcaption>Windows</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-background.webp" alt="Settings: desktop background list" width="1280" height="680" loading="lazy"></button><figcaption>Background</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-lister.webp" alt="Settings: file window behaviour and screen lock" width="1280" height="680" loading="lazy"></button><figcaption>Lister</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-startup.webp" alt="Settings: startup applications" width="1280" height="680" loading="lazy"></button><figcaption>Startup apps</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-hotkeys.webp" alt="Settings: global hotkeys editor" width="1280" height="680" loading="lazy"></button><figcaption>Hotkeys</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-filetypes.webp" alt="Settings: file type editor" width="1280" height="680" loading="lazy"></button><figcaption>File types</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-network.webp" alt="Settings: network connections" width="1280" height="680" loading="lazy"></button><figcaption>Network</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-printers.webp" alt="Settings: printers" width="1280" height="680" loading="lazy"></button><figcaption>Printers</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-bluetooth.webp" alt="Settings: Bluetooth" width="1280" height="680" loading="lazy"></button><figcaption>Bluetooth</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-screens.webp" alt="Screens: resolution, refresh rate, rotation and scale" width="760" height="674" loading="lazy"></button><figcaption>Screens</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-theme.webp" alt="Theme editor" width="1280" height="720" loading="lazy"></button><figcaption>Theme editor</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-theme-colours.webp" alt="Theme editor colours, including SOURCE and DEST" width="1280" height="720" loading="lazy"></button><figcaption>Theme colours</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-functions.webp" alt="Function manager" width="1280" height="680" loading="lazy"></button><figcaption>Functions</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-scripts.webp" alt="JavaScript scripts window" width="1280" height="680" loading="lazy"></button><figcaption>Scripts</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-banks.webp" alt="Button banks window" width="1280" height="680" loading="lazy"></button><figcaption>Button banks</figcaption></figure>
+    <figure class="shot"><button class="zoom" type="button"><img src="assets/img/set-apps.webp" alt="Application menu editor" width="1280" height="680" loading="lazy"></button><figcaption>Apps editor</figcaption></figure>
+  </div>
+</section>
+
+<section class="band" id="install">
+  <div class="wrap narrow">
+    <p class="eyebrow">Install</p>
+    <h2>Add the repository, then apt install</h2>
+    <p class="sub">Signed apt repository for <strong>amd64</strong>, built for Ubuntu 26.04.</p>
+    <div class="code">
+      <button class="copy" type="button" data-copy="#cmd">Copy</button>
+<pre id="cmd" tabindex="0">sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://fsoft72.github.io/opusdm/opusdm.gpg -o /etc/apt/keyrings/opusdm.gpg
+echo "deb [signed-by=/etc/apt/keyrings/opusdm.gpg] https://fsoft72.github.io/opusdm stable main" | sudo tee /etc/apt/sources.list.d/opusdm.list
+sudo apt update
+sudo apt install opusdm</pre>
+    </div>
+    <p class="note">Then pick the OpusDM session at login. The native Wayland compositor ships in the <code>opusdm-compositor</code> package. Full documentation: <a href="https://github.com/fsoft72/opusdm/blob/master/docs/usage.md">user guide</a>.</p>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <p><img src="assets/img/opusdm-logo.png" alt="" width="28" height="27" loading="lazy"> OpusDM - written with respect and dedication by Fabio Rotondo. MIT licence.</p>
+  <p><a href="https://github.com/fsoft72/opusdm">Source code</a> · <a href="https://github.com/fsoft72/opusdm/issues">Report a problem</a></p>
+  <p class="small">Directory Opus is a trademark of its owners. OpusDM is an independent tribute and is not affiliated with them.</p>
+</footer>
+
+<dialog id="lightbox" aria-label="Screenshot">
+  <button type="button" class="close" aria-label="Close">×</button>
+  <img alt="">
+</dialog>
+
+<script src="assets/main.js"></script>
+</body>
+</html>
