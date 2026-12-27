@@ -2,6 +2,10 @@
 
 ## 2026-12-27
 
+### Docs: README added
+
+- New root `README.md` (pitch, screenshot, features, install, status, build from source). GitHub repository description, homepage and topics set. No code changed, nothing built; the install and build commands were copied from the website and the release workflow and not run.
+
 ### Docs: old plans and specs removed
 
 - Removed 90 files from `docs/superpowers/plans/` and `docs/superpowers/specs/`. Kept the last 4 dates with work (2026-11-30, 12-01, 12-12, 12-26): 11 files. `QA-checklist.md` untouched. Doc comments in `crates/*`, `docs/dock.md` and `docs/usage.md` still name some removed specs: read them from git history. No code changed, nothing built.
