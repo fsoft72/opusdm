@@ -2,6 +2,10 @@
 
 ## 2026-12-27
 
+### Docs: old plans and specs removed
+
+- Removed 90 files from `docs/superpowers/plans/` and `docs/superpowers/specs/`. Kept the last 4 dates with work (2026-11-30, 12-01, 12-12, 12-26): 11 files. `QA-checklist.md` untouched. Doc comments in `crates/*`, `docs/dock.md` and `docs/usage.md` still name some removed specs: read them from git history. No code changed, nothing built.
+
 ### Website: viewer guide corrected
 
 - `site/viewer.html` said PDF text cannot be selected: wrong (taken from `docs/usage.md` 3.28, which is out of date). Now documents selection and Ctrl+C, the continuous view (`C`), sharp zoom, Ctrl+S export. Checked against `keys.rs` and `window/pdf.rs`. No Rust code changed.
