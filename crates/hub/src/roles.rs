@@ -186,8 +186,9 @@ pub fn apply_role_event(mut s: RoleState, ev: RoleEvent) -> (RoleState, Vec<Role
                 s.slots.remove(id);
             }
             // The Lister of the new desktop may have reported focus while
-            // the SOURCE left behind was still locked: apply it now.
-            let replay = last_focused.filter(|id| was_locked && !s.source_locked() && !away.contains(id));
+            // the SOURCE left behind was still locked: apply it now. A Lister
+            // that still has a role (shown on all desktops) keeps it as is.
+            let replay = last_focused.filter(|id| was_locked && !s.source_locked() && !away.contains(id) && !s.has_role(*id));
             if let Some(id) = replay {
                 s = apply_role_event(s, RoleEvent::FocusGained(id)).0;
             }
@@ -396,6 +397,18 @@ mod tests {
         let (s, fx) = ev(s, RoleEvent::Left { away: vec![a], last_focused: Some(b) });
         assert_eq!(s.source(), Some(b));
         assert_eq!(fx, vec![RoleEffect::Broadcast]);
+    }
+
+    #[test]
+    fn a_dest_that_stays_is_not_promoted_by_the_replay() {
+        let (a, b, _) = ids();
+        let (s, _) = ev(RoleState::default(), RoleEvent::FocusGained(b));
+        let (s, _) = ev(s, RoleEvent::FocusGained(a)); // a source, b dest
+        let (s, _) = ev(s, RoleEvent::Lock(a));
+        let (s, _) = ev(s, RoleEvent::FocusGained(b)); // refused by the lock
+        let (s, _) = ev(s, RoleEvent::Left { away: vec![a], last_focused: Some(b) });
+        assert_eq!(s.source(), None);
+        assert_eq!(s.dests(), vec![b]);
     }
 
     #[test]
