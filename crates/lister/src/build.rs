@@ -139,6 +139,10 @@ fn build_stat_bar() -> StatBarWidgets {
     container.append(&star_btn);
     let pin_btn = crate::icons::icon_toggle_button(crate::icons::SVG_PIN, "Pin / Lock Role", 14);
     pin_btn.add_css_class("pin-btn");
+    // A click must not move the focus here: the button turns insensitive when
+    // the hub takes the role away (desktop switch), and a window whose focus
+    // widget is insensitive reports no focus when it is shown again.
+    pin_btn.set_focus_on_click(false);
     container.append(&pin_btn);
     let role_badge = gtk::Label::new(Some("NONE"));
     // Fixed pixel width so it never reflows between SOURCE/DEST/NONE -

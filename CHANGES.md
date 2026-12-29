@@ -4,7 +4,8 @@
 ### Hub: Listers lose their role when their desktop is left
 
 - On a virtual desktop switch every Lister with no window on the shown desktop becomes NONE and loses its lock (`crates/hub/src/desktop_leave.rs`, `RoleEvent::Left`). Listers shown on all desktops keep it. X11 and opusdm-compositor; other Wayland compositors are unchanged. Lister and IPC protocol unchanged.
-- Verified: `cargo test -p opusdm-hub`, clippy, release build. NOT verified yet: any real session (X11 or opusdm-compositor).
+- Lister: a click on the pin button no longer takes the keyboard focus. With the focus left there, the button turned insensitive when the role was taken away and the window reported no focus when shown again, so it stayed NONE.
+- Verified: `cargo test -p opusdm-hub -p opusdm-lister`, release build, and an isolated X11 sandbox (headless labwc, rootful Xwayland, openbox): roles cleared with and without pin, SOURCE taken again on return, path bar Enter, double click, parent button, Alt+Left/Right, Copy to the DEST. NOT verified: the live session, global hotkeys, function run, F-keys, opusdm-compositor. `cargo clippy --all-targets -D warnings` fails in `opusdm-wayland` (not touched here); hub-only lint shows no warning in the new code.
 
 ### Settings: Default Apps page
 
