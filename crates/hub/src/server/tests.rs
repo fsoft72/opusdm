@@ -2206,3 +2206,29 @@ fn a_desktop_copy_with_no_dest_does_nothing() {
     }
     assert!(file.exists());
 }
+
+#[test]
+fn a_left_desktop_takes_the_roles_of_its_listers() {
+    let (_td, listener, path) = bind_temp();
+    let handle = spawn_server(listener, Box::new(|_p| {}));
+    let mut a = connect(&path);
+    let mut b = connect(&path);
+    send(&mut a, &ToHub::Register { pid: 1, initial_path: "/a".into(), version: opusdm_ipc::PROTOCOL_VERSION }).unwrap();
+    let _wa: Welcome = recv(&mut a).unwrap().unwrap();
+    send(&mut b, &ToHub::Register { pid: 2, initial_path: "/b".into(), version: opusdm_ipc::PROTOCOL_VERSION }).unwrap();
+    let wb: Welcome = recv(&mut b).unwrap().unwrap();
+    send(&mut a, &ToHub::FocusGained).unwrap();
+    let _: ToLister = recv(&mut b).unwrap().unwrap();
+    send(&mut b, &ToHub::FocusGained).unwrap();
+    let _: ToLister = recv(&mut b).unwrap().unwrap();
+
+    handle.cmd_tx.send(HubCmd::DesktopLeft(vec![1])).unwrap();
+    let after: ToLister = recv(&mut b).unwrap().unwrap();
+    match after {
+        ToLister::RoleChanged { source, dests, .. } => {
+            assert_eq!(source, Some(wb.lister_id));
+            assert!(dests.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+}

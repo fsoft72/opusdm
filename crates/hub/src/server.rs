@@ -137,6 +137,9 @@ pub enum HubCmd {
     Shutdown,
     /// A child process exited (from the SIGCHLD reaper).
     ChildExited(u32),
+    /// The virtual desktop changed (see [`crate::desktop_leave`]): these
+    /// processes have no window on the one shown now.
+    DesktopLeft(Vec<u32>),
 }
 
 /// Channels the GTK side keeps to talk to the server.
@@ -463,6 +466,8 @@ struct Hub {
     /// new Lister.
     next_conn: u64,
     roles: RoleState,
+    /// The connection that reported focus last, see [`RoleEvent::Left`].
+    last_focused: Option<u64>,
     /// Loaded once at startup; kept in memory and updated in place by
     /// `ToHub::SetSettings`. Never re-read from disk after this.
     current_settings: opusdm_ipc::Settings,
@@ -631,6 +636,7 @@ impl Hub {
             }
 
             ToHub::FocusGained => {
+                self.last_focused = Some(cid);
                 apply_role(&mut self.roles, RoleEvent::FocusGained(ListerId(cid)), &mut self.conns, &self.evt_tx);
             }
 
@@ -1289,6 +1295,20 @@ impl Hub {
         );
     }
 
+    /// The Listers of the processes `pids` are no longer on the shown virtual
+    /// desktop: they lose their role and lock.
+    fn desktop_left(&mut self, pids: &[u32]) {
+        let away: Vec<ListerId> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.registered && pids.contains(&c.pid))
+            .map(|(cid, _)| ListerId(*cid))
+            .collect();
+        if away.is_empty() { return; }
+        let last_focused = self.last_focused.filter(|cid| self.conns.get(cid).is_some_and(|c| c.registered)).map(ListerId);
+        apply_role(&mut self.roles, RoleEvent::Left { away, last_focused }, &mut self.conns, &self.evt_tx);
+    }
+
     /// A command arrived from the GTK toolbar (or the SIGCHLD reaper).
     /// Returns `false` when the owner loop should shut down.
     fn gtk_cmd(&mut self, cmd: HubCmd) -> bool {
@@ -1312,6 +1332,8 @@ impl Hub {
             }
 
             HubCmd::SetBackground(path) => self.apply_background_image(path, None),
+
+            HubCmd::DesktopLeft(pids) => self.desktop_left(&pids),
 
             HubCmd::CancelJob(id) => self.engine.cancel(id),
 
@@ -1471,6 +1493,7 @@ fn owner_loop(
         conns: HashMap::new(),
         next_conn: 1,
         roles: RoleState::default(),
+        last_focused: None,
         current_settings: opts.initial_settings.unwrap_or_else(settings::load_settings),
         current_desktop,
         hidden: false,

@@ -103,6 +103,9 @@ pub enum RoleEvent {
     Unlock(ListerId),
     /// A Lister disconnected.
     Dropped(ListerId),
+    /// The virtual desktop changed: the `away` Listers are not on the one
+    /// shown now. `last_focused` is the Lister that reported focus last.
+    Left { away: Vec<ListerId>, last_focused: Option<ListerId> },
 }
 
 /// What the caller must do after applying an event.
@@ -176,6 +179,18 @@ pub fn apply_role_event(mut s: RoleState, ev: RoleEvent) -> (RoleState, Vec<Role
         }
         RoleEvent::SetRole(id, Role::None) => {
             s.slots.remove(&id);
+        }
+        RoleEvent::Left { away, last_focused } => {
+            let was_locked = s.source_locked();
+            for id in &away {
+                s.slots.remove(id);
+            }
+            // The Lister of the new desktop may have reported focus while
+            // the SOURCE left behind was still locked: apply it now.
+            let replay = last_focused.filter(|id| was_locked && !s.source_locked() && !away.contains(id));
+            if let Some(id) = replay {
+                s = apply_role_event(s, RoleEvent::FocusGained(id)).0;
+            }
         }
     }
 
@@ -344,5 +359,57 @@ mod tests {
         assert_eq!(s.source(), None);
         assert_eq!(s.dests(), vec![a]);
         assert_eq!(fx, vec![RoleEffect::Broadcast]);
+    }
+
+    /// a locked SOURCE and b locked DEST.
+    fn locked_pair(a: ListerId, b: ListerId) -> RoleState {
+        let (s, _) = ev(RoleState::default(), RoleEvent::FocusGained(a));
+        let (s, _) = ev(s, RoleEvent::Lock(a));
+        let (s, _) = ev(s, RoleEvent::SetRole(b, Role::Dest));
+        ev(s, RoleEvent::Lock(b)).0
+    }
+
+    #[test]
+    fn leaving_clears_roles_and_locks() {
+        let (a, b, _) = ids();
+        let (s, fx) = ev(locked_pair(a, b), RoleEvent::Left { away: vec![a, b], last_focused: None });
+        assert_eq!(s, RoleState::default());
+        assert!(!s.source_locked());
+        assert_eq!(fx, vec![RoleEffect::Broadcast]);
+    }
+
+    #[test]
+    fn a_lister_that_stays_keeps_its_role() {
+        let (a, b, _) = ids();
+        let (s, _) = ev(locked_pair(a, b), RoleEvent::Left { away: vec![a], last_focused: None });
+        assert_eq!(s.source(), None);
+        assert_eq!(s.dests(), vec![b]);
+        assert!(s.is_locked(b));
+    }
+
+    #[test]
+    fn leaving_replays_the_focus_a_locked_source_refused() {
+        let (a, b, _) = ids();
+        let (s, _) = ev(RoleState::default(), RoleEvent::FocusGained(a));
+        let (s, _) = ev(s, RoleEvent::Lock(a));
+        let (s, _) = ev(s, RoleEvent::FocusGained(b));
+        let (s, fx) = ev(s, RoleEvent::Left { away: vec![a], last_focused: Some(b) });
+        assert_eq!(s.source(), Some(b));
+        assert_eq!(fx, vec![RoleEffect::Broadcast]);
+    }
+
+    #[test]
+    fn leaving_without_a_locked_source_replays_nothing() {
+        let (a, b, _) = ids();
+        let (s, _) = ev(RoleState::default(), RoleEvent::FocusGained(a));
+        let (s, _) = ev(s, RoleEvent::Left { away: vec![a], last_focused: Some(b) });
+        assert_eq!(s, RoleState::default());
+    }
+
+    #[test]
+    fn leaving_with_no_role_is_silent() {
+        let (a, _, _) = ids();
+        let (_, fx) = ev(RoleState::default(), RoleEvent::Left { away: vec![a], last_focused: Some(a) });
+        assert!(fx.is_empty());
     }
 }
