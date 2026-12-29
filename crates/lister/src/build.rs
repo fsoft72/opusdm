@@ -805,6 +805,22 @@ fn wire_window_signals(ui: &Rc<Ui>) {
         ui.window.add_controller(focus);
     }
     {
+        // After a desktop switch the window may hold the focus without a role:
+        // tell the hub about a click in the files, it decides what it means.
+        let weak = Rc::downgrade(ui);
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        click.connect_pressed(move |_, _, _, _| {
+            let Some(ui) = weak.upgrade() else {
+                opusdm_ipc::err_log!("opusdm-lister", "click in the files ignored: the window state is gone");
+                return;
+            };
+            ui.send_hub(&ToHub::ViewClicked);
+        });
+        ui.view.stack.add_controller(click);
+    }
+    {
         let weak = Rc::downgrade(ui);
         ui.window.connect_close_request(move |_| {
             let Some(ui) = weak.upgrade() else {

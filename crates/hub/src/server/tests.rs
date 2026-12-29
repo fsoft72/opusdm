@@ -2208,7 +2208,7 @@ fn a_desktop_copy_with_no_dest_does_nothing() {
 }
 
 #[test]
-fn a_left_desktop_takes_the_roles_of_its_listers() {
+fn a_desktop_switch_takes_the_roles_of_its_listers() {
     let (_td, listener, path) = bind_temp();
     let handle = spawn_server(listener, Box::new(|_p| {}));
     let mut a = connect(&path);
@@ -2222,7 +2222,7 @@ fn a_left_desktop_takes_the_roles_of_its_listers() {
     send(&mut b, &ToHub::FocusGained).unwrap();
     let _: ToLister = recv(&mut b).unwrap().unwrap();
 
-    handle.cmd_tx.send(HubCmd::DesktopLeft(vec![1])).unwrap();
+    handle.cmd_tx.send(HubCmd::DesktopSwitched(vec![1])).unwrap();
     let after: ToLister = recv(&mut b).unwrap().unwrap();
     match after {
         ToLister::RoleChanged { source, dests, .. } => {
@@ -2231,4 +2231,41 @@ fn a_left_desktop_takes_the_roles_of_its_listers() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn focus_right_after_a_desktop_switch_gives_no_role_until_a_click() {
+    let (_td, listener, path) = bind_temp();
+    let handle = spawn_server(listener, Box::new(|_p| {}));
+    let mut a = connect(&path);
+    send(&mut a, &ToHub::Register { pid: 1, initial_path: "/a".into(), version: opusdm_ipc::PROTOCOL_VERSION }).unwrap();
+    let wa: Welcome = recv(&mut a).unwrap().unwrap();
+    send(&mut a, &ToHub::FocusGained).unwrap();
+    let _: ToLister = recv(&mut a).unwrap().unwrap();
+    handle.cmd_tx.send(HubCmd::DesktopSwitched(vec![1])).unwrap();
+    let _: ToLister = recv(&mut a).unwrap().unwrap();
+
+    // The window manager hands the focus back: nothing happens.
+    send(&mut a, &ToHub::FocusGained).unwrap();
+    send(&mut a, &ToHub::Ping).unwrap();
+    let reply: ToLister = recv(&mut a).unwrap().unwrap();
+    assert!(matches!(reply, ToLister::Pong), "{reply:?}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    send(&mut a, &ToHub::ViewClicked).unwrap();
+    let reply: ToLister = recv(&mut a).unwrap().unwrap();
+    assert!(matches!(reply, ToLister::RoleChanged { source, .. } if source == Some(wa.lister_id)), "{reply:?}");
+}
+
+#[test]
+fn a_click_gives_no_role_to_a_lister_no_switch_cleared() {
+    let (_td, listener, path) = bind_temp();
+    let _handle = spawn_server(listener, Box::new(|_p| {}));
+    let mut a = connect(&path);
+    send(&mut a, &ToHub::Register { pid: 1, initial_path: "/a".into(), version: opusdm_ipc::PROTOCOL_VERSION }).unwrap();
+    let _: Welcome = recv(&mut a).unwrap().unwrap();
+    send(&mut a, &ToHub::ViewClicked).unwrap();
+    send(&mut a, &ToHub::Ping).unwrap();
+    let reply: ToLister = recv(&mut a).unwrap().unwrap();
+    assert!(matches!(reply, ToLister::Pong), "{reply:?}");
 }

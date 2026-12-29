@@ -1,12 +1,13 @@
 # Changes
 
 ## 2026-12-29
-### Hub: Listers lose their role when their desktop is left
+### Hub: a desktop switch leaves every Lister NONE
 
-- On a virtual desktop switch every Lister with no window on the shown desktop becomes NONE and loses its lock (`crates/hub/src/desktop_leave.rs`, `RoleEvent::Left`). Listers shown on all desktops keep it. X11 and opusdm-compositor; other Wayland compositors are unchanged. Lister and IPC protocol unchanged.
-- Ownership (rule 2 of `CLAUDE.md`): the watcher thread belongs to the hub process and runs for its whole life; it holds only a clone of the command sender. If it stops (X or compositor connection lost, hub loop gone) it logs with `err_log!` and roles behave as before this change.
-- Lister: a click on the pin button no longer takes the keyboard focus. With the focus left there, the button turned insensitive when the role was taken away and the window reported no focus when shown again, so it stayed NONE.
-- Verified: `cargo test -p opusdm-hub -p opusdm-lister`, release build, and an isolated X11 sandbox (headless labwc, rootful Xwayland, openbox): roles cleared with and without pin, SOURCE taken again on return, path bar Enter, double click, parent button, Alt+Left/Right, Copy to the DEST. NOT verified: the live session, global hotkeys, function run, F-keys, opusdm-compositor. `cargo clippy --all-targets -D warnings` fails in `opusdm-wayland` (not touched here); hub-only lint shows no warning in the new code.
+- On a virtual desktop switch every Lister loses SOURCE / DEST and lock, except the ones shown on all desktops (`crates/hub/src/desktop_leave.rs`, `RoleEvent::DesktopSwitched`). No Lister becomes SOURCE by itself on arrival: the focus reported within 400 ms of a switch is ignored. X11 and opusdm-compositor; other Wayland compositors are unchanged.
+- A click in the files of a Lister cleared this way makes it SOURCE, also when its window already has the focus (new message `ToHub::ViewClicked`). Focusing another Lister works as before.
+- Lister: a click on the pin button no longer takes the keyboard focus (with the focus left there, the button turned insensitive and the window then reported no focus).
+- Ownership (rule 2 of `CLAUDE.md`): the watcher thread belongs to the hub process and runs for its whole life; it holds only a clone of the command sender. If it stops it logs with `err_log!` and roles behave as before this change. The click handler holds a `Weak<Ui>` and logs when it is gone.
+- Verified: tests of `opusdm-hub`, `opusdm-ipc`, `opusdm-lister`, release build, and an isolated X11 sandbox (openbox): roles cleared with and without pin, no SOURCE on return, SOURCE on click, path bar Enter, double click, parent button, Alt+Left/Right, Copy to the DEST. NOT verified: the live session, global hotkeys, function run, F-keys, opusdm-compositor. `cargo clippy -D warnings` fails in `opusdm-wayland` (not touched).
 
 ### Settings: Default Apps page
 

@@ -195,6 +195,9 @@ pub enum ToHub {
     UnlockRole,
     /// This Lister's window gained focus.
     FocusGained,
+    /// The user clicked in the files of this Lister. It gives SOURCE like a
+    /// focus, only after a desktop switch cleared the role.
+    ViewClicked,
     /// This Lister navigated to a new directory.
     PathChanged(PathBuf),
     /// Request a filesystem job. `dest_dir` is `None` for a button Copy/Move
@@ -729,6 +732,7 @@ mod tests {
         roundtrip_tohub(ToHub::LockRole);
         roundtrip_tohub(ToHub::UnlockRole);
         roundtrip_tohub(ToHub::FocusGained);
+        roundtrip_tohub(ToHub::ViewClicked);
         roundtrip_tohub(ToHub::PathChanged("/tmp".into()));
         roundtrip_tohub(ToHub::RunJob {
             op: Op::Copy,

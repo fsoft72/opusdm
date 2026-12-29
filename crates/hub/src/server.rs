@@ -14,7 +14,7 @@ use opusdm_ipc::format::{self, FormatStore};
 use opusdm_ipc::frame::{recv_tolerant, send, Received};
 use opusdm_ipc::function::{FnStep, FunctionId, SelectionCtx};
 use opusdm_ipc::{DesktopSettings, ListerId, Op, Outcome, Resolution, ToHub, ToLister, Welcome};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
@@ -137,9 +137,9 @@ pub enum HubCmd {
     Shutdown,
     /// A child process exited (from the SIGCHLD reaper).
     ChildExited(u32),
-    /// The virtual desktop changed (see [`crate::desktop_leave`]): these
-    /// processes have no window on the one shown now.
-    DesktopLeft(Vec<u32>),
+    /// The virtual desktop changed (see [`crate::desktop_leave`]): the
+    /// Listers of these processes lose their role.
+    DesktopSwitched(Vec<u32>),
 }
 
 /// Channels the GTK side keeps to talk to the server.
@@ -268,6 +268,10 @@ pub fn spawn_server_with(listener: UnixListener, on_spawn: SpawnFn, opts: Server
 
     ServerHandle { cmd_tx, evt_rx }
 }
+
+/// How long after a desktop switch a focus report is taken as the window
+/// manager's doing.
+const SWITCH_FOCUS_GRACE: Duration = Duration::from_millis(400);
 
 /// How long the accept loop sleeps after running out of file descriptors or
 /// memory, so it does not spin while the condition lasts.
@@ -466,8 +470,12 @@ struct Hub {
     /// new Lister.
     next_conn: u64,
     roles: RoleState,
-    /// The connection that reported focus last, see [`RoleEvent::Left`].
-    last_focused: Option<u64>,
+    /// When the virtual desktop changed last: the focus the window manager
+    /// hands out right after does not make a SOURCE.
+    switched_at: Option<Instant>,
+    /// Listers cleared by a desktop switch and not given a role since: a click
+    /// in their files counts as a focus, the window may have it already.
+    unclaimed: HashSet<u64>,
     /// Loaded once at startup; kept in memory and updated in place by
     /// `ToHub::SetSettings`. Never re-read from disk after this.
     current_settings: opusdm_ipc::Settings,
@@ -636,11 +644,15 @@ impl Hub {
             }
 
             ToHub::FocusGained => {
-                self.last_focused = Some(cid);
-                apply_role(&mut self.roles, RoleEvent::FocusGained(ListerId(cid)), &mut self.conns, &self.evt_tx);
+                self.focus_gained(cid);
+            }
+
+            ToHub::ViewClicked => {
+                if self.unclaimed.contains(&cid) { self.focus_gained(cid); }
             }
 
             ToHub::SetRole(role) => {
+                self.unclaimed.remove(&cid);
                 apply_role(&mut self.roles, RoleEvent::SetRole(ListerId(cid), role), &mut self.conns, &self.evt_tx);
             }
 
@@ -1295,22 +1307,33 @@ impl Hub {
         );
     }
 
-    /// The Listers of the processes `pids` are no longer on the shown virtual
-    /// desktop: they lose their role and lock.
-    fn desktop_left(&mut self, pids: &[u32]) {
-        let away: Vec<ListerId> = self
+    /// The window of Lister `cid` got the focus, or was clicked after a
+    /// desktop switch. Right after a switch it is the window manager's choice,
+    /// not the user's: it gives no role.
+    fn focus_gained(&mut self, cid: u64) {
+        if self.switched_at.is_some_and(|t| t.elapsed() < SWITCH_FOCUS_GRACE) {
+            opusdm_ipc::debug_log!("hub", "lister {cid}: focus right after a desktop switch, ignored");
+            self.unclaimed.insert(cid);
+            return;
+        }
+        self.unclaimed.remove(&cid);
+        apply_role(&mut self.roles, RoleEvent::FocusGained(ListerId(cid)), &mut self.conns, &self.evt_tx);
+    }
+
+    /// The virtual desktop changed: the Listers of the processes `pids` lose
+    /// their role and lock.
+    fn desktop_switched(&mut self, pids: &[u32]) {
+        self.switched_at = Some(Instant::now());
+        let cleared: Vec<ListerId> = self
             .conns
             .iter()
             .filter(|(_, c)| c.registered && pids.contains(&c.pid))
             .map(|(cid, _)| ListerId(*cid))
             .collect();
-        if away.is_empty() { return; }
-        let last_focused = self.last_focused.filter(|cid| self.conns.get(cid).is_some_and(|c| c.registered)).map(ListerId);
-        apply_role(&mut self.roles, RoleEvent::Left { away, last_focused }, &mut self.conns, &self.evt_tx);
+        self.unclaimed.extend(cleared.iter().map(|id| id.0));
+        apply_role(&mut self.roles, RoleEvent::DesktopSwitched(cleared), &mut self.conns, &self.evt_tx);
     }
 
-    /// A command arrived from the GTK toolbar (or the SIGCHLD reaper).
-    /// Returns `false` when the owner loop should shut down.
     fn gtk_cmd(&mut self, cmd: HubCmd) -> bool {
         match cmd {
             HubCmd::SpawnRequested { start_path } => self.spawn_lister(start_path),
@@ -1333,7 +1356,7 @@ impl Hub {
 
             HubCmd::SetBackground(path) => self.apply_background_image(path, None),
 
-            HubCmd::DesktopLeft(pids) => self.desktop_left(&pids),
+            HubCmd::DesktopSwitched(pids) => self.desktop_switched(&pids),
 
             HubCmd::CancelJob(id) => self.engine.cancel(id),
 
@@ -1493,7 +1516,8 @@ fn owner_loop(
         conns: HashMap::new(),
         next_conn: 1,
         roles: RoleState::default(),
-        last_focused: None,
+        switched_at: None,
+        unclaimed: HashSet::new(),
         current_settings: opts.initial_settings.unwrap_or_else(settings::load_settings),
         current_desktop,
         hidden: false,
@@ -1707,6 +1731,7 @@ fn drop_conn(
 fn lister_only(msg: &ToHub) -> Option<&'static str> {
     let name = match msg {
         ToHub::FocusGained => "FocusGained",
+        ToHub::ViewClicked => "ViewClicked",
         ToHub::SetRole(_) => "SetRole",
         ToHub::LockRole => "LockRole",
         ToHub::UnlockRole => "UnlockRole",

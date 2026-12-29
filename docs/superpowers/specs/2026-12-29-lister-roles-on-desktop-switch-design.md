@@ -2,6 +2,18 @@
 
 Date: 2026-12-29. Size: small change.
 
+## Amendment (2026-12-29, owner's request after the first build)
+
+Arriving on a desktop must not make any Lister SOURCE by itself. This replaces
+the "focus it makes it SOURCE, as today" and the focus replay below:
+
+- a switch clears every Lister except those on all desktops;
+- a focus reported within 400 ms of a switch is ignored;
+- a click in the files of a cleared Lister makes it SOURCE, through the new
+  message `ToHub::ViewClicked` (the window may already have the focus).
+
+So the Lister and the IPC protocol do change.
+
 ## Intent
 
 When the user switches virtual desktop, every Lister on the desktop that is

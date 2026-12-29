@@ -1,5 +1,5 @@
-//! Tell the server which processes were left behind by a virtual desktop
-//! switch, so their Listers lose SOURCE, DEST and lock.
+//! Tell the server about a virtual desktop switch, so the Listers lose SOURCE,
+//! DEST and lock, except the ones shown on all desktops.
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
@@ -10,16 +10,13 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::server::HubCmd;
 
-/// The processes, out of the `(pid, desktop)` pairs of `windows`, that have no
-/// window on the `current` desktop nor on all of them. Sorted, without repeats.
-pub fn away_pids(current: u32, windows: &[(u32, u32)]) -> Vec<u32> {
-    let here: BTreeSet<u32> = windows
-        .iter()
-        .filter(|(_, d)| *d == current || *d == opusdm_x11::ALL_DESKTOPS)
-        .map(|(pid, _)| *pid)
-        .collect();
-    let away: BTreeSet<u32> = windows.iter().map(|(pid, _)| *pid).filter(|pid| !here.contains(pid)).collect();
-    away.into_iter().collect()
+/// The processes, out of the `(pid, desktop)` pairs of `windows`, whose Lister
+/// loses its role on a switch: all those with no window on all desktops.
+/// Sorted, without repeats.
+pub fn pids_to_clear(windows: &[(u32, u32)]) -> Vec<u32> {
+    let sticky: BTreeSet<u32> = windows.iter().filter(|(_, d)| *d == opusdm_x11::ALL_DESKTOPS).map(|(pid, _)| *pid).collect();
+    let cleared: BTreeSet<u32> = windows.iter().map(|(pid, _)| *pid).filter(|pid| !sticky.contains(pid)).collect();
+    cleared.into_iter().collect()
 }
 
 /// Start watching the virtual desktop, on the native compositor or on X11.
@@ -38,12 +35,12 @@ pub fn start(cmd_tx: Sender<HubCmd>) {
     }
 }
 
-/// Report the processes left behind on the desktop `current`.
+/// Report the switch to the desktop `current`, also with no process to clear:
+/// the server must know that the focus moving now is not the user's choice.
 fn report(cmd_tx: &Sender<HubCmd>, current: u32, windows: &[(u32, u32)]) {
-    let away = away_pids(current, windows);
-    if away.is_empty() { return; }
-    opusdm_ipc::debug_log!("opusdm-hub", "desktop {current} shown, processes left behind: {away:?}");
-    crate::channels::send_or_log(cmd_tx, HubCmd::DesktopLeft(away), "hub command");
+    let cleared = pids_to_clear(windows);
+    opusdm_ipc::debug_log!("opusdm-hub", "desktop {current} shown, processes cleared: {cleared:?}");
+    crate::channels::send_or_log(cmd_tx, HubCmd::DesktopSwitched(cleared), "hub command");
 }
 
 /// [`start`] on opusdm-compositor.
@@ -118,13 +115,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_processes_off_the_current_desktop_are_away() {
+    fn every_process_is_cleared_except_those_on_all_desktops() {
         let windows = [(10, 0), (11, 1), (12, opusdm_x11::ALL_DESKTOPS), (13, 2)];
-        assert_eq!(away_pids(1, &windows), vec![10, 13]);
+        assert_eq!(pids_to_clear(&windows), vec![10, 11, 13]);
     }
 
     #[test]
-    fn one_window_here_keeps_the_whole_process() {
-        assert!(away_pids(1, &[(10, 0), (10, 1), (10, 0)]).is_empty());
+    fn one_window_on_all_desktops_keeps_the_whole_process() {
+        assert!(pids_to_clear(&[(10, 0), (10, opusdm_x11::ALL_DESKTOPS), (10, 0)]).is_empty());
     }
 }
