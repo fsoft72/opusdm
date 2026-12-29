@@ -89,6 +89,9 @@ fn main() {
     // a login, an app clicked in the tray) gets it, even on another desktop.
     opusdm_hub::activation_follow::start();
 
+    // Listers left behind by a desktop switch lose their SOURCE / DEST role.
+    opusdm_hub::desktop_leave::start(handle.cmd_tx.clone());
+
     // The polkit agent: password dialogs for pkexec and the other programs
     // that need administrator rights. A second one (restarted hub) exits.
     if let Err(e) = children::spawn_tool("opusdm-polkit") {

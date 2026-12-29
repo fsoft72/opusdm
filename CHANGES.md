@@ -1,6 +1,11 @@
 # Changes
 
 ## 2026-12-29
+### Hub: Listers lose their role when their desktop is left
+
+- On a virtual desktop switch every Lister with no window on the shown desktop becomes NONE and loses its lock (`crates/hub/src/desktop_leave.rs`, `RoleEvent::Left`). Listers shown on all desktops keep it. X11 and opusdm-compositor; other Wayland compositors are unchanged. Lister and IPC protocol unchanged.
+- Verified: `cargo test -p opusdm-hub`, clippy, release build. NOT verified yet: any real session (X11 or opusdm-compositor).
+
 ### Settings: Default Apps page
 
 - New entry Advanced > Default Apps in `opusdm-settings` (`crates/theme-config/src/default_apps.rs`): sets OpusDM Viewer as the default app of the checked groups (Images, Video, PDF/comics/books, Text and Markdown; Text starts unchecked). Types come from the `MimeType=` line of the installed Viewer entry; written with GIO (`~/.config/mimeapps.list`). No undo.

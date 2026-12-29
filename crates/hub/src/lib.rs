@@ -10,6 +10,7 @@ pub mod children;
 pub mod compositor;
 pub mod config_cache;
 pub mod desktop_diff;
+pub mod desktop_leave;
 pub mod desktop_files;
 pub mod file_manager;
 pub mod folder_handler;
