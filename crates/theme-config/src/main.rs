@@ -17,9 +17,12 @@ mod advanced;
 mod apply;
 mod background;
 mod builder;
+mod default_apps;
 mod draft;
 mod editor;
 mod exporter;
+#[cfg(test)]
+mod gtk_test;
 mod importer;
 mod migrate;
 mod model;

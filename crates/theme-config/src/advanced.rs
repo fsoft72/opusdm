@@ -30,9 +30,10 @@ struct Entry {
 }
 
 /// The entries of the list, in order.
-const ENTRIES: [Entry; 7] = [
+const ENTRIES: [Entry; 8] = [
     Entry { label: "Hotkeys", build: build_hotkeys },
     Entry { label: "File Types", build: build_file_types },
+    Entry { label: "Default Apps", build: build_default_apps },
     Entry { label: "Input", build: build_input },
     Entry { label: "Network", build: build_network },
     Entry { label: "Printers", build: build_printers },
@@ -48,6 +49,11 @@ fn build_hotkeys(window: &gtk::Window) -> Rc<dyn EmbeddedTool> {
 /// The File Types editor.
 fn build_file_types(window: &gtk::Window) -> Rc<dyn EmbeddedTool> {
     opusdm_lister::filetypes_ui::embedded(window)
+}
+
+/// The default applications of the types OpusDM handles.
+fn build_default_apps(window: &gtk::Window) -> Rc<dyn EmbeddedTool> {
+    crate::default_apps::embedded(window)
 }
 
 /// The Input tabs (mouse, touchpad, keyboard).

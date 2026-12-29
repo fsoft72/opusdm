@@ -4502,6 +4502,7 @@ dependencies = [
  "bzip2",
  "dirs",
  "flate2",
+ "gio-unix",
  "gtk4",
  "opusdm-bluetooth-config",
  "opusdm-desktop-config",

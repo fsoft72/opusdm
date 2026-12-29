@@ -23,6 +23,7 @@ opusdm-firewall-config = { path = "../firewall-config" }
 opusdm-lister = { path = "../lister", default-features = false }
 opusdm-ui = { path = "../ui" }
 gtk4.workspace = true
+gio-unix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true

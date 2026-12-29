@@ -1,6 +1,12 @@
 # Changes
 
 ## 2026-12-29
+### Settings: Default Apps page
+
+- New entry Advanced > Default Apps in `opusdm-settings` (`crates/theme-config/src/default_apps.rs`): sets OpusDM Viewer as the default app of the checked groups (Images, Video, PDF/comics/books, Text and Markdown; Text starts unchecked). Types come from the `MimeType=` line of the installed Viewer entry; written with GIO (`~/.config/mimeapps.list`). No undo.
+- The GTK tests of the crate now share one thread (`src/gtk_test.rs`, copy of the desktop-config one).
+- Verified: `cargo test -p opusdm-theme-config` (82 passed); debug build run in a headless labwc with a scratch `XDG_CONFIG_HOME`: 26 then 29 types set, `gio mime` shows the Viewer, page works after leaving and coming back, real `mimeapps.list` untouched. NOT verified: the installed app in the live session, other Advanced tools.
+
 ### Docs: Default Apps page design
 
 - Design of a "Default Apps" page in Settings > Advanced (`docs/superpowers/specs/2026-12-29-default-apps-design.md`). No code change.

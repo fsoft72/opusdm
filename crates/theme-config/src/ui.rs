@@ -550,12 +550,11 @@ mod tests {
 
     #[test]
     fn theme_mode_section_reports_seeded_then_edited_value() {
-        if gtk::init().is_err() {
-            return;
-        }
-        let s = ThemeModeSection::new(ThemeMode::Light, 24);
-        assert_eq!(s.value(), ThemeMode::Light);
-        s.set_mode_for_test(ThemeMode::Dark);
-        assert_eq!(s.value(), ThemeMode::Dark);
+        crate::gtk_test::run(|| {
+            let s = ThemeModeSection::new(ThemeMode::Light, 24);
+            assert_eq!(s.value(), ThemeMode::Light);
+            s.set_mode_for_test(ThemeMode::Dark);
+            assert_eq!(s.value(), ThemeMode::Dark);
+        });
     }
 }
