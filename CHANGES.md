@@ -1,6 +1,12 @@
 # Changes
 
 ## 2026-12-30
+### Settings: Default Apps, one check box per type
+
+- The groups of the Default Apps page open and show one check box per file type, with its description, MIME type and current application. The group box checks or unchecks them all and shows a dash when only some are checked. "Set as default" sets only the checked types.
+- Ownership: the widgets belong to the page; the handlers of the boxes hold them weakly (a failed upgrade is logged), so reopening the page leaks nothing (tested).
+- Verified: `cargo test -p opusdm-theme-config` (89 passed); release build in a headless labwc with a scratch HOME: open two groups, uncheck PNG and JPEG (dash, "8 of 10"), "24 types set.", the scratch `mimeapps.list` lacks only those two and Text; the list scrolls. NOT verified: the installed app in the live session, a click on the dash by hand (unit tested), other Settings pages.
+
 ### Docs: Default Apps per type design
 
 - Design of one check box per file type, in groups that open, for the Default Apps page (`docs/superpowers/specs/2026-12-30-default-apps-per-type-design.md`). No code change.

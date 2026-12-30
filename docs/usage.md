@@ -786,6 +786,11 @@ not saved, a question asks **Save** (save and apply), **Discard** (put the previ
 **Apps**, **Screens** and **Edit Applets** (the Applet Browser, see 3.41) open their own windows. The tools also run on their own as before
 (`opusdm-lister --edit-hotkeys`, `--edit-filetypes`, `opusdm-input-config`, `opusdm-network-manager`).
 
+**Default Apps** makes OpusDM Viewer the default application of the files it can show. Each group
+(Images, Video, PDF/comics/books, Text and Markdown) opens to one check box per type, with its MIME
+type and current application. The group box checks or unchecks all of them. **Set as default**
+changes only the checked types; there is no undo. Text and Markdown starts unchecked.
+
 ### 3.29 Input Settings (`opusdm-input-config`)
 
 Sets the mouse, the touchpad and the keyboard. Every change takes effect **at once**, while the
