@@ -175,9 +175,9 @@ impl GroupRow {
     fn refresh(&self, apps: &dyn Associations) {
         let names: Vec<Option<String>> = self.types.iter().map(|t| apps.current(&t.mime)).collect();
         for (row, name) in self.types.iter().zip(&names) {
-            row.now.set_text(&_now_text(std::slice::from_ref(name)));
+            _set_cell(&row.now, &_now_text(std::slice::from_ref(name)));
         }
-        self.now.set_text(&_now_text(&names));
+        _set_cell(&self.now, &_now_text(&names));
     }
 }
 
@@ -237,8 +237,14 @@ fn _cell(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
     label.set_ellipsize(pango::EllipsizeMode::End);
-    label.set_tooltip_text(Some(text));
+    _set_cell(&label, text);
     label
+}
+
+/// Put `text` in a cell, with the whole of it as tooltip in case it is cut.
+fn _set_cell(label: &gtk::Label, text: &str) {
+    label.set_text(text);
+    label.set_tooltip_text(Some(text));
 }
 
 /// The widgets of `group`, closed, over the types `mimes`.
@@ -596,6 +602,8 @@ mod tests {
             assert_eq!(row.now.text(), "now: none");
             page.button.emit_clicked();
             assert_eq!(row.now.text(), "now: Viewer");
+            assert_eq!(row.now.tooltip_text().as_deref(), Some("now: Viewer"));
+            assert_eq!(page.rows[0].now.tooltip_text().as_deref(), Some("now: Viewer"));
         });
     }
 
