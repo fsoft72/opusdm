@@ -1,6 +1,11 @@
 # Changes
 
 ## 2026-12-30
+### Panel: empty tray menu of Woxxy
+
+- The tray menu of Woxxy opened as an empty popover. Woxxy wraps every entry of its D-Bus menu in two variants instead of one, and the panel dropped the entries it could not read without logging anything. All extra variants are now removed, and an entry that still cannot be read is logged (`crates/panel/src/dbusmenu.rs`).
+- Verified: `cargo test -p opusdm-panel` (new regression test), `cargo clippy` (no new warnings); the layout read from the running Woxxy gives "Open", separator, "Quit". NOT verified: the menu in the installed panel of the live session (needs `scripts/live-update.sh --all`), a click on the entries.
+
 ### Settings: Default Apps, one check box per type
 
 - The groups of the Default Apps page open and show one check box per file type, with its description, MIME type and current application. The group box checks or unchecks them all and shows a dash when only some are checked. "Set as default" sets only the checked types.

@@ -60,14 +60,30 @@ pub fn fetch_layout(
 /// Recursively turn one `(id, properties, children)` zvariant tuple (each
 /// child itself wrapped in a `Variant` since the array is heterogeneous by
 /// depth) into a `MenuNode` tree, via `parse_layout_node` for the leaf work.
+/// A child that cannot be read is logged and left out.
 fn parse_layout_tuple(node: LayoutTuple) -> MenuNode {
     let (id, props, raw_children) = node;
     let children = raw_children
         .into_iter()
-        .filter_map(|v| v.try_into().ok())
-        .map(parse_layout_tuple)
+        .filter_map(|v| match child_tuple(v) {
+            Ok(child) => Some(parse_layout_tuple(child)),
+            Err(e) => {
+                opusdm_ipc::err_log!("opusdm-panel", "dbusmenu: bad child of entry {id}: {e}");
+                None
+            }
+        })
         .collect();
     parse_layout_node(id, &props, children)
+}
+
+/// Decode one entry of a layout's children array. Some apps (Woxxy) wrap
+/// every child in more than one variant, so all of them are removed first.
+fn child_tuple(child: OwnedValue) -> Result<LayoutTuple, zbus::zvariant::Error> {
+    let mut value = zbus::zvariant::Value::from(child);
+    while let zbus::zvariant::Value::Value(inner) = value {
+        value = *inner;
+    }
+    LayoutTuple::try_from(OwnedValue::try_from(value)?)
 }
 
 /// Send a `clicked` event for `id` back to `service`'s dbusmenu object -
@@ -207,5 +223,27 @@ mod tests {
         let child = parse_layout_node(10, &HashMap::new(), vec![]);
         let node = parse_layout_node(1, &HashMap::new(), vec![child.clone()]);
         assert_eq!(node.children, vec![child]);
+    }
+
+    /// A child entry labelled `label`, wrapped in `depth` extra variants.
+    fn raw_child(label: &str, depth: usize) -> OwnedValue {
+        let p: HashMap<String, zbus::zvariant::Value> =
+            HashMap::from([("label".to_string(), zbus::zvariant::Value::from(label.to_string()))]);
+        let children: Vec<zbus::zvariant::Value> = Vec::new();
+        let mut value = zbus::zvariant::Value::from((1_i32, p, children));
+        for _ in 0..depth {
+            value = zbus::zvariant::Value::Value(Box::new(value));
+        }
+        value.try_into().unwrap()
+    }
+
+    #[test]
+    fn parse_layout_tuple_reads_children_wrapped_in_extra_variants() {
+        // Woxxy sends every child as a variant inside a variant.
+        for depth in [0, 1, 2] {
+            let root = parse_layout_tuple((0, HashMap::new(), vec![raw_child("Open", depth)]));
+            assert_eq!(root.children.len(), 1, "depth {depth}");
+            assert_eq!(root.children[0].label, "Open");
+        }
     }
 }
