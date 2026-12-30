@@ -826,8 +826,9 @@ Edits the application menu of the panel and the `.desktop` entries in it, like t
   `opusdm-apps-editor`.
 - **Tree (left):** the folders and apps of `~/.config/opusdm/menu.json`. **New Submenu...** and
   **New Item** add next to the selection (inside it when it is a folder), **Up** / **Down** move it
-  within its folder, **Delete** removes it from the menu, **Reset...** rebuilds the menu from the
-  installed apps. Drag a row onto an app to put it before that app, onto a folder to put it inside.
+  within its folder, **Delete** removes it from the menu, **Remove Missing...** removes (after a
+  confirmation) every entry marked "(not installed)" and keeps the submenus, **Reset...** rebuilds the
+  menu from the installed apps. Drag a row onto an app to put it before that app, onto a folder to put it inside.
 - **Properties (right):** name, comment, command, icon (theme name or image file, **Browse...**),
   work path and **Run in terminal**. A folder only has a name.
 - **Where it is written:** changing a system app writes a copy with the same id in

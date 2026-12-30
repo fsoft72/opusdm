@@ -232,6 +232,31 @@ fn _collect_ids(item: &MenuItem, out: &mut Vec<String>) {
     }
 }
 
+/// Remove every app entry `missing` says yes to, at any depth, and return
+/// the removed ids. Folders stay, also when they end up empty.
+fn _prune_apps(items: &mut Vec<MenuItem>, missing: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut removed = Vec::new();
+    items.retain_mut(|item| match item {
+        MenuItem::App { id } => {
+            let gone = missing(id);
+            if gone {
+                removed.push(id.clone());
+            }
+            !gone
+        }
+        MenuItem::Folder { items, .. } => {
+            removed.extend(_prune_apps(items, missing));
+            true
+        }
+    });
+    removed
+}
+
+/// The installed entry behind `id` (a desktop id or an absolute path).
+fn _app_info(id: &str) -> Option<gio_unix::DesktopAppInfo> {
+    gio_unix::DesktopAppInfo::new(id).or_else(|| gio_unix::DesktopAppInfo::from_filename(id))
+}
+
 /// An image for an icon name or an absolute image path.
 fn _icon_image(icon: &str, size: i32) -> gtk::Image {
     let image = if icon.starts_with('/') {
@@ -297,9 +322,14 @@ impl Editor {
         left
     }
 
-    /// Status line plus Save and Close.
+    /// Remove Missing, the status line, Save and Close.
     fn build_bottom(self: &Rc<Self>) -> gtk::Box {
         let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let prune = gtk::Button::with_label("Remove Missing...");
+        prune.set_tooltip_text(Some("Remove every entry marked (not installed)"));
+        bottom.append(&prune);
+        let this = self.clone();
+        prune.connect_clicked(move |_| this.prompt_remove_missing());
         self.status.set_xalign(0.0);
         self.status.set_hexpand(true);
         bottom.append(&self.status);
@@ -340,7 +370,7 @@ impl Editor {
         if let Some(f) = self.edited.borrow().get(id) {
             return (f.name.clone(), _icon_image(&f.icon, ROW_ICON_SIZE));
         }
-        match gio_unix::DesktopAppInfo::new(id).or_else(|| gio_unix::DesktopAppInfo::from_filename(id)) {
+        match _app_info(id) {
             Some(info) => {
                 let image = match info.icon() {
                     Some(icon) => gtk::Image::from_gicon(&icon),
@@ -625,19 +655,59 @@ impl Editor {
             }
             let mut ids = Vec::new();
             _collect_ids(&item, &mut ids);
-            for id in ids {
-                this.edited.borrow_mut().remove(&id);
-                this.touched.borrow_mut().remove(&id);
-                if id.starts_with(files::OWN_PREFIX) && !id.starts_with('/') {
-                    this.to_delete.borrow_mut().push(id);
-                }
-            }
+            this.forget(ids);
             menu::remove_at(&mut this.items.borrow_mut(), &path);
             *this.selected.borrow_mut() = None;
             this.mark_dirty();
             this.rebuild();
             this.load_form();
         });
+    }
+
+    /// Drop the pending edits of the removed `ids` and queue the files of the
+    /// own ones for deletion on Save.
+    fn forget(&self, ids: Vec<String>) {
+        for id in ids {
+            self.edited.borrow_mut().remove(&id);
+            self.touched.borrow_mut().remove(&id);
+            if id.starts_with(files::OWN_PREFIX) && !id.starts_with('/') {
+                self.to_delete.borrow_mut().push(id);
+            }
+        }
+    }
+
+    /// Whether the tree marks the app `id` as not installed (see `app_look`).
+    fn is_missing(&self, id: &str) -> bool {
+        !self.edited.borrow().contains_key(id) && _app_info(id).is_none()
+    }
+
+    /// Ask, then remove every entry marked as not installed.
+    fn prompt_remove_missing(self: &Rc<Self>) {
+        let count = _prune_apps(&mut self.items.borrow().clone(), &|id| self.is_missing(id)).len();
+        if count == 0 {
+            self.set_status("No entry is marked as not installed.");
+            return;
+        }
+        let what = format!("Remove the entries marked (not installed)? ({count})");
+        let this = self.clone();
+        opusdm_ui::requester(
+            &self.window,
+            "Request",
+            &what,
+            Some("Entries created by this editor are deleted on Save."),
+            &[("Remove", true), ("Cancel", false)],
+            move |ok| {
+                if !ok {
+                    return;
+                }
+                let ids = _prune_apps(&mut this.items.borrow_mut(), &|id| this.is_missing(id));
+                this.forget(ids);
+                *this.selected.borrow_mut() = None;
+                this.mark_dirty();
+                this.rebuild();
+                this.load_form();
+            },
+        );
     }
 
     /// Ask, then rebuild the menu from the installed apps.
@@ -696,5 +766,33 @@ impl Editor {
             opusdm_ipc::err_log!("apps-editor", "save: {}", errors.join("; "));
             self.set_status(&format!("Not everything was saved: {}", errors.join("; ")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str) -> MenuItem {
+        MenuItem::App { id: id.to_string() }
+    }
+
+    fn folder(name: &str, items: Vec<MenuItem>) -> MenuItem {
+        MenuItem::Folder { name: name.to_string(), items }
+    }
+
+    #[test]
+    fn pruning_removes_the_missing_apps_at_any_depth() {
+        let mut items = vec![app("gone-a"), app("kept-a"), folder("F", vec![folder("G", vec![app("gone-b"), app("kept-b")]), app("gone-c")])];
+        let removed = _prune_apps(&mut items, &|id| id.starts_with("gone"));
+        assert_eq!(removed, ["gone-a", "gone-b", "gone-c"]);
+        assert_eq!(items, vec![app("kept-a"), folder("F", vec![folder("G", vec![app("kept-b")])])]);
+    }
+
+    #[test]
+    fn pruning_keeps_the_folders_left_empty() {
+        let mut items = vec![folder("F", vec![app("gone")]), folder("Empty", vec![])];
+        _prune_apps(&mut items, &|_| true);
+        assert_eq!(items, vec![folder("F", vec![]), folder("Empty", vec![])]);
     }
 }

@@ -1,5 +1,11 @@
 # Changes
 
+## 2026-12-30
+### Apps Editor: Remove Missing button
+
+- New button "Remove Missing..." in `opusdm-apps-editor`: after a confirmation it removes every menu entry marked "(not installed)", at any depth. Submenus left empty stay. Same rules as Delete: nothing reaches disk until Save, and the files of entries created by the editor are deleted on Save. "Not installed" also covers an entry whose command is no longer found.
+- Verified: `cargo test` and `cargo clippy` of `opusdm-apps-editor`; release build run in a headless labwc with a scratch HOME (button, confirmation with count, Remove, nothing written before Save, `menu.json` and own file after Save, message when nothing is missing). NOT verified: Cancel in the dialog, the installed app in the live session.
+
 ## 2026-12-29
 ### Settings: Default Apps page
 
