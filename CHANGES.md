@@ -1,6 +1,7 @@
 # Changes
 
 ## 2026-12-30
+- Version bump to **0.34.0** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 ### Panel: empty tray menu of Woxxy
 
 - The tray menu of Woxxy opened as an empty popover. Woxxy wraps every entry of its D-Bus menu in two variants instead of one, and the panel dropped the entries it could not read without logging anything. All extra variants are now removed, and an entry that still cannot be read is logged (`crates/panel/src/dbusmenu.rs`).
