@@ -1,6 +1,10 @@
 # Changes
 
 ## 2026-12-30
+### Docs: Default Apps per type design
+
+- Design of one check box per file type, in groups that open, for the Default Apps page (`docs/superpowers/specs/2026-12-30-default-apps-per-type-design.md`). No code change.
+
 ### Apps Editor: Remove Missing button
 
 - New button "Remove Missing..." in `opusdm-apps-editor`: after a confirmation it removes every menu entry marked "(not installed)", at any depth. Submenus left empty stay. Same rules as Delete: nothing reaches disk until Save, and the files of entries created by the editor are deleted on Save. "Not installed" also covers an entry whose command is no longer found.
