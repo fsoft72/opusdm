@@ -773,7 +773,9 @@ Lister preview, the Icon View thumbnails and the background picker.
 - **Info bar:** file name, position in the gallery (when there is more than one file), page
   (PDF), size and zoom.
 - **Errors:** a picture, PDF or video that cannot be loaded shows the reason in the window and the
-  keys keep working; a bad command line exits with status 1. GIFs show their first frame.
+  keys keep working; a bad command line exits with status 1.
+- **Animations:** animated GIF and WebP files play in a loop; zoom, rotation and drag work while they
+  play. The thumbnails, the pictures inside Markdown and the slideshow time (4 seconds) do not change.
 - **Requires** the GStreamer packages of 3.27 for videos.
 
 ### 3.28b The Advanced tab of Settings

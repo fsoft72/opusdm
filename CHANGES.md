@@ -1,5 +1,12 @@
 # Changes
 
+## 2027-01-01
+### Viewer: animated GIF and WebP
+
+- `opusdm-viewer` plays animated GIF and WebP files in a loop (`crates/viewer/src/animation.rs`, decoders of the `image` crate). Zoom, rotation and scroll stay while the frames change. The first frame and still pictures load as before. Thumbnails, pictures in Markdown and the 4 seconds of the slideshow do not change. Design: `docs/superpowers/specs/2027-01-01-viewer-animations-design.md`.
+- Ownership (rule 2 of `CLAUDE.md`): `State` owns the `Animation`, which owns the player future. Another file, a delete or closing the window drops it: the channel closes and the decoding worker ends. A decoding error is logged with `err_log!` and the last frame stays.
+- Verified: `cargo test -p opusdm-viewer` (181 passed), release build, and the release viewer in an isolated headless sandbox (labwc, Xwayland, openbox): GIF and WebP move, also transparent, zoomed and turned; a PNG after them uses no CPU; no threads left after 15 quick file changes; Trash of a playing GIF; `q` ends the process. NOT verified: the installed app in the live session, drag pan while playing, the Sidecar, the slideshow, very large animations.
+
 ## 2026-12-29
 ### Hub: a desktop switch leaves every Lister NONE
 

@@ -3,6 +3,7 @@
 //! paths a Lister writes on its standard input instead.
 //! See `docs/superpowers/specs/2026-10-05-viewer-gallery-design.md`.
 
+mod animation;
 mod args;
 mod comic;
 mod continuous;

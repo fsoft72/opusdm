@@ -74,6 +74,7 @@ impl State {
     pub(super) fn _show_nothing(&self, message: &str) {
         self.generation.set(self.generation.get() + 1);
         self._cancel_timer();
+        self._stop_animation();
         self.video.stop();
         self.window.set_title(Some(SIDECAR_TITLE));
         self._pdf_file_changed();

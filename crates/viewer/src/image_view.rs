@@ -242,6 +242,16 @@ impl ImageView {
         self._apply();
     }
 
+    /// Show the next frame of the animation on screen: zoom, rotation and scroll stay.
+    pub fn set_frame(&self, raw: RawImage) {
+        let same_size = self.size() == Some((raw.width, raw.height));
+        let rotation = self.zoom.get().rotation;
+        *self.texture.borrow_mut() = Some(raw.texture(rotation));
+        self.shown_rotation.set(Some(rotation));
+        *self.raw.borrow_mut() = Some(raw);
+        if same_size { self._show_texture(); } else { self._apply(); }
+    }
+
     /// Show another page of the same document (or the same page with other
     /// marks): zoom and rotation stay; `landing` says where the scroll goes.
     pub fn replace_image(&self, raw: RawImage, landing: Landing) {

@@ -10,6 +10,7 @@ mod pdf_detail;
 mod sidecar;
 mod thumb_menu;
 
+use crate::animation::{self, Animation};
 use crate::epub;
 use crate::delete::{remove_permanently, try_trash, SystemRemover, TrashStep};
 use crate::font_scale::FontScale;
@@ -50,6 +51,8 @@ struct State {
     gallery: RefCell<Gallery>,
     stack: gtk::Stack,
     image: Rc<ImageView>,
+    /// The animated picture on screen; dropping it stops its player and worker.
+    animation: RefCell<Option<Animation>>,
     video: Rc<VideoView>,
     markdown: Rc<MarkdownView>,
     source: Rc<SourceView>,
@@ -132,6 +135,7 @@ pub fn open(app: &gtk::Application, gallery: Gallery, sidecar: bool) {
         gallery: RefCell::new(gallery),
         stack,
         image,
+        animation: RefCell::new(None),
         video,
         markdown,
         source,
@@ -223,6 +227,7 @@ impl State {
         let Some((path, kind)) = self._current() else { return };
         self.generation.set(self.generation.get() + 1);
         self._cancel_timer();
+        self._stop_animation();
         self.window.set_title(Some(&_name(&path)));
         self.strip.set_current(&path);
         self.page.set(0);
@@ -320,6 +325,7 @@ impl State {
             Ok(raw) => {
                 if self.keep_zoom.get() { self.image.replace_image(raw, self._pdf_landing()); } else { self.image.set_image(raw); }
                 self.stack.set_visible_child_name("image");
+                self._start_animation();
             }
             Err(e) => {
                 let name = self._current().map(|(p, _)| _name(&p)).unwrap_or_default();
@@ -329,6 +335,18 @@ impl State {
         }
         self._update_info();
         self._schedule_slideshow();
+    }
+
+    /// Play the picture on screen when it is animated; the other ones stay as they are.
+    fn _start_animation(&self) {
+        let Some((path, MediaKind::Image)) = self._current() else { return };
+        let image = self.image.clone();
+        *self.animation.borrow_mut() = Some(animation::play(&path, move |raw| image.set_frame(raw)));
+    }
+
+    /// Stop the animation on screen, if there is one; its last frame stays.
+    fn _stop_animation(&self) {
+        self.animation.borrow_mut().take();
     }
 
     /// The engine said something about the video on screen.
@@ -528,10 +546,11 @@ impl State {
         });
     }
 
-    /// Stop the slideshow, the video and the picture loads; the loops that
+    /// Stop the slideshow, the animation, the video and the picture loads; the loops that
     /// wait for their answers end.
     fn _shutdown(&self) {
         self._cancel_timer();
+        self._stop_animation();
         self.video.stop();
         self.load_tx.close();
     }
@@ -555,9 +574,11 @@ impl State {
         self.gallery.borrow().current() == Some(path)
     }
 
-    /// Stop the video when `path` is the file on screen: it is about to go.
+    /// Stop the video or the animation when `path` is the file on screen: it is about to go.
     fn _stop_if_shown(&self, path: &Path) {
-        if self._is_shown(path) { self.video.stop(); }
+        if !self._is_shown(path) { return; }
+        self._stop_animation();
+        self.video.stop();
     }
 
     /// `path` stays after all: start it again when it is the file on screen.
