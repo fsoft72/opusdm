@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64
+Codename: stonking
+Components: main
+Date: Sat, 02 Jan 2027 13:28:20 +0000
+Label: OpusDM
+Origin: OpusDM
+Suite: stonking
+MD5Sum:
+ d46904e9587803fbd4864c5f7fed380a              140 Release
+ c8055ae9f702aa8386f7dee810bf55c6            14250 main/binary-amd64/Packages
+ c6f6cf2fc5117d3584ca19f75b63c835             2954 main/binary-amd64/Packages.gz
+SHA1:
+ d0febce107bb635975ce4abb6fcc696df2452a88              140 Release
+ 086107c2253b57d5e1d1c49cb503ebb904240bc2            14250 main/binary-amd64/Packages
+ 07abe25cdf2c6444179adcb7a72cab6874c5213b             2954 main/binary-amd64/Packages.gz
+SHA256:
+ 367e3995fff00ab5cafca193cf9eb4d23c57f0a51bc4875d7419e6ba76da195a              140 Release
+ a0aaead6045a44605881b2d3485e9c98756c6afb8340d843d69ed61fb74f8952            14250 main/binary-amd64/Packages
+ 5284544eaf9d8dc78054739fec8f3cb9618ea595388f7d0a9771165f7fda917f             2954 main/binary-amd64/Packages.gz
+SHA512:
+ 5fdb4abb830f4281ea2ae2eae98c60333f774cc3024cb196348bd3cd2c17b579b92f8fff9b211724114baf17150d6fb1635cb2a468b1f2c3bec73a344b22f3c9              140 Release
+ c794ca18fa099c382f3cc870cc335ede4256d90750f820a8fec3afa8228c4922271ab2bbad9e175ba2ba9ba2a5fd1634d99fa8b40f073a096069c2f246f3fb3d            14250 main/binary-amd64/Packages
+ 68834fbfbf485d343a99188d73188e715b88ed7ea793fed9af8c40b903966148fb45481b0a91dc95dd445118053c01f54098296d74012ff06f4d53d619c26a81             2954 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEP3KN4tqPBrvbPxfcLv3oyoOLBlkFAms4+3QACgkQLv3oyoOL
+BlnpKRAAkX03/127GvruABgQq49vclnJQtkAlxxt3VdbJQw+vaQjIq41T1eGmp0X
+8c2+ejgpW9UO192aOW3jPpwo5UgyFL4PfWa1VJJ74eOl2c8AHRpdwfYc45Haqu6P
+k0MfC6egDL4IoJFu0W15jZ2LcZM3xfNt+tTlnKt/V9oR2m2Thpf3aZoMNP1j4ex3
+8EVmFGlc+ZS99BG1VOX7AhJeIvY/2XiIFsAZUMZ3ngFeXUtHNSy88pKM1Sl1OIoc
+rAwdWkEvbWwFvyDmya3WTuFSNep3IFRAyq/ItyOaTf0coWDaYw029JVcCKTMdzKA
+viP6jjMUEdyzxuzrG5lCIKr+0lEQaZuAK/IlsmBFYa4AXffxa0qlycIyz2B80pd5
+v6dfjI3W44Xaq8Qtjv1uP+ta61S1vyY8nKLRWMUfxm7gZXNxXgac0iw7Y63VyRaB
+rTwkdfiDuEtpC0rEmE08JDxs6NaCZgN0skrhq0L91D0zU25giTJ73/blInDmktJt
+46mE3hrBITOtHfTklfWc56YOZkYIMaBhzjgfsfhxfnRHZW9P4rEOnPnfqCN5/iSn
+5Rdb6HY4cZqj0n71SV7lZ19ioZF6CPW1mUT/beZ5jh52TIcr/ZYNhzfiZ5aQEr4X
+sYgCtVgEj92WhKAzqi/ASvSa7ogS68sV0RcfnBcsQdfC7SbEFpM=
+=4uKX
+-----END PGP SIGNATURE-----

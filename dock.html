@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opusdm-dock: A launcher dock that stays out of the way - OpusDM</title>
+<meta name="description" content="Guide to opusdm-dock: pin applications, move the dock to any free edge, set icon size, opacity, background and zoom.">
+<link rel="icon" href="assets/img/opusdm-logo.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="index.html"><img src="assets/img/opusdm-logo.png" alt="" width="34" height="33"><span>Opus<b>DM</b></span></a>
+  <nav aria-label="Tool guides"><a href="index.html">Home</a><a href="lister.html">Lister</a><a href="viewer.html">Viewer</a><a href="shot.html">Shot</a><a href="applets.html">Applets</a><a href="dock.html" aria-current="page">Dock</a><a href="index.html#install">Install</a></nav>
+  <a class="btn btn-ghost" href="https://github.com/fsoft72/opusdm">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero hero-page">
+  <p class="eyebrow">opusdm-dock</p>
+  <h1>A launcher dock that stays out of the way</h1>
+  <p class="lead">A simple launcher in its own process. It reserves no screen space: maximised windows cover it, and it is there whenever the desktop is.</p>
+  <figure class="shot shot-wide"><button class="zoom" type="button"><img src="assets/img/dock-desktop.webp" alt="The dock at the top of the desktop with the panel at the bottom" width="1280" height="720" loading="lazy"></button></figure>
+  <nav class="toc" aria-label="On this page"><a href="#start">Usage</a><a href="#look">Look</a><a href="#settings">Settings</a><a href="#config">Configuration</a></nav>
+</section>
+<section class="doc" id="start"><div class="wrap"><p class="eyebrow">Usage</p><h2>Pin and launch</h2><div class="split"><div><ul class="ticks"><li>The hub starts the dock; <em>Show Dock</em> and <em>Hide Dock</em> are in the desktop menu.</li><li>Click an icon to start the application; hover to read its name.</li><li>Drop a <code>.desktop</code> file on the dock to pin it, or use <em>Add Application...</em> on its background.</li><li>Drag icons to reorder them; drag one out to remove it.</li><li>Right click an icon for the actions of the application and <em>Remove from Dock</em>.</li></ul></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/dock-menu.webp" alt="The context menu of a dock icon" width="460" height="190" loading="lazy"></button></figure></div></div></section>
+<section class="doc band" id="look"><div class="wrap"><p class="eyebrow">Look</p><h2>Opacity, zoom, background</h2><div class="split"><div><p>The icon under the pointer grows, its neighbours a little less. Zoom goes from 110 to 250 % (160 by default), icons are 32, 48 or 64 px, and the background takes an opacity and an image (fill or tile).</p><p>On X11 transparency and zoom need a compositor such as picom; without one the dock stays opaque and still.</p></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/dock-zoom.webp" alt="Dock icons magnified under the pointer" width="460" height="130" loading="lazy"></button></figure></div><figure class="shot shot-wide"><button class="zoom" type="button"><img src="assets/img/dock-rest.webp" alt="The dock at rest" width="460" height="130" loading="lazy"></button><figcaption>At rest</figcaption></figure></div></section>
+<section class="doc" id="settings"><div class="wrap"><p class="eyebrow">Settings</p><h2>Dock Settings window</h2><div class="split"><div><p>Right click the dock background and choose <em>Settings...</em>: edge, icon size, look, visibility and the pinned applications.</p><p>The dock and the panel never share an edge: move the panel onto the dock and the dock jumps to the opposite side. With several monitors it sits on the primary one.</p></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/dock-settings.webp" alt="The Dock Settings window" width="564" height="672" loading="lazy"></button></figure></div></div></section>
+<section class="doc band" id="config"><div class="wrap"><p class="eyebrow">Configuration</p><h2><code>dock.json</code></h2><p>Everything is in <code>~/.config/opusdm/dock.json</code> and is applied as soon as the file is saved. A malformed file is logged and never overwritten.</p><div class="code"><button type="button" class="copy" data-copy="#c-dock">Copy</button><pre><code id="c-dock">{
+  &quot;apps&quot;: [&quot;org.opusdm.Lister.desktop&quot;, &quot;org.opusdm.Terminal.desktop&quot;, &quot;firefox.desktop&quot;],
+  &quot;position&quot;: &quot;bottom&quot;,
+  &quot;icon_size&quot;: 48,
+  &quot;visible&quot;: true,
+  &quot;style&quot;: {
+    &quot;opacity&quot;: 70,
+    &quot;image&quot;: null,
+    &quot;image_mode&quot;: &quot;fill&quot;,
+    &quot;zoom_enabled&quot;: true,
+    &quot;zoom_percent&quot;: 160
+  }
+}</code></pre></div><p class="note">It is a launcher only: no window list, running indicators, auto-hide or trash.</p></div></section>
+
+<section class="wrap more">
+  <h2>More guides</h2>
+  <p class="cta"><a class="btn btn-ghost" href="lister.html">Lister</a><a class="btn btn-ghost" href="viewer.html">Viewer</a><a class="btn btn-ghost" href="shot.html">Shot</a><a class="btn btn-ghost" href="applets.html">Applets</a><a class="btn btn-sun" href="index.html#install">Install OpusDM</a></p>
+</section>
+</main>
+
+<footer>
+  <p><img src="assets/img/opusdm-logo.png" alt="" width="28" height="27" loading="lazy"> OpusDM - written with respect and dedication by Fabio Rotondo. MIT licence.</p>
+  <p><a href="https://github.com/fsoft72/opusdm">Source code</a> · <a href="https://github.com/fsoft72/opusdm/issues">Report a problem</a></p>
+  <p class="small">Directory Opus is a trademark of its owners. OpusDM is an independent tribute and is not affiliated with them.</p>
+</footer>
+
+<dialog id="lightbox" aria-label="Screenshot">
+  <button type="button" class="close" aria-label="Close">×</button>
+  <img alt="">
+</dialog>
+
+<script src="assets/main.js"></script>
+</body>
+</html>

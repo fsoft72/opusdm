@@ -1,0 +1,42 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64
+Codename: resolute
+Components: main
+Date: Sat, 02 Jan 2027 13:28:19 +0000
+Label: OpusDM
+Origin: OpusDM
+Suite: resolute
+MD5Sum:
+ 8411029063d810cbfc590abc05418798              140 Release
+ b6e42718697d4571235cf42a6e192f74            14265 main/binary-amd64/Packages
+ e5036ca1191a7a9b05142bcb77aacae5             2939 main/binary-amd64/Packages.gz
+SHA1:
+ 7f08ac3fe866165572f567fcd112e139f1e824bf              140 Release
+ 4bf0bed531c04aeefaa266ef83910146bc330408            14265 main/binary-amd64/Packages
+ f47f9e2189fdc4e46e55f68f1803648b16620387             2939 main/binary-amd64/Packages.gz
+SHA256:
+ 59021a8ecd93fde60925dd8de31d9d7ad5034040ab76cd154b555cbd6bbb0209              140 Release
+ 20725c4e84792ebfdf48a5576ecae2a69adcc6208bd8bc347c46b33aecf2cfbb            14265 main/binary-amd64/Packages
+ 91cb91ac6be32e3385dbf7e9900afe194a4d0a67f21ebd650e3e826670297b98             2939 main/binary-amd64/Packages.gz
+SHA512:
+ 3422497ead78c73f21580eb81a8c76c34bb9ed39ef93f9efaa045f472d087af53ac274c5d8e00a2e9d508fc2a14006fae2f27ecd30a747034dd003defd2d57a6              140 Release
+ 8a0ed7960785687ca1e390e009a41b2f7e95038e2a1c175bfd1b596ee477c429d09611b6e891b4419a42f2681d71d23f13cb4f6bc2f935d9fa8ea3111a38a09b            14265 main/binary-amd64/Packages
+ 7c7809cf240178716365eb7ea512a2860e88e54af91f4c58143c767ae69ad6d2bacd5c392423bd3a16e85626d385a6e7948b6fffdb9faa0f4d0832f558d43bee             2939 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEP3KN4tqPBrvbPxfcLv3oyoOLBlkFAms4+3MACgkQLv3oyoOL
+Bll8Ag/+Kwe9S8r13lEXw1YZ9NF9oBaSKL4Mx2RybiLMe/AYKuaThnQlhnYXQLjy
+l4G67HjurAEgIXN/3IYlwLYU7VHWoh6hXycy4Je/M1k9IlvnXzXIcJWppmErj9iQ
+UlLeXGvzsqAQLgo4R4mbAF+ra9F/Y925//hj7ZUrsQuG0Mjm3K20/BymS+rQDRc4
+8yraFrkIp7WAn5bxpbB3rjCDeZadGYdVGt2WAbUKAzx0t4cTmvaII0Tmd0s7XanT
+pzpuJjaqrihuVuEPDfIMjP+V4PiGpgCQrTFtUqcjzZbcvoNsxeT9UCDWZnZTV2Ui
+Tx3a7hmRiW0RLX0bMiAZnWDJ0E+AX1NN59A7F5zeHpi+TL/s0ckgBrxbupUDLVHK
+mhRmRDfWwNaXWAL2DNsDjQ7k/BJ8LvoPyIBFgAN+/eziNgd9452B7kLswUNZqHF5
+efEvmQZZwbMsREGDKqOYEBjYhI8rWoIkGEiTzeEOOcOAzlbzJ0th5y+hlCNt8lhE
+jbXvUp5AHisCMsWjylISsulKJDuYC1b6WyA1f6ux/5tPwdPlV+hOGFm2PO4NzNMi
+ul+gfxGbtDk8hUGpGM1TQGORJKn2RDCJoN7rP8FfTQbfugFuUHe4/WjaqFCQ3uG2
+FnUwLrKGAuy75iG3Mwibp/NEo5mCY+pyPvpYmUKOj759Tb1R1Vk=
+=H3Hv
+-----END PGP SIGNATURE-----

@@ -1,0 +1,215 @@
+Package: opusdm-compositor
+Architecture: amd64
+Version: 0.33.0~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 10924
+Depends: libc6 (>= 2.39), libcairo2 (>= 1.4.10), libgbm1 (>= 21.3.0~rc1), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.12.0), libinput10 (>= 1.19.1), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libseat1 (>= 0.5.0), libudev1 (>= 183), libxkbcommon0 (>= 0.5.0), opusdm (= 0.33.0~ubuntu26.10)
+Recommends: xwayland, xdg-desktop-portal-wlr
+Filename: pool/stonking/main/o/opusdm/opusdm-compositor_0.33.0~ubuntu26.10_amd64.deb
+Size: 3225852
+MD5sum: 4a16f9e5ff72cfc1c3f1acb48f9f972a
+SHA1: 7b002326c5e5467d499de18f9bbd91fbcc1604e8
+SHA256: a2d260e4342bdafc7a1e724e33645ea0850465a15e76de5935907c385143e943
+SHA512: a6a7e7acb3ad7f962ef0cb4b0b8f2794a31ebefcf9206829224f717955098798a24aee8427bea15081d8577f4e583ac8d568c89acecd6c6b36ead460934b1bbe
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM native Wayland compositor and session
+ The compositor of the OpusDM desktop (DRM/KMS, libinput, XWayland) and the
+ session "OpusDM (native)" for the login manager, with the portal settings
+ for screen sharing (xdg-desktop-portal-wlr). It needs the opusdm package,
+ which provides the desktop itself.
+
+Package: opusdm-compositor
+Architecture: amd64
+Version: 0.34.0~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 10920
+Depends: libc6 (>= 2.39), libcairo2 (>= 1.4.10), libgbm1 (>= 21.3.0~rc1), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.12.0), libinput10 (>= 1.19.1), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libseat1 (>= 0.5.0), libudev1 (>= 183), libxkbcommon0 (>= 0.5.0), opusdm (= 0.34.0~ubuntu26.10)
+Recommends: xwayland, xdg-desktop-portal-wlr
+Filename: pool/stonking/main/o/opusdm/opusdm-compositor_0.34.0~ubuntu26.10_amd64.deb
+Size: 3227812
+MD5sum: ba8fedb95d7dc569db23a9a6510e605e
+SHA1: 3c78db9e0ddf7ae90eebc4534af3f8dfed6a126e
+SHA256: bbee7a5c5261ff535131e3cbbd4e634d84bbbb45fbfefc2e3c90a00bea76addb
+SHA512: 035b6b9d57f14508c520dc833e74d7ec59ed1186df8479a5840db45776f91681ac6b30c0efb56422fbf28ce1f04943314a59d021074a78e587e128001d662dc7
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM native Wayland compositor and session
+ The compositor of the OpusDM desktop (DRM/KMS, libinput, XWayland) and the
+ session "OpusDM (native)" for the login manager, with the portal settings
+ for screen sharing (xdg-desktop-portal-wlr). It needs the opusdm package,
+ which provides the desktop itself.
+
+Package: opusdm-compositor
+Architecture: amd64
+Version: 0.35.0~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 10924
+Depends: libc6 (>= 2.39), libcairo2 (>= 1.4.10), libgbm1 (>= 21.3.0~rc1), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.12.0), libinput10 (>= 1.19.1), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libseat1 (>= 0.5.0), libudev1 (>= 183), libxkbcommon0 (>= 0.5.0), opusdm (= 0.35.0~ubuntu26.10)
+Recommends: xwayland, xdg-desktop-portal-wlr
+Filename: pool/stonking/main/o/opusdm/opusdm-compositor_0.35.0~ubuntu26.10_amd64.deb
+Size: 3226774
+MD5sum: eb97a4749ae353fdbf35290ed5f1442d
+SHA1: c966471ae9571e41bd5509d78434c2e92cd5148d
+SHA256: 7f0b8c76b35282c411a3f24dc91992b7046f6b9cd6d23d79bbf1865c1a466959
+SHA512: b887fc1a59795ac407364ced36c9b099e089e7760db8063e4d308dbebac820eff448d3a1221c975402824e6cfde6a48a7111accc9e08d25917dddafde0ac7568
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM native Wayland compositor and session
+ The compositor of the OpusDM desktop (DRM/KMS, libinput, XWayland) and the
+ session "OpusDM (native)" for the login manager, with the portal settings
+ for screen sharing (xdg-desktop-portal-wlr). It needs the opusdm package,
+ which provides the desktop itself.
+
+Package: opusdm-compositor
+Architecture: amd64
+Version: 0.35.1~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 10920
+Depends: libc6 (>= 2.39), libcairo2 (>= 1.4.10), libgbm1 (>= 21.3.0~rc1), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.12.0), libinput10 (>= 1.19.1), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libseat1 (>= 0.5.0), libudev1 (>= 183), libxkbcommon0 (>= 0.5.0), opusdm (= 0.35.1~ubuntu26.10)
+Recommends: xwayland, xdg-desktop-portal-wlr
+Filename: pool/stonking/main/o/opusdm/opusdm-compositor_0.35.1~ubuntu26.10_amd64.deb
+Size: 3224766
+MD5sum: 3db2accc0fe181c88efcef8cabd33b25
+SHA1: 0f293bfe82dc96fd56cea6f2df6e302ba2793afa
+SHA256: c0dc914b9e43360f552dabdcf34969abd0e138b00ef7a18b9aa3886f030b0805
+SHA512: 973f732c5cc70bf7143081bac1f46039db11a2d0014ce425ad79b032a5453525b9d6ee5258dce5d24e647c270dbeb61f542f331d06b30e1f7c8a18606b648ba7
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM native Wayland compositor and session
+ The compositor of the OpusDM desktop (DRM/KMS, libinput, XWayland) and the
+ session "OpusDM (native)" for the login manager, with the portal settings
+ for screen sharing (xdg-desktop-portal-wlr). It needs the opusdm package,
+ which provides the desktop itself.
+
+Package: opusdm-compositor
+Architecture: amd64
+Version: 0.35.2~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 10924
+Depends: libc6 (>= 2.39), libcairo2 (>= 1.4.10), libgbm1 (>= 21.3.0~rc1), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.12.0), libinput10 (>= 1.19.1), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libseat1 (>= 0.5.0), libudev1 (>= 183), libxkbcommon0 (>= 0.5.0), opusdm (= 0.35.2~ubuntu26.10)
+Recommends: xwayland, xdg-desktop-portal-wlr
+Filename: pool/stonking/main/o/opusdm/opusdm-compositor_0.35.2~ubuntu26.10_amd64.deb
+Size: 3224088
+MD5sum: d1fc6c78b28b64863530e548c9259807
+SHA1: 8545df03d46d43513dbf604502e54454340978c7
+SHA256: 6e300a984984e323cefb4c0ea9c079d0f358e9c1e0657455323de118f92e9c07
+SHA512: b1a25426ec55aa8c3161b7791e1513365a32b06e0d3bcf56efb167a8cc4aa39d9de1751e04ced5aa66c21a111115621152c89d8f1d8a603d36ca008ad98a3cfc
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM native Wayland compositor and session
+ The compositor of the OpusDM desktop (DRM/KMS, libinput, XWayland) and the
+ session "OpusDM (native)" for the login manager, with the portal settings
+ for screen sharing (xdg-desktop-portal-wlr). It needs the opusdm package,
+ which provides the desktop itself.
+
+Package: opusdm
+Architecture: amd64
+Version: 0.33.0~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 135992
+Depends: libarchive13t64 (>= 3.0.4), libc6 (>= 2.44), libcairo2 (>= 1.10.0), libfontconfig1 (>= 2.12.6), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.54.0), libgraphene-1.0-0 (>= 1.5.4), libgstreamer1.0-0 (>= 1.10.0), libgtk-4-1 (>= 4.9.4), libgtk4-layer-shell0 (>= 1.0.2), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libpangoft2-1.0-0 (>= 1.37.2), libpulse0 (>= 0.99.4), libssl4 (>= 4.0.0), libvte-2.91-gtk4-0 (>= 0.71.92), zlib1g (>= 1:1.1.4)
+Recommends: openbox, picom, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Filename: pool/stonking/main/o/opusdm/opusdm_0.33.0~ubuntu26.10_amd64.deb
+Size: 34273196
+MD5sum: 8ff20784a41e67137c699b99ded2eae4
+SHA1: 6c9902c6a5ae8c0e0eb11e1264fa4e0a418fe8bd
+SHA256: 2d84f4f2aa7ab5240bebb94e398542af399dedf82655ee9802255042d6529026
+SHA512: 2969eea5a05675e01bb56768b946f7031623f390c74747b5147835ea5c67314154cefa278bb3644d51f15f0671c6f5a4bd7f4afa7cb5b59dcb147359fb8bd54f
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM desktop environment and file manager
+ OpusDM is a desktop made of a hub, the Lister file manager, a panel and a
+ dock, global hotkeys, a media player, a viewer, a terminal and a screenshot
+ tool. It registers the session "OpusDM (X11)" in the login manager.
+
+Package: opusdm
+Architecture: amd64
+Version: 0.34.0~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 136036
+Depends: libarchive13t64 (>= 3.0.4), libc6 (>= 2.44), libcairo2 (>= 1.10.0), libfontconfig1 (>= 2.12.6), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.54.0), libgraphene-1.0-0 (>= 1.5.4), libgstreamer1.0-0 (>= 1.10.0), libgtk-4-1 (>= 4.9.4), libgtk4-layer-shell0 (>= 1.0.2), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libpangoft2-1.0-0 (>= 1.37.2), libpulse0 (>= 0.99.4), libssl4 (>= 4.0.0), libvte-2.91-gtk4-0 (>= 0.71.92), zlib1g (>= 1:1.1.4)
+Recommends: openbox, picom, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Filename: pool/stonking/main/o/opusdm/opusdm_0.34.0~ubuntu26.10_amd64.deb
+Size: 34276078
+MD5sum: 6124b86545066dfd6cb4c6fd2de3ed5f
+SHA1: a530bf75d68f853f4c5e812cf5a941e033547edb
+SHA256: caf1f8686df9f8e51826e921fa79caaeaeb8b02ae4f59a2d7e47491534443559
+SHA512: 479687e34367cf5731c573574301a2f5496f11ff3ab74861e0d7bfffba5d3b22acc085a2f71f0b3b0e0e7baf825a607867eac45b18543e517e71f955e98fd386
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM desktop environment and file manager
+ OpusDM is a desktop made of a hub, the Lister file manager, a panel and a
+ dock, global hotkeys, a media player, a viewer, a terminal and a screenshot
+ tool. It registers the session "OpusDM (X11)" in the login manager.
+
+Package: opusdm
+Architecture: amd64
+Version: 0.35.0~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 136304
+Depends: libarchive13t64 (>= 3.0.4), libc6 (>= 2.44), libcairo2 (>= 1.10.0), libfontconfig1 (>= 2.12.6), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.54.0), libgraphene-1.0-0 (>= 1.5.4), libgstreamer1.0-0 (>= 1.10.0), libgtk-4-1 (>= 4.9.4), libgtk4-layer-shell0 (>= 1.0.2), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libpangoft2-1.0-0 (>= 1.37.2), libpulse0 (>= 0.99.4), libssl4 (>= 4.0.0), libvte-2.91-gtk4-0 (>= 0.71.92), zlib1g (>= 1:1.1.4)
+Recommends: openbox, picom, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Filename: pool/stonking/main/o/opusdm/opusdm_0.35.0~ubuntu26.10_amd64.deb
+Size: 34351784
+MD5sum: 179f4581c278d40cca3e5e5a4d69c2b1
+SHA1: 544637f7a09cbff4ce80f2805bdbef69de954de0
+SHA256: 67e11cd5a97cdfcb76ddd3f7100bc0d5b34f735f215a86d5baf21f3b846114e9
+SHA512: 8a6b789a03da1dee0b78474a58f6a07518e0a0bf5cdfb919be6fa7ffa493c6cd6c5d4cf5425d9b39cde4c5daddf0d21d55fad654fec46679196bdf9c41bf1010
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM desktop environment and file manager
+ OpusDM is a desktop made of a hub, the Lister file manager, a panel and a
+ dock, global hotkeys, a media player, a viewer, a terminal and a screenshot
+ tool. It registers the session "OpusDM (X11)" in the login manager.
+
+Package: opusdm
+Architecture: amd64
+Version: 0.35.1~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 136296
+Depends: libarchive13t64 (>= 3.0.4), libc6 (>= 2.44), libcairo2 (>= 1.10.0), libfontconfig1 (>= 2.12.6), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.54.0), libgraphene-1.0-0 (>= 1.5.4), libgstreamer1.0-0 (>= 1.10.0), libgtk-4-1 (>= 4.9.4), libgtk4-layer-shell0 (>= 1.0.2), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libpangoft2-1.0-0 (>= 1.37.2), libpulse0 (>= 0.99.4), libssl4 (>= 4.0.0), libvte-2.91-gtk4-0 (>= 0.71.92), zlib1g (>= 1:1.1.4)
+Recommends: openbox, picom, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Filename: pool/stonking/main/o/opusdm/opusdm_0.35.1~ubuntu26.10_amd64.deb
+Size: 34342230
+MD5sum: 67db2619eeb7dce16cde9036a10426fe
+SHA1: 1afa77f77f7cc1113c4b671b4e6f9e7ac8a227b2
+SHA256: daf0896f2cfd80e2dbe423bd017f521f4df68f41926d16f2f9db68a5620b0ef8
+SHA512: 004fa429c0abc6a65c89235290d5885c57410e99754bfadff5a5881e2afad2a163acdf2accecec4f0b419fdc7c28bc722a6a2b5f2af359f9dab3335614974229
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM desktop environment and file manager
+ OpusDM is a desktop made of a hub, the Lister file manager, a panel and a
+ dock, global hotkeys, a media player, a viewer, a terminal and a screenshot
+ tool. It registers the session "OpusDM (X11)" in the login manager.
+
+Package: opusdm
+Architecture: amd64
+Version: 0.35.2~ubuntu26.10
+Priority: optional
+Section: x11
+Maintainer: Fabio Rotondo <fabio.rotondo@gmail.com>
+Installed-Size: 136364
+Depends: libarchive13t64 (>= 3.0.4), libc6 (>= 2.44), libcairo2 (>= 1.10.0), libfontconfig1 (>= 2.12.6), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.54.0), libgraphene-1.0-0 (>= 1.5.4), libgstreamer1.0-0 (>= 1.10.0), libgtk-4-1 (>= 4.9.4), libgtk4-layer-shell0 (>= 1.0.2), libpango-1.0-0 (>= 1.14.0), libpangocairo-1.0-0 (>= 1.14.0), libpangoft2-1.0-0 (>= 1.37.2), libpulse0 (>= 0.99.4), libssl4 (>= 4.0.0), libvte-2.91-gtk4-0 (>= 0.71.92), zlib1g (>= 1:1.1.4)
+Recommends: openbox, picom, grim, curl, gnome-keyring, gstreamer1.0-gtk4, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, webp-pixbuf-loader, opusdm-compositor
+Filename: pool/stonking/main/o/opusdm/opusdm_0.35.2~ubuntu26.10_amd64.deb
+Size: 34362126
+MD5sum: 9c4391ffd28328ff702015cdedd13570
+SHA1: 082fb0cf4f8095b27c690d54de06f189e469f774
+SHA256: 1d0bb5d0ebb94d53a5afb49133c20b8fac4468247dad106c5b314d456ab30e5c
+SHA512: 07043a745d6e0f7beacee889fd1b587114b9513cae8e2fa8b8b56035d6e6a4b1e00e561121f0258e66bb7c4839e1ef3c6ee7d9bad60b489e2832fe0b5eae0be4
+Homepage: https://github.com/fsoft72/opusdm
+Description: OpusDM desktop environment and file manager
+ OpusDM is a desktop made of a hub, the Lister file manager, a panel and a
+ dock, global hotkeys, a media player, a viewer, a terminal and a screenshot
+ tool. It registers the session "OpusDM (X11)" in the login manager.
+

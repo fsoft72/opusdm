@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>opusdm-applets: Small JavaScript tools on your desktop - OpusDM</title>
+<meta name="description" content="Guide to OpusDM applets: install, enable, configure, share and write desktop widgets in JavaScript, with the full opus API.">
+<link rel="icon" href="assets/img/opusdm-logo.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <a class="brand" href="index.html"><img src="assets/img/opusdm-logo.png" alt="" width="34" height="33"><span>Opus<b>DM</b></span></a>
+  <nav aria-label="Tool guides"><a href="index.html">Home</a><a href="lister.html">Lister</a><a href="viewer.html">Viewer</a><a href="shot.html">Shot</a><a href="applets.html" aria-current="page">Applets</a><a href="dock.html">Dock</a><a href="index.html#install">Install</a></nav>
+  <a class="btn btn-ghost" href="https://github.com/fsoft72/opusdm">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero hero-page">
+  <p class="eyebrow">opusdm-applets</p>
+  <h1>Small JavaScript tools on your desktop</h1>
+  <p class="lead">A clock with the weather, a news feed, your task board: an applet is a folder with a manifest and a script. They run in their own process, so a broken one never takes the desktop down.</p>
+  <figure class="shot shot-wide"><button class="zoom" type="button"><img src="assets/img/applets-desktop.webp" alt="A weather clock and a news feed applet on the desktop" width="1280" height="630" loading="lazy"></button></figure>
+  <nav class="toc" aria-label="On this page"><a href="#start">Usage</a><a href="#edit">Layout</a><a href="#first">Tutorial</a><a href="#manifest">Manifest</a><a href="#api">API</a></nav>
+</section>
+<section class="doc" id="start"><div class="wrap"><p class="eyebrow">Usage</p><h2>Install and enable</h2><p>Copy a folder into <code>~/.config/opusdm/applets/</code>, then switch it on. The repository ships three samples: <code>weather-clock</code>, <code>site-news</code> (RSS or Atom) and <code>fatto-tasks</code> (a read only task board).</p><div class="code"><button type="button" class="copy" data-copy="#c-install">Copy</button><pre><code id="c-install">git clone https://github.com/fsoft72/opusdm
+mkdir -p ~/.config/opusdm/applets
+cp -r opusdm/applets/weather-clock ~/.config/opusdm/applets/</code></pre></div><div class="split"><div><p>Open the <strong>Applet Browser</strong> from the desktop menu (<em>Edit Applets</em>) or <em>Settings &gt; Advanced</em>. New applets are disabled: flip the switch, or press <em>Refresh</em> if the folder is not listed yet.</p><ul class="ticks"><li><strong>Reload</strong> reads <code>main.js</code> again after an edit.</li><li><strong>Export</strong> writes <code>&lt;id&gt;.tar.gz</code> without your settings.</li><li><strong>Import</strong> checks the archive and lists the permissions it asks for.</li><li>Closing an applet window disables it.</li></ul></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/applets-browser.webp" alt="The Applet Browser listing two applets" width="1280" height="630" loading="lazy"></button></figure></div><p class="note">Applets run on X11 only.</p></div></section>
+<section class="doc band" id="edit"><div class="wrap"><p class="eyebrow">Layout</p><h2>Move, resize, configure</h2><div class="split"><div><p>Turn on <strong>Edit mode</strong>: every applet gets a dashed border, a drag handle and a gear. The gear opens a settings window built from the manifest.</p><p>Outside edit mode, <kbd>Alt</kbd> + left drag moves an applet and <kbd>Alt</kbd> + right drag resizes a resizable one. Places and sizes are remembered.</p></div><figure class="shot"><button class="zoom" type="button"><img src="assets/img/applets-edit.webp" alt="Applets in edit mode with drag handles and gears" width="1280" height="680" loading="lazy"></button></figure></div><div class="split"><figure class="shot"><button class="zoom" type="button"><img src="assets/img/applets-settings.webp" alt="The settings window of the Weather Clock applet" width="1280" height="680" loading="lazy"></button></figure><div><p>Settings are applied to the running applet at once. They live in <code>~/.local/state/opusdm/applets/&lt;id&gt;.json</code>, in clear text, so think twice before storing an important key there.</p></div></div></div></section>
+<section class="doc" id="first"><div class="wrap"><p class="eyebrow">Tutorial</p><h2>Your first applet</h2><p>Make a folder, add two files, press <em>Refresh</em> and enable it.</p><div class="code"><button type="button" class="copy" data-copy="#c-mk">Copy</button><pre><code id="c-mk">mkdir -p ~/.config/opusdm/applets/digital-clock</code></pre></div><h3><code>applet.json</code></h3><div class="code"><button type="button" class="copy" data-copy="#c-json">Copy</button><pre><code id="c-json">{
+    &quot;name&quot;: &quot;Digital Clock&quot;,
+    &quot;version&quot;: &quot;1.0&quot;,
+    &quot;description&quot;: &quot;The time, updated every second.&quot;,
+    &quot;window&quot;: { &quot;width&quot;: 220, &quot;height&quot;: 120 }
+}</code></pre></div><h3><code>main.js</code></h3><div class="code"><button type="button" class="copy" data-copy="#c-js">Copy</button><pre><code id="c-js">const now = () =&gt; new Date().toTimeString().slice(0, 8);
+
+opus.ui.show({ type: &quot;box&quot;, spacing: 4, padding: 12, children: [
+    { type: &quot;label&quot;, id: &quot;time&quot;, text: now() },
+    { type: &quot;button&quot;, label: &quot;Hello&quot;, onClick: () =&gt; opus.log(&quot;hello from&quot;, opus.applet.name) },
+] });
+
+setInterval(() =&gt; opus.ui.update(&quot;time&quot;, { text: now() }), 1000);</code></pre></div><h3>A second one: system load</h3><p>Same manifest, plus <code>"permissions": ["fs"]</code>.</p><div class="code"><button type="button" class="copy" data-copy="#c-load">Copy</button><pre><code id="c-load">// Load average of the machine, read every five seconds.
+const load = () =&gt; opus.fs.readText(&quot;/proc/loadavg&quot;).split(&quot; &quot;).slice(0, 3).join(&quot;  &quot;);
+
+opus.ui.show({ type: &quot;box&quot;, padding: 12, spacing: 6, children: [
+    { type: &quot;label&quot;, text: &quot;Load average&quot; },
+    { type: &quot;label&quot;, id: &quot;load&quot;, text: load() },
+] });
+
+setInterval(() =&gt; opus.ui.update(&quot;load&quot;, { text: load() }), 5000);</code></pre></div></div></section>
+<section class="doc band" id="manifest"><div class="wrap"><p class="eyebrow">Manifest</p><h2>The manifest</h2><div class="table"><table><thead><tr><th scope="col">Key</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td><code>name</code></td><td>Required. Shown in the browser</td></tr><tr><td><code>version</code>, <code>description</code></td><td>Shown in the browser</td></tr><tr><td><code>entry</code></td><td>Script to run, <code>main.js</code> by default</td></tr><tr><td><code>window</code></td><td><code>width</code>, <code>height</code> (300 x 200), <code>minWidth</code>, <code>minHeight</code>, <code>resizable</code>, <code>transparent</code> (needs a compositor)</td></tr><tr><td><code>settings</code></td><td><code>key</code>, <code>label</code>, <code>default</code> and <code>type</code>: <code>string</code>, <code>number</code>, <code>bool</code> or <code>choice</code> (with <code>choices</code>)</td></tr><tr><td><code>permissions</code></td><td><code>net</code>, <code>fs</code>, <code>exec</code>. Declared only, not enforced yet: import only applets you trust</td></tr></tbody></table></div></div></section>
+<section class="doc" id="api"><div class="wrap"><p class="eyebrow">API</p><h2>The <code>opus</code> object</h2><div class="table"><table><thead><tr><th scope="col">API</th><th scope="col">What it does</th></tr></thead><tbody><tr><td><code>setTimeout</code>, <code>setInterval</code></td><td>Timers, as in a browser</td></tr><tr><td><code>opus.log</code>, <code>console.*</code></td><td>Lines in the log</td></tr><tr><td><code>opus.http.get / post</code></td><td>Promise of <code>{status, ok, headers, body}</code>, http and https, at most 8 MB</td></tr><tr><td><code>opus.notify(title, opts)</code></td><td>Desktop notification</td></tr><tr><td><code>opus.fs.exists / readText / list</code></td><td>Read only file access</td></tr><tr><td><code>opus.applet.settings</code>, <code>onSettings(fn)</code></td><td>Current values, and a call when they change</td></tr><tr><td><code>opus.applet.open(url)</code></td><td>Open with the default program</td></tr><tr><td><code>opus.applet.assetPath / readAsset</code></td><td>Files of the applet folder</td></tr><tr><td><code>opus.ui.show / update / redraw</code></td><td>Build the widget tree, change a node, repaint a canvas</td></tr><tr><td><code>opus.ui.openWindow(opts)</code></td><td>Secondary window, at most 8</td></tr></tbody></table></div><h3>Widgets</h3><div class="table"><table><thead><tr><th scope="col">Type</th><th scope="col">Main properties</th></tr></thead><tbody><tr><td><code>box</code></td><td><code>orientation</code>, <code>spacing</code>, <code>padding</code>, <code>children</code></td></tr><tr><td><code>label</code></td><td><code>text</code></td></tr><tr><td><code>button</code></td><td><code>label</code> or <code>icon</code>, <code>tooltip</code>, <code>onClick()</code></td></tr><tr><td><code>entry</code></td><td><code>text</code>, <code>onChange(text)</code></td></tr><tr><td><code>switch</code></td><td><code>active</code>, <code>onToggle(active)</code></td></tr><tr><td><code>list</code></td><td><code>items</code>: <code>{ text, onClick }</code>, <code>scroll</code></td></tr><tr><td><code>dropdown</code></td><td><code>items</code>, <code>selected</code>, <code>onChange(index)</code></td></tr><tr><td><code>image</code></td><td><code>path</code>, <code>width</code>, <code>height</code></td></tr><tr><td><code>canvas</code></td><td><code>width</code>, <code>height</code>, <code>draw(ctx)</code> in the style of Canvas 2D (no <code>clip</code>, <code>measureText</code> or <code>lineJoin</code>)</td></tr></tbody></table></div></div></section>
+
+<section class="wrap more">
+  <h2>More guides</h2>
+  <p class="cta"><a class="btn btn-ghost" href="lister.html">Lister</a><a class="btn btn-ghost" href="viewer.html">Viewer</a><a class="btn btn-ghost" href="shot.html">Shot</a><a class="btn btn-ghost" href="dock.html">Dock</a><a class="btn btn-sun" href="index.html#install">Install OpusDM</a></p>
+</section>
+</main>
+
+<footer>
+  <p><img src="assets/img/opusdm-logo.png" alt="" width="28" height="27" loading="lazy"> OpusDM - written with respect and dedication by Fabio Rotondo. MIT licence.</p>
+  <p><a href="https://github.com/fsoft72/opusdm">Source code</a> · <a href="https://github.com/fsoft72/opusdm/issues">Report a problem</a></p>
+  <p class="small">Directory Opus is a trademark of its owners. OpusDM is an independent tribute and is not affiliated with them.</p>
+</footer>
+
+<dialog id="lightbox" aria-label="Screenshot">
+  <button type="button" class="close" aria-label="Close">×</button>
+  <img alt="">
+</dialog>
+
+<script src="assets/main.js"></script>
+</body>
+</html>
