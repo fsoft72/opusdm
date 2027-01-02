@@ -1,6 +1,7 @@
 # Changes
 
 ## 2027-01-02
+- Version bump to **0.35.1** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 ### Desktop: double click opens files like a Lister
 
 - A double click (or **Open** in the icon menu) on an ISO, ZIP or any other supported archive on the desktop, or in a program group, opens a new Lister inside it. Before, the hub handed it to the default application; with none registered (the case of `application/vnd.efi.iso`) nothing happened and only the log said why.
