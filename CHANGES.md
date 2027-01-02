@@ -2,6 +2,13 @@
 
 ## 2027-01-02
 - Version bump to **0.35.1** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
+### Viewer: a big comic opens faster
+
+- The page sizes of a comic are parsed from the picture headers in Rust (`imagesize`, already in the tree through `resvg`). Before, `_picture_size` used `PixbufLoader`; where gdk-pixbuf uses glycin that decodes every page in full in another process. The loader stays as fallback for a header that cannot be parsed.
+- Measured on a 683 MB CBR of 337 pages: sizes 15 s -> 0.1 ms; first page on screen about 36 s -> 11.6 s (same busy machine, isolated headless labwc). The sizes are the same as before for all 337 pages.
+- Ownership (rule 2 of `CLAUDE.md`): no lifetime changes.
+- Verified: tests of `opusdm-viewer` and the release viewer in the sandbox (first page shown). NOT verified: the installed app in the live session.
+
 ### Desktop: double click opens files like a Lister
 
 - A double click (or **Open** in the icon menu) on an ISO, ZIP or any other supported archive on the desktop, or in a program group, opens a new Lister inside it. Before, the hub handed it to the default application; with none registered (the case of `application/vnd.efi.iso`) nothing happened and only the log said why.

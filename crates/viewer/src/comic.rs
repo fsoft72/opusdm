@@ -66,8 +66,18 @@ pub fn page_sizes(comic: &Comic) -> Result<Vec<PageSize>, String> {
     }).collect())
 }
 
-/// Size of the picture in `data`, read from its header only.
+/// Size of the picture in `data`, read from its header. Only a header that
+/// cannot be parsed goes to the picture loader.
 fn _picture_size(data: &[u8]) -> Option<(i32, i32)> {
+    if let Ok(size) = imagesize::blob_size(data) {
+        if let (Ok(w), Ok(h)) = (i32::try_from(size.width), i32::try_from(size.height)) { return Some((w, h)); }
+    }
+    _loader_size(data)
+}
+
+/// Size of the picture in `data` from the picture loader. Slow: where
+/// gdk-pixbuf uses glycin the loader decodes the whole picture in another process.
+fn _loader_size(data: &[u8]) -> Option<(i32, i32)> {
     let loader = gtk4::gdk_pixbuf::PixbufLoader::new();
     let size = std::rc::Rc::new(std::cell::Cell::new(None));
     let seen = size.clone();
@@ -177,6 +187,15 @@ pub(crate) mod tests {
         write_cbz(&path, &[("1.png", b"not a png".to_vec()), ("2.png", png(7, 9))]);
         let sizes: Vec<(f64, f64)> = page_sizes(&open(&path).unwrap()).unwrap().iter().map(|s| (s.width, s.height)).collect();
         assert_eq!(sizes, vec![(7.0, 9.0), (7.0, 9.0)]);
+    }
+
+    #[test]
+    fn the_size_comes_from_the_header_alone() {
+        // Only the start of the file: a loader that decodes the picture fails on it.
+        let whole = png(40, 25);
+        assert_eq!(_picture_size(&whole[..40]), Some((40, 25)));
+        let whole = Pixbuf::new(Colorspace::Rgb, false, 8, 33, 21).unwrap().save_to_bufferv("jpeg", &[]).unwrap();
+        assert_eq!(_picture_size(&whole[..whole.len() / 2]), Some((33, 21)));
     }
 
     #[test]

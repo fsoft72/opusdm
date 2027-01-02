@@ -21,6 +21,7 @@ async-channel.workspace = true
 hayro = "0.10"
 image = { version = "0.25", default-features = false, features = ["gif", "webp"] }
 resvg = "0.51"
+imagesize = "0.15"
 quick-xml = { version = "0.42", features = ["escape-html"] }
 opusdm-highlight = { path = "../highlight" }
 opusdm-markdown = { path = "../markdown" }

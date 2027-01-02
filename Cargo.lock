@@ -4556,6 +4556,7 @@ dependencies = [
  "gtk4",
  "hayro",
  "image",
+ "imagesize",
  "opusdm-archive",
  "opusdm-highlight",
  "opusdm-iconview",
