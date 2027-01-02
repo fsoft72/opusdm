@@ -1,5 +1,8 @@
 # Changes
 
+## 2027-01-02
+- Version bump to **0.35.0** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
+
 ## 2027-01-01
 ### Viewer: animated GIF and WebP
 
