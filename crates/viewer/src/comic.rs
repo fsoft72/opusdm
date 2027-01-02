@@ -8,7 +8,9 @@ use crate::pdf::{PageSize, RenderedPage};
 use gtk4::gdk_pixbuf::prelude::*;
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::{gio, glib};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
 
 /// Extensions of the archive entries that are pages (lower case).
 const PAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
@@ -16,6 +18,29 @@ const PAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif",
 const SIZE_CHUNK: usize = 16 * 1024;
 /// Folder of resource forks a Mac zip tool adds; its files are not pages.
 const MAC_FORKS: &str = "__MACOSX/";
+
+/// The comic read last, shared by the page sizes, the page worker and the page
+/// panel: reading a big one takes seconds and its size in memory. This static
+/// owns it until another comic is opened.
+static LAST: Mutex<Option<Shared>> = Mutex::new(None);
+
+/// A comic being read or already read: the first thread that asks reads it,
+/// the others wait for its result.
+type Slot = Arc<OnceLock<Result<Arc<Comic>, String>>>;
+
+/// The file behind a [`Slot`]; a file that changed is read again.
+#[derive(Clone, PartialEq)]
+struct FileId {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// What [`LAST`] holds.
+struct Shared {
+    id: FileId,
+    slot: Slot,
+}
 
 /// The pages of one comic, compressed as they are stored, in reading order.
 pub struct Comic {
@@ -44,6 +69,33 @@ pub fn open(path: &Path) -> Result<Comic, String> {
     if files.is_empty() { return Err("the comic has no pages".to_string()); }
     files.sort_by(|a, b| natural_cmp(&a.0, &b.0));
     Ok(Comic { pages: files.into_iter().map(|(_, data)| data).collect() })
+}
+
+/// The comic at `path`, read only when it is not the one read last. Blocking:
+/// call it off the GTK thread.
+pub fn open_shared(path: &Path) -> Result<Arc<Comic>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let id = FileId { path: path.to_path_buf(), len: meta.len(), modified: meta.modified().ok() };
+    let slot = _slot(id);
+    // `LAST` is not locked while the file is read: another comic does not wait.
+    let result = slot.get_or_init(|| open(path).map(Arc::new)).clone();
+    if result.is_err() { _forget(&slot); }
+    result
+}
+
+/// The slot of the file `id`: the one in [`LAST`], or a new one that replaces it.
+fn _slot(id: FileId) -> Slot {
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(shared) = last.as_ref().filter(|s| s.id == id) { return shared.slot.clone(); }
+    let slot = Slot::default();
+    *last = Some(Shared { id, slot: slot.clone() });
+    slot
+}
+
+/// Drop a failed `slot`, so the next request reads the file again.
+fn _forget(slot: &Slot) {
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.as_ref().is_some_and(|s| Arc::ptr_eq(&s.slot, slot)) { *last = None; }
 }
 
 /// Page `index` (0-based) of `comic`, at its own size.
@@ -187,6 +239,29 @@ pub(crate) mod tests {
         write_cbz(&path, &[("1.png", b"not a png".to_vec()), ("2.png", png(7, 9))]);
         let sizes: Vec<(f64, f64)> = page_sizes(&open(&path).unwrap()).unwrap().iter().map(|s| (s.width, s.height)).collect();
         assert_eq!(sizes, vec![(7.0, 9.0), (7.0, 9.0)]);
+    }
+
+    #[test]
+    fn a_shared_comic_is_read_once_until_the_file_changes() {
+        // The other tests replace the shared comic at any time, so a few tries.
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample_cbz(dir.path());
+        let shared = (0..50).any(|_| Arc::ptr_eq(&open_shared(&path).unwrap(), &open_shared(&path).unwrap()));
+        assert!(shared, "the second request gets the comic of the first");
+        write_cbz(&path, &[("1.png", png(7, 9))]);
+        assert_eq!(open_shared(&path).unwrap().count(), 1, "a changed file is read again");
+    }
+
+    #[test]
+    fn a_comic_that_failed_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.cbz");
+        assert!(open_shared(&path).is_err());
+        std::fs::write(&path, b"not an archive").unwrap();
+        assert!(open_shared(&path).is_err());
+        let slot = _slot(FileId { path: path.clone(), len: 1, modified: None });
+        _forget(&slot);
+        assert!(!Arc::ptr_eq(&slot, &_slot(FileId { path, len: 1, modified: None })), "a forgotten slot is not reused");
     }
 
     #[test]

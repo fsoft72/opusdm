@@ -9,6 +9,13 @@
 - Ownership (rule 2 of `CLAUDE.md`): no lifetime changes.
 - Verified: tests of `opusdm-viewer` and the release viewer in the sandbox (first page shown). NOT verified: the installed app in the live session.
 
+### Viewer: a comic is read once
+
+- The page sizes, the page worker and the page panel share one copy of the comic (`comic::open_shared`). Before, each of them read the whole archive again. A file whose size or modification time changed is read again; a failed read is not kept.
+- Measured on the same 683 MB CBR: first page 11.6 s -> about 6-7 s (36 s before both changes), memory 1.8 GB -> 1.1 GB. What is left is the unpacking of the archive.
+- Ownership (rule 2 of `CLAUDE.md`): the static `LAST` owns the last comic until another one is opened (the page worker already kept its copy that long); the worker and the panel hold an `Arc`, so a replaced comic lives until they are done with it. No `Weak`.
+- Verified: tests of `opusdm-viewer` (184 passed) and the release viewer in the sandbox: first page, next page, go to page 200, single page view, page panel with F9 and with a click, another comic and back. NOT verified: the installed app in the live session, a solid RAR, the Sidecar.
+
 ### Desktop: double click opens files like a Lister
 
 - A double click (or **Open** in the icon menu) on an ISO, ZIP or any other supported archive on the desktop, or in a program group, opens a new Lister inside it. Before, the hub handed it to the default application; with none registered (the case of `application/vnd.efi.iso`) nothing happened and only the log said why.

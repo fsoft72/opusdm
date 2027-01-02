@@ -46,7 +46,7 @@ pub struct PageSize {
 /// Sizes of the pictures of every page of the PDF or comic at `path`, without
 /// rendering them, for the continuous view. Blocking: call it off the GTK thread.
 pub fn page_sizes(path: &Path) -> Result<Vec<PageSize>, String> {
-    if kind_of(path) == Some(MediaKind::Comic) { return comic::page_sizes(&comic::open(path)?); }
+    if kind_of(path) == Some(MediaKind::Comic) { return comic::page_sizes(&*comic::open_shared(path)?); }
     let pdf = open(path)?;
     let pages = pdf.pages();
     if pages.is_empty() { return Err("the document has no pages".to_string()); }
@@ -171,9 +171,9 @@ fn _serve_document(request: PageRequest, rx: &mpsc::Receiver<PageRequest>, answe
     }
 }
 
-/// [`_serve_document`] for a comic book: its pages are read once and kept.
+/// [`_serve_document`] for a comic book: its pages are read once and kept (see [`comic::open_shared`]).
 fn _serve_comic(mut request: PageRequest, rx: &mpsc::Receiver<PageRequest>, answers: &async_channel::Sender<PageAnswer>) -> Option<PageRequest> {
-    let comic = match comic::open(&request.path) {
+    let comic = match comic::open_shared(&request.path) {
         Ok(comic) => comic,
         Err(e) => {
             answers.send_blocking((request.generation, Err(e))).ok()?;

@@ -167,7 +167,7 @@ fn _render_thumbs(path: &Path, count: usize, first: usize, generation: u64, flag
 
 /// [`_render_thumbs`] for a comic book.
 fn _render_comic_thumbs(path: &Path, count: usize, first: usize, generation: u64, flag: &AtomicU64, answers: &async_channel::Sender<ThumbAnswer>) {
-    let comic = match comic::open(path) {
+    let comic = match comic::open_shared(path) {
         Ok(comic) => comic,
         Err(e) => return opusdm_ipc::err_log!("viewer", "page thumbnails of {}: {e}", path.display()),
     };
