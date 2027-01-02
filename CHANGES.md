@@ -1,6 +1,15 @@
 # Changes
 
 ## 2027-01-02
+### Desktop: double click opens files like a Lister
+
+- A double click (or **Open** in the icon menu) on an ISO, ZIP or any other supported archive on the desktop, or in a program group, opens a new Lister inside it. Before, the hub handed it to the default application; with none registered (the case of `application/vnd.efi.iso`) nothing happened and only the log said why.
+- Lister, desktop and groups now take the decision from one place, `opusdm_fileactions::open::open_action`: archive, then the double click function of the file type, then the default application. Nothing changes in the Lister. Behaviour change on the desktop: an archive opens in a Lister even when a default application or a file type exists for it. `.desktop` launchers keep their confirmation, and groups still run programs.
+- Desktop: a file that cannot be opened now shows a message, not only a log line.
+- Lister: a virtual archive path (`disc.iso#sub`) works as start path (`start_target.rs`). This also fixes Ctrl+double click on a folder inside an archive, which opened the new Lister on the home folder.
+- Ownership (rule 2 of `CLAUDE.md`): no lifetime changes; the desktop handlers hold the same `Rc<Widgets>` as before.
+- Verified: tests of `opusdm-fileactions`, `opusdm-hub`, `opusdm-lister`, release build, and an isolated X11 sandbox (labwc headless, Xwayland, openbox). Desktop: small ISO, 3.2 GB Linux Mint ISO through a symlink, ZIP, folder, text file, `.desktop` launcher, file with no application, Open menu. Lister: double click on a folder and on an ISO, path bar Enter, Backspace, Alt+Left/Right, Ctrl+double click in an archive. NOT verified: the installed app in the live session, double click in a program group, F-keys, global hotkeys, SOURCE/DEST Copy, function run from a Lister.
+
 - Version bump to **0.35.0** (`[workspace.package]` in `Cargo.toml`, inherited by all crates and `xtask`; `Cargo.lock` refreshed) with `scripts/release.sh`. No code change. Verified: `cargo build --release --workspace` passes. NOT verified: nothing else exercised, no behaviour touched.
 
 ## 2027-01-01

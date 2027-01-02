@@ -7,6 +7,7 @@ use gtk4 as gtk;
 use gtk::gio;
 use gtk::glib::{self, BoxedAnyObject};
 use gtk::prelude::*;
+use opusdm_fileactions::open::OpenAction;
 use opusdm_ipc::{ListerId, Settings, ToHub};
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -827,12 +828,14 @@ impl Ui {
         }
         if row.is_dir {
             self.navigate_to(&target);
-        } else if crate::archive::is_archive_file(&target) {
-            self.navigate_to(&crate::archive::make_archive_path(&target, ""));
-        } else if let Some(function) = crate::filetypes_ui::type_for(&target, &row).and_then(|t| t.actions.dblclick) {
-            crate::filetypes_ui::run_on_row(self, &row.name, &function);
-        } else {
-            self.open_with_default(&target);
+            return;
+        }
+        // The same decision as on the Desktop.
+        let type_function = || crate::filetypes_ui::type_for(&target, &row).and_then(|t| t.actions.dblclick);
+        match opusdm_fileactions::open::open_action(&target, type_function) {
+            OpenAction::Archive(root) => self.navigate_to(&root),
+            OpenAction::Function(function) => crate::filetypes_ui::run_on_row(self, &row.name, &function),
+            OpenAction::Default => self.open_with_default(&target),
         }
     }
 
@@ -852,7 +855,7 @@ impl Ui {
     /// Hand the local file `path` to its default application, logging and
     /// flashing the error when the launch fails.
     fn open_with_default(self: &Rc<Self>, path: &Path) {
-        let Err(e) = crate::open_default::open_default(path) else { return };
+        let Err(e) = opusdm_fileactions::open::open_default(path) else { return };
         opusdm_ipc::err_log!("opusdm-lister", "{e}");
         crate::actions::flash(self, &e);
     }

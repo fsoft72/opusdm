@@ -203,35 +203,45 @@ pub(crate) fn build_one_desktop_window(
     window
 }
 
-/// Run the double click action of the user file type of `path` on it. False
-/// when no file type has one, so the caller opens the file the default way.
-/// The file types come from the cache, which reloads `filetypes.json` only
-/// after it changed.
-pub(crate) fn run_file_type(cmd_tx: &std::sync::mpsc::Sender<HubCmd>, path: &std::path::Path) -> bool {
-    let types = opusdm_hub::config_cache::filetypes();
-    let Some(id) = opusdm_ipc::filetypes::dblclick_in(&types, path) else { return false };
-    opusdm_hub::channels::send_or_log(cmd_tx, HubCmd::RunFunctionOnPaths { id, paths: vec![path.to_path_buf()] }, "hub command");
-    true
+/// Open the file `path` the way a double click in a Lister does (see
+/// [`opusdm_fileactions::open::open_action`]): an archive opens in a new
+/// Lister, then comes the double click function of its file type, then the
+/// default application. The file types come from the cache, which reloads
+/// `filetypes.json` only after it changed. A failure is logged and shown.
+fn open_like_lister(widgets: &Rc<Widgets>, path: &Path) {
+    use opusdm_fileactions::open::{open_action, open_default, OpenAction};
+    if !path.exists() {
+        opusdm_ipc::err_log!("hub", "cannot open {}: it does not exist", path.display());
+        show_group_error(widgets, &format!("Cannot open {}: it does not exist", path.display()));
+        return;
+    }
+    let type_function = || opusdm_ipc::filetypes::dblclick_in(&opusdm_hub::config_cache::filetypes(), path);
+    let cmd = match open_action(path, type_function) {
+        OpenAction::Archive(root) => HubCmd::SpawnRequested { start_path: Some(root) },
+        OpenAction::Function(id) => HubCmd::RunFunctionOnPaths { id, paths: vec![path.to_path_buf()] },
+        OpenAction::Default => {
+            if let Err(e) = open_default(path) {
+                opusdm_ipc::err_log!("hub", "{e}");
+                show_group_error(widgets, &e);
+            }
+            return;
+        }
+    };
+    opusdm_hub::channels::send_or_log(&widgets.cmd_tx, cmd, "hub command");
 }
 
 /// Open the file `path` of a desktop icon. A `.desktop` file is launched
-/// after a confirmation requester over `parent`: checked before the file
-/// types, because the default "Source file" type opens `*.desktop` in the
-/// viewer (right in a Lister, wrong for a launcher on the desktop). Other
-/// files go through their file type when they have one, else to the default
-/// application.
-pub(crate) fn open_file(parent: &gtk::ApplicationWindow, cmd_tx: &std::sync::mpsc::Sender<HubCmd>, path: &std::path::Path) {
+/// after a confirmation requester: checked before the file types, because the
+/// default "Source file" type opens `*.desktop` in the viewer (right in a
+/// Lister, wrong for a launcher on the desktop). Every other file opens like
+/// in a Lister.
+pub(crate) fn open_file(widgets: &Rc<Widgets>, path: &Path) {
     let entry = opusdm_iconview::scan::entry_for_path(path);
     if opusdm_hub::leftout::launch_action(&entry) == opusdm_hub::leftout::LaunchAction::DesktopEntry {
-        launch_desktop_file(parent, path);
+        launch_desktop_file(&widgets.primary_window(), path);
         return;
     }
-    if run_file_type(cmd_tx, path) {
-        return;
-    }
-    if let Err(e) = open_default(path) {
-        opusdm_ipc::err_log!("hub", "cannot open {}: {e}", path.display());
-    }
+    open_like_lister(widgets, path);
 }
 
 /// Ask over `parent` whether to launch the application the `.desktop` file
@@ -241,8 +251,8 @@ pub(crate) fn open_file(parent: &gtk::ApplicationWindow, cmd_tx: &std::sync::mps
 fn launch_desktop_file(parent: &gtk::ApplicationWindow, path: &Path) {
     let Some(info) = gio_unix::DesktopAppInfo::from_filename(path) else {
         opusdm_ipc::err_log!("hub", "{} is not a valid .desktop file, opening it instead", path.display());
-        if let Err(e) = open_default(path) {
-            opusdm_ipc::err_log!("hub", "cannot open {}: {e}", path.display());
+        if let Err(e) = opusdm_fileactions::open::open_default(path) {
+            opusdm_ipc::err_log!("hub", "{e}");
         }
         return;
     };
@@ -266,17 +276,6 @@ fn launch_desktop_file(parent: &gtk::ApplicationWindow, path: &Path) {
     );
 }
 
-/// The `file://` URI of `path`, escaped by GIO, so names with `#`, `%`, `?`,
-/// spaces or bytes that are not UTF-8 stay one valid URI.
-fn file_uri(path: &Path) -> glib::GString {
-    gio::File::for_path(path).uri()
-}
-
-/// Open `path` with the default application for its type.
-pub(crate) fn open_default(path: &Path) -> Result<(), glib::Error> {
-    gio::AppInfo::launch_default_for_uri(&file_uri(path), gio::AppLaunchContext::NONE)
-}
-
 /// Wire the primary monitor's icon field: open on activate, copy/move on
 /// drop, and spawn a new Lister on a background double-click.
 pub(crate) fn wire_primary_icon_field(widgets: &Rc<Widgets>, field: &opusdm_iconview::IconField) {
@@ -297,7 +296,7 @@ pub(crate) fn wire_primary_icon_field(widgets: &Rc<Widgets>, field: &opusdm_icon
             if opusdm_hub::leftout::opens_in_lister(&entry) {
                 opusdm_hub::channels::send_or_log(&cmd_tx, HubCmd::SpawnRequested { start_path: Some(entry.path) }, "hub command");
             } else {
-                open_file(&widgets.primary_window(), &cmd_tx, &entry.path);
+                open_file(&widgets, &entry.path);
             }
         });
     }
@@ -558,15 +557,7 @@ pub(crate) fn launch_entry(widgets: &Rc<Widgets>, entry: &opusdm_iconview::IconE
                 show_group_error(widgets, &format!("Cannot run {}: {e}", entry.path.display()));
             }
         }
-        LaunchAction::Default => {
-            if run_file_type(&widgets.cmd_tx, &entry.path) {
-                return;
-            }
-            if let Err(e) = open_default(&entry.path) {
-                opusdm_ipc::err_log!("hub", "cannot open {}: {e}", entry.path.display());
-                show_group_error(widgets, &format!("Cannot open {}: {e}", entry.path.display()));
-            }
-        }
+        LaunchAction::Default => open_like_lister(widgets, &entry.path),
     }
 }
 
@@ -705,18 +696,6 @@ mod tests {
     fn the_dock_menu_item_offers_the_opposite_of_the_current_state() {
         assert_eq!(dock_label(true), "Hide Dock");
         assert_eq!(dock_label(false), "Show Dock");
-    }
-
-    #[test]
-    fn file_uri_escapes_names_that_a_plain_format_would_break() {
-        use std::os::unix::ffi::OsStrExt;
-        let odd = Path::new("/tmp/a #1 50% why?.txt");
-        let uri = file_uri(odd);
-        assert!(uri.starts_with("file:///tmp/"), "{uri}");
-        assert!(!uri.contains('#') && !uri.contains('?') && !uri.contains(' '), "{uri}");
-        assert_eq!(gio::File::for_uri(&uri).path().as_deref(), Some(odd));
-        let not_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.txt"));
-        assert_eq!(gio::File::for_uri(&file_uri(&not_utf8)).path(), Some(not_utf8));
     }
 
     #[test]

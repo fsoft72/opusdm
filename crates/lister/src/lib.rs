@@ -65,7 +65,6 @@ pub mod menu_editor;
 pub mod model;
 pub mod nav_cache;
 pub mod navpath;
-pub mod open_default;
 pub mod open_with;
 pub mod output_window;
 pub mod palette;
