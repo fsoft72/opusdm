@@ -16,6 +16,13 @@
 - Ownership (rule 2 of `CLAUDE.md`): the static `LAST` owns the last comic until another one is opened (the page worker already kept its copy that long); the worker and the panel hold an `Arc`, so a replaced comic lives until they are done with it. No `Weak`.
 - Verified: tests of `opusdm-viewer` (184 passed) and the release viewer in the sandbox: first page, next page, go to page 200, single page view, page panel with F9 and with a click, another comic and back. NOT verified: the installed app in the live session, a solid RAR, the Sidecar.
 
+### Archive: big comics are unpacked on several threads
+
+- `opusdm_archive::read_files` (comics and EPUB books in the viewer) shares a file of 16 MB or more among up to 8 threads, each with its own libarchive reader, when its entries are compressed on their own: ZIP, or a RAR 4/5 that is not solid, split or with encrypted headers (`random.rs` reads the flags). Anything else, smaller files and any failure of the threads go through the one pass in order, as before.
+- Measured on the same 683 MB CBR: unpacking 3.7 s -> 0.56 s, the same bytes in the same order; first page in the sandbox 4.1-6.5 s -> 1.6 s, on a machine busy with other work.
+- Ownership (rule 2 of `CLAUDE.md`): `read_files` owns the threads (`std::thread::scope`) and joins them before it returns; each owns its reader. A failure or a panic of one leads to the pass in order, which reports the error.
+- Verified: tests of `opusdm-archive` and `opusdm-viewer`, the release viewer in the sandbox: first page, last page, page panel. NOT verified: the installed app in the live session, a real solid or RAR 5 file (only its header flags are tested), a comic on a slow disk or a network share.
+
 ### Desktop: double click opens files like a Lister
 
 - A double click (or **Open** in the icon menu) on an ISO, ZIP or any other supported archive on the desktop, or in a program group, opens a new Lister inside it. Before, the hub handed it to the default application; with none registered (the case of `application/vnd.efi.iso`) nothing happened and only the log said why.

@@ -6,6 +6,7 @@
 mod error;
 mod extract;
 mod names;
+mod random;
 mod reader;
 mod writer;
 

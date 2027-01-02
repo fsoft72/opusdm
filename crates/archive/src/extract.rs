@@ -1,12 +1,17 @@
 //! Extraction: one entry to a stream, or a selection / everything to a folder.
 
 use crate::error::{ArchiveError, Result};
-use crate::names;
+use crate::{names, random};
 use crate::reader::{EntryKind, Reader};
 use crate::writer::DiskWriter;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+
+/// Size in bytes from which [`read_files`] uses threads.
+const PARALLEL_MIN: u64 = 16 * 1024 * 1024;
+/// Most threads [`read_files`] uses.
+const MAX_THREADS: usize = 8;
 
 /// What an extraction did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,19 +39,50 @@ pub fn extract_entry(archive: &Path, name: &str, out: &mut dyn Write) -> Result<
 }
 
 /// The data of every file of `archive` whose normalised name `wanted`
-/// accepts, as `(name, bytes)` in archive order. One pass over the archive,
-/// so a solid archive is decompressed once.
-pub fn read_files(archive: &Path, wanted: &dyn Fn(&str) -> bool) -> Result<Vec<(String, Vec<u8>)>> {
+/// accepts, as `(name, bytes)` in archive order. A solid archive is read in
+/// one pass, so it is decompressed once; a big one whose entries can be read
+/// on their own is shared out among threads.
+pub fn read_files(archive: &Path, wanted: &(dyn Fn(&str) -> bool + Sync)) -> Result<Vec<(String, Vec<u8>)>> {
+    let big = archive.metadata().is_ok_and(|m| m.len() >= PARALLEL_MIN);
+    if big && random::is_random_access(archive) {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
+        // On a failure the pass in order below decides the result and the error.
+        if let Ok(files) = _read_shared(archive, wanted, threads) { return Ok(files); }
+    }
+    Ok(_read_share(archive, wanted, 0, 1)?.into_iter().map(|(_, name, data)| (name, data)).collect())
+}
+
+/// A file read from an archive: its place among the wanted ones, name and data.
+type Numbered = (usize, String, Vec<u8>);
+
+/// [`read_files`] on `threads` threads, each with its own reader.
+fn _read_shared(archive: &Path, wanted: &(dyn Fn(&str) -> bool + Sync), threads: usize) -> Result<Vec<(String, Vec<u8>)>> {
+    let shares: Result<Vec<Vec<Numbered>>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|share| scope.spawn(move || _read_share(archive, wanted, share, threads))).collect();
+        workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(ArchiveError::Read("a reader thread panicked".into())))).collect()
+    });
+    let mut files: Vec<Numbered> = shares?.into_iter().flatten().collect();
+    files.sort_unstable_by_key(|(place, _, _)| *place);
+    Ok(files.into_iter().map(|(_, name, data)| (name, data)).collect())
+}
+
+/// Read the wanted files whose place modulo `shares` is `share`; the others
+/// are skipped without decompressing them.
+fn _read_share(archive: &Path, wanted: &dyn Fn(&str) -> bool, share: usize, shares: usize) -> Result<Vec<Numbered>> {
     let mut reader = Reader::open(archive)?;
     let mut files = Vec::new();
+    let mut place = 0;
     while reader.next_header()? {
         let name = names::normalize(&reader.entry_path());
         if reader.entry_kind() != EntryKind::File || !wanted(&name) {
             continue;
         }
-        let mut data = Vec::with_capacity(reader.entry_size() as usize);
-        _copy_data(&mut reader, &mut data)?;
-        files.push((name, data));
+        if place % shares == share {
+            let mut data = Vec::with_capacity(reader.entry_size() as usize);
+            _copy_data(&mut reader, &mut data)?;
+            files.push((place, name, data));
+        }
+        place += 1;
     }
     Ok(files)
 }
@@ -175,4 +211,25 @@ fn _copy_to_disk(reader: &mut Reader, writer: &mut DiskWriter, cancel: &dyn Fn()
         writer.write_block(block, offset)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_read_the_same_files_in_the_same_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for i in 0..23u8 {
+            zip.start_file(format!("{}.bin", 50 - i), zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&vec![i; 1000 * i as usize]).unwrap();
+        }
+        zip.finish().unwrap();
+        let wanted = |name: &str| name != "45.bin";
+        let expected = read_files(&path, &wanted).unwrap();
+        assert_eq!(expected.len(), 22);
+        for threads in [1, 2, 8, 40] { assert_eq!(_read_shared(&path, &wanted, threads).unwrap(), expected, "{threads} threads"); }
+    }
 }
